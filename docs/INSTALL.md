@@ -27,7 +27,7 @@ Copy `bin/meshd`, `server/deploy/install.sh`, and `server/deploy/meshd.service` 
 
 ---
 
-## 2. Install VPS 1 (`authority,node`)
+## 2. Install VPS 1 in one pass (`authority,node`)
 
 Per ADR-0031 §2.5, when an authority runs on a public `entry` node, its control-plane listener **must** bind to loopback (`127.0.0.1:8443`) or the node overlay address (`100.64.0.1:8443`), never a public IP.
 
@@ -44,7 +44,7 @@ sudo ./install.sh --dry-run \
   --port 8443/udp
 ```
 
-Run the installer (pass `--network-id` if you already ran `meshctl init`, or omit it on the first pass to generate the node keys first):
+Run the installer once (no `--network-id` needed):
 
 ```sh
 sudo ./install.sh \
@@ -57,13 +57,14 @@ sudo ./install.sh \
   --port 8443/udp
 ```
 
-What `install.sh` does:
+What `install.sh` does in this single pass:
 - Verifies none of the requested ports (`127.0.0.1:8443`, `443/tcp`, `8443/udp`) are already in use.
 - Creates system user/group `meshd`, `/etc/meshd`, and `/var/lib/meshd`.
 - Installs `/usr/local/bin/meshd` (`0755`) and runs `meshd init-keys --dir /var/lib/meshd/keys --authority --json`.
-- Installs the hardened systemd unit `/etc/systemd/system/meshd.service` (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `StateDirectory=meshd`, `CAP_NET_BIND_SERVICE` + `CAP_NET_ADMIN` only).
+- Writes `/etc/meshd/config.json` referencing `/etc/meshd/network_id` (`network_id_file`) and `/etc/meshd/authority-secrets.json` (`secrets_file`).
+- Installs and enables the hardened systemd unit `/etc/systemd/system/meshd.service` (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `StateDirectory=meshd`, `CAP_NET_BIND_SERVICE` + `CAP_NET_ADMIN` only).
 - Opens only `443/tcp` and `8443/udp` in `ufw` (if active) or its own `nftables` table `inet meshd` (never flushing existing rules).
-- Prints the node's public identity (`node_id`, `sign_key`, `box_key`, `issuer_key`, `hy2_cert_sha256`).
+- Prints all public keys in lowercase hex (`node_id`, `sign_key`, `box_key`, `issuer_key`, `reality_public`, `awg_public`, `overlay_public`, `hy2_cert_sha256`, `hy2_public_key`, `hy2_spki_sha256`).
 
 Example output (fake values):
 
@@ -73,7 +74,12 @@ sign_key=2222222222222222222222222222222222222222222222222222222222222222
 box_key=3333333333333333333333333333333333333333333333333333333333333333
 issuer_key_id=4444444444444444444444444444444444444444444444444444444444444444
 issuer_key=5555555555555555555555555555555555555555555555555555555555555555
+reality_public=8888888888888888888888888888888888888888888888888888888888888888
+awg_public=9999999999999999999999999999999999999999999999999999999999999999
+overlay_public=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 hy2_cert_sha256=6666666666666666666666666666666666666666666666666666666666666666
+hy2_public_key=3059301306072a8648ce3d020106082a8648ce3d030107034200...
+hy2_spki_sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 ```
 
 ---
@@ -96,46 +102,47 @@ export MESHCTL_PASSPHRASE="choose-a-strong-passphrase"
   --roles authority,entry,exit \
   --node-overlay 100.64.0.1 \
   --endpoint "ref=vps1-v4,addr=192.0.2.10,port=443,profile=reality" \
+  --reality-key 8888888888888888888888888888888888888888888888888888888888888888 \
+  --reality-short-id 0102 \
   --hy2-cert-sha256 6666666666666666666666666666666666666666666666666666666666666666 \
+  --hy2-pubkey 3059301306072a8648ce3d020106082a8648ce3d030107034200... \
   --user-name alice \
   --device-label laptop \
   --device-kind linux \
-  --bundle-out ./alice-laptop.bundle
+  --secrets-out ./authority-secrets.json \
+  --network-id-out ./network_id
 ```
 
 This runs:
-1. `meshctl init` (creates offline `owner.key` and admin key, prints `network_id`, e.g. `7777...`)
+1. `meshctl init` (creates offline `owner.key`, admin key, and `Network` op; prints `network_id`, e.g. `7777...`)
 2. `meshctl authority add` (pins `sign_key`)
 3. `meshctl key add --authority-issuer` (admits `issuer_key` on the trust chain)
 4. `meshctl node add`
 5. `meshctl user add`
 6. `meshctl device add`
-7. `meshctl bundle export`
+7. `meshctl authority secrets export --out ./authority-secrets.json` (derives `cred_secret`, `pseudo_secret`, and `sub_secret` into a `0600` JSON file without printing secrets)
+8. `meshctl bundle export` (when `--device-box-key` is supplied; manual devices use `meshctl sub export`)
 
-*(If you run `meshctl init` first to obtain `network_id` and start `meshd` on VPS 1 before running `bootstrap-admin.sh`, open an SSH tunnel `ssh -N -L 8443:127.0.0.1:8443 admin@192.0.2.10` and omit `--offline` so `bootstrap-admin.sh` submits every operation live.)*
+*(Before running `bootstrap-admin.sh`, also add your transport profiles with `meshctl --offline profile add`, e.g. `--id reality --protocol vless --param security=reality --param sni=www.example.com --param short_id=hex:0102`, so exported bundles/subscriptions include them.)*
 
 ---
 
-## 4. Finalize VPS 1 config and start `meshd`
+## 4. Copy secrets file, start `meshd`, and push initial state
 
-Back on VPS 1, re-run `install.sh` with the `network_id` printed by `bootstrap-admin.sh`. Existing keys are preserved (idempotent):
+Copy the exported `authority-secrets.json` and `network_id` to VPS 1, fix ownership/mode, and start `meshd`:
 
 ```sh
-sudo ./install.sh \
-  --binary ./meshd \
-  --network-id 7777777777777777777777777777777777777777777777777777777777777777 \
-  --role authority,node \
-  --entry \
-  --overlay-addr 100.64.0.1 \
-  --authority-listen 127.0.0.1:8443 \
-  --port 443/tcp \
-  --port 8443/udp
+scp ./authority-secrets.json ./network_id root@192.0.2.10:/etc/meshd/
+ssh root@192.0.2.10 'chown meshd:meshd /etc/meshd/authority-secrets.json /etc/meshd/network_id && chmod 0600 /etc/meshd/authority-secrets.json && systemctl start meshd'
 ```
 
-On your laptop, open an SSH tunnel to the loopback authority listener and verify health:
+*(If `meshd` was started earlier before `/etc/meshd/network_id` existed, `meshd run` logs `"waiting for network_id"` and begins serving automatically once `authority-secrets.json` and `network_id` are in place.)*
+
+On your laptop, open an SSH tunnel to the loopback authority listener, push all locally created AUMs and ops (`Genesis`, `AddKey`, `Network`, `Node`, `User`, `Device`, `TransportProfile`), and verify health:
 
 ```sh
 ssh -N -L 8443:127.0.0.1:8443 admin@192.0.2.10 &
+./bin/meshctl sync push
 ./bin/meshctl status
 ```
 
@@ -167,17 +174,20 @@ Then on your laptop (via the tunnel to VPS 1):
   --box-key <vps2_box_key> \
   --role entry,exit \
   --overlay 100.64.0.2 \
+  --reality-key <vps2_reality_public> \
+  --reality-short-id 0102 \
   --endpoint "ref=vps2-v4,addr=192.0.2.20,port=443,profile=reality"
 ```
 
 ### Option B: Second `authority` (dedicated or non-entry node)
 
-For high availability (ADR-0031), deploy a dedicated authority on VPS 2 (`--role authority` or `--role authority,node --no-entry`) with peer sync to VPS 1:
+For high availability (ADR-0031), copy `authority-secrets.json` (`0600`, owner `meshd:meshd`) to `/etc/meshd/authority-secrets.json` on VPS 2 and deploy a dedicated authority (`--role authority` or `--role authority,node --no-entry`) with peer sync to VPS 1:
 
 ```sh
 sudo ./install.sh \
   --binary ./meshd \
   --network-id 7777777777777777777777777777777777777777777777777777777777777777 \
+  --secrets-file /etc/meshd/authority-secrets.json \
   --role authority \
   --authority-listen 192.0.2.20:8443 \
   --authority-peer "https://100.64.0.1:8443|signkey=2222222222222222222222222222222222222222222222222222222222222222|nodeid=1111111111111111111111111111111111111111111111111111111111111111" \
@@ -190,15 +200,16 @@ Then on your laptop (never copying `owner.key` to VPS 2):
 # 1. Admit VPS 2's authority issuer key to the trust chain
 ./bin/meshctl key add --authority-issuer --public-key <vps2_issuer_key> --label vps2-issuer
 
-# 2. Register VPS 2 as an authority node (sends missing trust-chain AUMs via SubmitOp)
+# 2. Register VPS 2 as an authority node
 ./bin/meshctl node add \
   --sign-key <vps2_sign_key> \
   --box-key <vps2_box_key> \
   --role authority \
   --overlay 100.64.0.2
 
-# 3. Add VPS 2 to your local meshctl authority list and check convergence
+# 3. Add VPS 2 to your local meshctl authority list, push chain/ops, and check convergence
 ./bin/meshctl authority add --url https://192.0.2.20:8443 --sign-key <vps2_sign_key> --node-id <vps2_node_id>
+./bin/meshctl sync push
 ./bin/meshctl status
 ```
 
@@ -214,12 +225,3 @@ To cleanly remove only the binary, config, keys, systemd unit, user, and firewal
 sudo ./install.sh uninstall --dry-run
 sudo ./install.sh uninstall
 ```
-
----
-
-## 7. Current CLI / wiring notes
-
-- `meshctl bundle export` and `meshctl sub export` currently return `not implemented yet: core/compile is not available` until `core/compile` is wired into `meshctl` (`bootstrap-admin.sh` warns and prints next steps).
-- `meshd` requires `network_id` in `/etc/meshd/config.json` before starting (`server/config`); run `install.sh` once to generate keys, then re-run with `--network-id` after `meshctl init`.
-- `meshctl` currently has no `sync push` command to upload local ops created offline (`Network` op from `meshctl init`) after `authority add`, and no secret-export command for `authority.secrets` (`cred_secret_hex`, `pseudo_secret_hex`, `sub_secret_hex`).
-- `meshd init-keys --json` outputs `reality_public` and `awg_public` in base64, whereas `meshctl node add --reality-key` and `--awg-key` expect 64-char hex.

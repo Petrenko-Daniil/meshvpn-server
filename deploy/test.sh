@@ -102,6 +102,11 @@ if [[ "${1:-}" == "init-keys" ]]; then
   ikid="4444444444444444444444444444444444444444444444444444444444444444"
   ik="5555555555555555555555555555555555555555555555555555555555555555"
   hy2="6666666666666666666666666666666666666666666666666666666666666666"
+  rpub="8888888888888888888888888888888888888888888888888888888888888888"
+  apub="9999999999999999999999999999999999999999999999999999999999999999"
+  opub="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  hy2pub="3059301306072a8648ce3d020106082a8648ce3d03010703420004"
+  hy2spki="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
   if [[ "$auth" -eq 1 ]]; then
     cat >"${dir}/public.json" <<JSON
 {
@@ -110,10 +115,12 @@ if [[ "${1:-}" == "init-keys" ]]; then
   "box_key": "${bk}",
   "issuer_key_id": "${ikid}",
   "issuer_key": "${ik}",
-  "reality_public": "cmVhbGl0eS1wdWJsaWMtc3R1Yg",
-  "awg_public": "YXdnLXB1YmxpYy1zdHViCg==",
-  "overlay_public": "b3ZlcmxheS1wdWJsaWMtc3R1Yg==",
-  "hy2_cert_sha256": "${hy2}"
+  "reality_public": "${rpub}",
+  "awg_public": "${apub}",
+  "overlay_public": "${opub}",
+  "hy2_cert_sha256": "${hy2}",
+  "hy2_public_key": "${hy2pub}",
+  "hy2_spki_sha256": "${hy2spki}"
 }
 JSON
   else
@@ -122,10 +129,12 @@ JSON
   "node_id": "${nid}",
   "sign_key": "${sk}",
   "box_key": "${bk}",
-  "reality_public": "cmVhbGl0eS1wdWJsaWMtc3R1Yg",
-  "awg_public": "YXdnLXB1YmxpYy1zdHViCg==",
-  "overlay_public": "b3ZlcmxheS1wdWJsaWMtc3R1Yg==",
-  "hy2_cert_sha256": "${hy2}"
+  "reality_public": "${rpub}",
+  "awg_public": "${apub}",
+  "overlay_public": "${opub}",
+  "hy2_cert_sha256": "${hy2}",
+  "hy2_public_key": "${hy2pub}",
+  "hy2_spki_sha256": "${hy2spki}"
 }
 JSON
   fi
@@ -293,6 +302,8 @@ test_install_idempotent_and_uninstall_nft() {
 
   assert_contains "$out" "node_id=1111111111111111111111111111111111111111111111111111111111111111" "prints node_id"
   assert_contains "$out" "issuer_key=5555555555555555555555555555555555555555555555555555555555555555" "prints issuer_key"
+  assert_contains "$out" "reality_public=8888888888888888888888888888888888888888888888888888888888888888" "prints reality_public hex"
+  assert_contains "$out" "hy2_spki_sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "prints hy2_spki_sha256"
   assert_file_exists "${env_dir}/root/usr/local/bin/meshd" "binary installed"
   assert_file_exists "${env_dir}/root/etc/meshd/config.json" "config installed"
   assert_file_exists "${env_dir}/root/var/lib/meshd/keys/sign.key" "keys initialized"
@@ -463,6 +474,38 @@ test_ufw_install_and_uninstall() {
   assert_not_contains "$ufw_rules" "8443/udp" "uninstall removes 8443/udp rule"
 }
 
+test_one_pass_pending_install() {
+  local env_dir
+  env_dir="$(make_env one_pass)"
+  write_stubs "$env_dir"
+
+  local out
+  out="$(PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --role authority,node \
+    --entry \
+    --overlay-addr 100.64.0.1 \
+    --authority-listen 127.0.0.1:8443 \
+    --port 443/tcp \
+    --firewall nft)"
+
+  assert_file_exists "${env_dir}/root/etc/meshd/config.json" "one-pass writes config.json without network_id"
+  assert_file_exists "${env_dir}/root/var/lib/meshd/keys/sign.key" "one-pass initializes keys"
+  assert_contains "$out" "pending network bootstrap" "prints pending bootstrap instructions"
+  assert_contains "$out" "meshctl sync push" "mentions meshctl sync push"
+  assert_contains "$out" "reality_public=8888888888888888888888888888888888888888888888888888888888888888" "prints hex reality_public"
+
+  local cfg_txt sys_log
+  cfg_txt="$(cat "${env_dir}/root/etc/meshd/config.json")"
+  assert_contains "$cfg_txt" "\"network_id_file\": \"${env_dir}/root/etc/meshd/network_id\"" "config uses network_id_file"
+  assert_contains "$cfg_txt" "\"secrets_file\": \"${env_dir}/root/etc/meshd/authority-secrets.json\"" "config uses secrets_file"
+  assert_not_contains "$cfg_txt" "\"network_id\":" "config omits inline network_id"
+
+  sys_log="$(cat "${env_dir}/logs/systemctl.log")"
+  assert_contains "$sys_log" "systemctl enable meshd.service" "enables meshd.service"
+  assert_not_contains "$sys_log" "systemctl start meshd.service" "does not start before secrets and network_id exist"
+}
+
 test_bootstrap_admin() {
   local env_dir
   env_dir="$(make_env bootstrap)"
@@ -479,7 +522,7 @@ while [[ \$# -gt 0 ]]; do
     --state-dir) state="\$2"; shift 2 ;;
     --passphrase-file) shift 2 ;;
     --offline|--json) shift ;;
-    init|authority|key|node|user|device|bundle) cmd="\$1"; shift; break ;;
+    init|authority|key|node|user|device|bundle|sync) cmd="\$1"; shift; break ;;
     *) shift ;;
   esac
 done
@@ -491,7 +534,23 @@ case "\$cmd" in
     printf 'secret-owner\n' >"\${state}/owner.key"
     printf '{"network_id":"%s","owner_key_file":"%s/owner.key"}\n' "${NET_ID}" "\$state"
     ;;
-  authority|key)
+  authority)
+    if [[ "\${1:-}" == "secrets" && "\${2:-}" == "export" ]]; then
+      out_file=""
+      while [[ \$# -gt 0 ]]; do
+        case "\$1" in
+          --out) out_file="\$2"; shift 2 ;;
+          *) shift ;;
+        esac
+      done
+      printf '{"version":1,"network_id":"%s"}\n' "${NET_ID}" >"\$out_file"
+      chmod 0600 "\$out_file"
+      printf 'Exported authority secrets\n'
+    else
+      printf '{"ok":true}\n'
+    fi
+    ;;
+  key|sync)
     printf '{"ok":true}\n'
     ;;
   node)
@@ -531,6 +590,8 @@ EOF
     --sign-key 2222222222222222222222222222222222222222222222222222222222222222 \
     --box-key 3333333333333333333333333333333333333333333333333333333333333333 \
     --issuer-key 5555555555555555555555555555555555555555555555555555555555555555 \
+    --secrets-out "${env_dir}/authority-secrets.json" \
+    --network-id-out "${env_dir}/network_id" \
     --bundle-out "${env_dir}/out.bundle")"
   assert_contains "$dry_out" "[dry-run]" "bootstrap dry-run prints commands"
   assert_file_missing "${env_dir}/logs/meshctl.log" "bootstrap dry-run invokes nothing"
@@ -545,39 +606,56 @@ EOF
     --sign-key 2222222222222222222222222222222222222222222222222222222222222222 \
     --box-key 3333333333333333333333333333333333333333333333333333333333333333 \
     --issuer-key 5555555555555555555555555555555555555555555555555555555555555555 \
+    --reality-key 8888888888888888888888888888888888888888888888888888888888888888 \
+    --reality-short-id 0102 \
+    --awg-key 9999999999999999999999999999999999999999999999999999999999999999 \
+    --hy2-cert-sha256 6666666666666666666666666666666666666666666666666666666666666666 \
+    --hy2-pubkey 3059301306072a8648ce3d020106082a8648ce3d03010703420004 \
     --node-overlay 100.64.0.1 \
     --endpoint "ref=vps1,addr=192.0.2.10,port=443,profile=reality" \
+    --device-box-key cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc \
+    --secrets-out "${env_dir}/authority-secrets.json" \
+    --network-id-out "${env_dir}/network_id" \
     --bundle-out "${env_dir}/out.bundle")"
 
   assert_file_exists "${env_dir}/out.bundle" "bundle exported"
+  assert_file_exists "${env_dir}/authority-secrets.json" "authority secrets exported"
+  assert_file_exists "${env_dir}/network_id" "network_id file written"
   assert_contains "$out" "NEVER copy to the server" "warns owner.key stays on laptop"
-  assert_contains "$out" "install.sh --network-id ${NET_ID}" "prints VPS next step"
+  assert_contains "$out" "sync push" "prints sync push next step"
 
   local ctl_log
   ctl_log="$(cat "${env_dir}/logs/meshctl.log")"
   assert_contains "$ctl_log" "init --name meshvpn" "runs init"
   assert_contains "$ctl_log" "authority add --url https://127.0.0.1:8443" "runs authority add"
   assert_contains "$ctl_log" "key add --authority-issuer" "runs key add issuer"
-  assert_contains "$ctl_log" "node add" "runs node add"
+  assert_contains "$ctl_log" "--reality-key 8888888888888888888888888888888888888888888888888888888888888888" "passes hex reality-key"
+  assert_contains "$ctl_log" "--awg-key 9999999999999999999999999999999999999999999999999999999999999999" "passes hex awg-key"
+  assert_contains "$ctl_log" "authority secrets export --out ${env_dir}/authority-secrets.json" "runs secrets export"
   assert_contains "$ctl_log" "user add" "runs user add"
   assert_contains "$ctl_log" "device add" "runs device add"
   assert_contains "$ctl_log" "bundle export" "runs bundle export"
 
-  # Also test graceful warning when core/compile is unimplemented in meshctl.
-  local out_unimpl
-  out_unimpl="$(BUNDLE_MODE=unimpl "$BOOTSTRAP_SH" \
+  # Online run invokes sync push and manual device skips bundle export cleanly.
+  local out_online
+  out_online="$("$BOOTSTRAP_SH" \
     --meshctl "${env_dir}/bin/meshctl" \
     --state-dir "${env_dir}/ctl" \
     --no-passphrase \
     --authority-url https://127.0.0.1:8443 \
     --sign-key 2222222222222222222222222222222222222222222222222222222222222222 \
     --box-key 3333333333333333333333333333333333333333333333333333333333333333 \
-    --bundle-out "${env_dir}/out2.bundle" 2>&1)"
-  assert_contains "$out_unimpl" "core/compile" "warns cleanly when bundle export is unimplemented"
+    --secrets-out "${env_dir}/authority-secrets2.json" \
+    --network-id-out "${env_dir}/network_id2" \
+    --bundle-out "${env_dir}/out2.bundle")"
+  assert_contains "$out_online" "sub export" "manual device points to sub export"
+  ctl_log="$(cat "${env_dir}/logs/meshctl.log")"
+  assert_contains "$ctl_log" "sync push" "online bootstrap runs sync push"
 }
 
 run_test "dry_run" test_dry_run
 run_test "install_idempotent_and_uninstall_nft" test_install_idempotent_and_uninstall_nft
+run_test "one_pass_pending_install" test_one_pass_pending_install
 run_test "port_in_use_refusal" test_port_in_use_refusal
 run_test "unmanaged_service_refusal_and_adr0031" test_unmanaged_service_refusal_and_adr0031
 run_test "ufw_install_and_uninstall" test_ufw_install_and_uninstall

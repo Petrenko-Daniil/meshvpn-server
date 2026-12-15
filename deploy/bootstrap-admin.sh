@@ -23,7 +23,14 @@ NODE_LABEL="node-1"
 ROLES="authority,entry,exit"
 NODE_OVERLAY=""
 REGION=""
+REALITY_KEY=""
+declare -a REALITY_SHORT_IDS=()
 HY2_CERT_SHA256=""
+HY2_PUBKEY=""
+AWG_KEY=""
+AWG_IPV4_POOL=""
+AWG_IPV6_POOL=""
+declare -a AWG_OBFS=()
 declare -a ENDPOINTS=()
 declare -a TAGS=()
 
@@ -32,6 +39,8 @@ DEVICE_LABEL="laptop"
 DEVICE_KIND="linux"
 DEVICE_BOX_KEY=""
 BUNDLE_OUT="./first-device.bundle"
+SECRETS_OUT="./authority-secrets.json"
+NETWORK_ID_OUT="./network_id"
 
 usage() {
   cat <<'EOF'
@@ -59,12 +68,21 @@ Options:
   --endpoint SPEC          Node endpoint ref=...,addr=...,port=...,profile=... (repeatable)
   --region REGION          Coarse region hint (e.g. EU)
   --tag TAG                Node tag (repeatable)
+  --reality-key HEX        Optional Reality X25519 public key (64 hex chars)
+  --reality-short-id HEX   Optional Reality short id (2..16 hex chars, repeatable)
   --hy2-cert-sha256 HEX    Optional Hysteria2 certificate SHA-256 (64 hex chars)
+  --hy2-pubkey HEX         Optional Hysteria2 SPKI DER public key (hex)
+  --awg-key HEX            Optional AmneziaWG X25519 public key (64 hex chars)
+  --awg-ipv4-pool CIDR     Optional AmneziaWG IPv4 /16 pool CIDR
+  --awg-ipv6-pool CIDR     Optional AmneziaWG IPv6 /64 pool CIDR
+  --awg-obfs KV            Optional AmneziaWG obfs key=value (repeatable)
   --user-name NAME         Initial user display name (default: admin)
   --device-label LABEL     Initial device label (default: laptop)
   --device-kind KIND       Initial device kind: android|windows|linux|openwrt (default: linux)
   --device-box-key HEX     Initial device X25519 box_key (64 hex chars; uses --manual if omitted)
   --bundle-out PATH        Output path for exported device bundle (default: ./first-device.bundle)
+  --secrets-out PATH       Output path for 0600 authority secrets JSON (default: ./authority-secrets.json)
+  --network-id-out PATH    Output path for 64-hex network_id file (default: ./network_id)
   --dry-run                Print every meshctl command without executing
   -h, --help               Show this help
 EOF
@@ -105,12 +123,21 @@ parse_args() {
       --endpoint) ENDPOINTS+=("$2"); shift 2 ;;
       --region) REGION="$2"; shift 2 ;;
       --tag) TAGS+=("$2"); shift 2 ;;
+      --reality-key) REALITY_KEY="${2,,}"; shift 2 ;;
+      --reality-short-id) REALITY_SHORT_IDS+=("${2,,}"); shift 2 ;;
       --hy2-cert-sha256) HY2_CERT_SHA256="${2,,}"; shift 2 ;;
+      --hy2-pubkey) HY2_PUBKEY="${2,,}"; shift 2 ;;
+      --awg-key) AWG_KEY="${2,,}"; shift 2 ;;
+      --awg-ipv4-pool) AWG_IPV4_POOL="$2"; shift 2 ;;
+      --awg-ipv6-pool) AWG_IPV6_POOL="$2"; shift 2 ;;
+      --awg-obfs) AWG_OBFS+=("$2"); shift 2 ;;
       --user-name) USER_NAME="$2"; shift 2 ;;
       --device-label) DEVICE_LABEL="$2"; shift 2 ;;
       --device-kind) DEVICE_KIND="$2"; shift 2 ;;
       --device-box-key) DEVICE_BOX_KEY="${2,,}"; shift 2 ;;
       --bundle-out) BUNDLE_OUT="$2"; shift 2 ;;
+      --secrets-out) SECRETS_OUT="$2"; shift 2 ;;
+      --network-id-out) NETWORK_ID_OUT="$2"; shift 2 ;;
       -h|--help) usage; exit 0 ;;
       *) die "unknown option: $1" ;;
     esac
@@ -159,8 +186,17 @@ main() {
   if [[ -n "$ISSUER_KEY" ]]; then
     is_hex64 "$ISSUER_KEY" || die "--issuer-key must be 64 lowercase hex characters"
   fi
+  if [[ -n "$REALITY_KEY" ]]; then
+    is_hex64 "$REALITY_KEY" || die "--reality-key must be 64 lowercase hex characters"
+  fi
   if [[ -n "$HY2_CERT_SHA256" ]]; then
     is_hex64 "$HY2_CERT_SHA256" || die "--hy2-cert-sha256 must be 64 lowercase hex characters"
+  fi
+  if [[ -n "$HY2_PUBKEY" && -z "$HY2_CERT_SHA256" ]]; then
+    die "--hy2-pubkey requires --hy2-cert-sha256"
+  fi
+  if [[ -n "$AWG_KEY" ]]; then
+    is_hex64 "$AWG_KEY" || die "--awg-key must be 64 lowercase hex characters"
   fi
   if [[ -n "$DEVICE_BOX_KEY" ]]; then
     is_hex64 "$DEVICE_BOX_KEY" || die "--device-box-key must be 64 lowercase hex characters"
@@ -224,8 +260,31 @@ main() {
   if [[ -n "$REGION" ]]; then
     node_args+=("--region" "$REGION")
   fi
+  if [[ -n "$REALITY_KEY" ]]; then
+    node_args+=("--reality-key" "$REALITY_KEY")
+    local sid
+    for sid in "${REALITY_SHORT_IDS[@]}"; do
+      node_args+=("--reality-short-id" "$sid")
+    done
+  fi
   if [[ -n "$HY2_CERT_SHA256" ]]; then
     node_args+=("--hy2-cert-sha256" "$HY2_CERT_SHA256")
+    if [[ -n "$HY2_PUBKEY" ]]; then
+      node_args+=("--hy2-pubkey" "$HY2_PUBKEY")
+    fi
+  fi
+  if [[ -n "$AWG_KEY" ]]; then
+    node_args+=("--awg-key" "$AWG_KEY")
+    if [[ -n "$AWG_IPV4_POOL" ]]; then
+      node_args+=("--awg-ipv4-pool" "$AWG_IPV4_POOL")
+    fi
+    if [[ -n "$AWG_IPV6_POOL" ]]; then
+      node_args+=("--awg-ipv6-pool" "$AWG_IPV6_POOL")
+    fi
+    local ob
+    for ob in "${AWG_OBFS[@]}"; do
+      node_args+=("--awg-obfs" "$ob")
+    done
   fi
   local ep t
   for ep in "${ENDPOINTS[@]}"; do
@@ -271,48 +330,79 @@ main() {
     device_id="$(json_get_str "$dev_out" "device_id")"
   fi
 
-  # 6. meshctl bundle export
-  local bundle_exported=0
-  local -a bundle_args=("bundle" "export" "--audience" "device" "--id" "$device_id" "--out" "$BUNDLE_OUT")
-  if [[ "$DRY_RUN" -eq 1 ]]; then
-    run_meshctl "${bundle_args[@]}"
-    bundle_exported=1
-  else
-    local bundle_err=""
-    if bundle_err="$(run_meshctl "${bundle_args[@]}" 2>&1)"; then
-      bundle_exported=1
-    elif [[ "$bundle_err" == *"not implemented yet"* || "$bundle_err" == *"core/compile is not available"* ]]; then
-      warn "meshctl bundle export skipped: ${bundle_err}"
-      bundle_exported=0
+  # 6. Export 0600 authority secrets and network_id file for transfer to the VPS.
+  if [[ -n "$SECRETS_OUT" ]]; then
+    run_meshctl authority secrets export --out "$SECRETS_OUT" >/dev/null
+  fi
+  if [[ -n "$NETWORK_ID_OUT" ]]; then
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      log "[dry-run] write network_id to ${NETWORK_ID_OUT}"
     else
-      die "meshctl bundle export failed: ${bundle_err}"
+      mkdir -p "$(dirname "$NETWORK_ID_OUT")"
+      printf '%s\n' "$network_id" >"$NETWORK_ID_OUT"
+      chmod 0600 "$NETWORK_ID_OUT"
     fi
   fi
 
-  # 7. Print summary and next steps.
+  # 7. Export device bundle when device has a box_key (non-manual), and push if online.
+  local bundle_exported=0
+  if [[ -n "$DEVICE_BOX_KEY" ]]; then
+    local -a bundle_args=("bundle" "export" "--audience" "device" "--id" "$device_id" "--out" "$BUNDLE_OUT")
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      run_meshctl "${bundle_args[@]}"
+      bundle_exported=1
+    else
+      local bundle_err=""
+      if bundle_err="$(run_meshctl "${bundle_args[@]}" 2>&1)"; then
+        bundle_exported=1
+      elif [[ "$bundle_err" == *"not implemented yet"* || "$bundle_err" == *"core/compile is not available"* ]]; then
+        warn "meshctl bundle export skipped: ${bundle_err}"
+        bundle_exported=0
+      else
+        die "meshctl bundle export failed: ${bundle_err}"
+      fi
+    fi
+  fi
+
+  if [[ "$OFFLINE" -eq 0 ]]; then
+    run_meshctl sync push >/dev/null
+  fi
+
+  # 8. Print summary and next steps.
   log ""
   log "=== Bootstrap complete (owner.key stays on this laptop) ==="
   log "state_dir:      ${resolved_dir}"
   log "owner_key_file: ${owner_key_file} (NEVER copy to the server)"
   log "network_id:     ${network_id}"
+  if [[ -n "$NETWORK_ID_OUT" ]]; then
+    log "network_id_out: ${NETWORK_ID_OUT}"
+  fi
+  if [[ -n "$SECRETS_OUT" ]]; then
+    log "secrets_file:   ${SECRETS_OUT} (mode 0600; copy to /etc/meshd/authority-secrets.json on authority host)"
+  fi
   log "node_id:        ${registered_node_id}"
   log "user_id:        ${user_id}"
   log "device_id:      ${device_id}"
   if [[ "$bundle_exported" -eq 1 ]]; then
     log "bundle_file:    ${BUNDLE_OUT}"
+  elif [[ -z "$DEVICE_BOX_KEY" ]]; then
+    log "bundle_file:    (manual device: use 'meshctl --state-dir ${resolved_dir} sub export --user ${user_id} --device ${device_id}')"
   else
-    log "bundle_file:    (not exported; core/compile not yet wired into meshctl)"
+    log "bundle_file:    (not exported)"
   fi
   log ""
   log "Next steps:"
   if [[ "$OFFLINE" -eq 1 ]]; then
-    log "  1. On the VPS, finalize /etc/meshd/config.json and start meshd:"
-    log "     sudo ./install.sh --network-id ${network_id} [your original flags]"
+    log "  1. Copy secrets and network_id to the VPS (owner meshd, mode 0600):"
+    log "     scp ${SECRETS_OUT:-./authority-secrets.json} ${NETWORK_ID_OUT:-./network_id} root@<VPS_IP>:/etc/meshd/"
+    log "     ssh root@<VPS_IP> 'chown meshd:meshd /etc/meshd/authority-secrets.json /etc/meshd/network_id && chmod 0600 /etc/meshd/authority-secrets.json && systemctl start meshd'"
     log "  2. If the authority listens on 127.0.0.1, open an SSH tunnel from this laptop:"
     log "     ssh -N -L 8443:127.0.0.1:8443 root@<VPS_IP>"
-    log "  3. Verify authority health: meshctl --state-dir ${resolved_dir} status"
+    log "  3. Push initial trust chain and ops, then verify health:"
+    log "     ${MESHCTL_BIN} --state-dir ${resolved_dir} sync push"
+    log "     ${MESHCTL_BIN} --state-dir ${resolved_dir} status"
   else
-    log "  1. Verify authority health: meshctl --state-dir ${resolved_dir} status"
+    log "  1. Verify authority health: ${MESHCTL_BIN} --state-dir ${resolved_dir} status"
   fi
   if [[ "$bundle_exported" -eq 1 ]]; then
     log "  - Import ${BUNDLE_OUT} on your client device: meshvpn up --bundle ${BUNDLE_OUT}"

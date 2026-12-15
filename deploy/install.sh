@@ -22,6 +22,8 @@ UNIT_PATH_REL="/etc/systemd/system/meshd.service"
 
 ROLES_CSV="authority,node"
 NETWORK_ID=""
+NETWORK_ID_FILE_REL=""
+SECRETS_FILE_REL=""
 AUTHORITY_LISTEN=""
 PUBLIC_SUB_LISTEN=""
 PROBE_SINK_LISTEN=""
@@ -53,7 +55,9 @@ Options:
   --config-dir DIR             Config directory inside MESHD_ROOT (default: /etc/meshd)
   --data-dir DIR               State/data directory inside MESHD_ROOT (default: /var/lib/meshd)
   --role ROLES                 Comma-separated roles: authority, node, or authority,node (default: authority,node)
-  --network-id HEX             64 lowercase hex network_id (required to write config.json and start service)
+  --network-id HEX             64 lowercase hex network_id (optional; uses --network-id-file for one-pass install if omitted)
+  --network-id-file PATH       Path inside MESHD_ROOT for network_id file (default: <config-dir>/network_id when --network-id is omitted)
+  --secrets-file PATH          Path inside MESHD_ROOT for 0600 authority secrets JSON (default: <config-dir>/authority-secrets.json in pending mode)
   --authority-listen HOST:PORT Authority HTTPS listen address (default: 127.0.0.1:8443 on entry node, else 0.0.0.0:8443)
   --public-sub-listen ADDR     Optional public subscription listener (forbidden on entry nodes)
   --authority-peer SPEC        Peer authority URL[|signkey=HEX|nodeid=HEX] (repeatable)
@@ -225,6 +229,16 @@ parse_args() {
       --network-id)
         [[ $# -ge 2 ]] || die "--network-id requires a value"
         NETWORK_ID="$2"
+        shift 2
+        ;;
+      --network-id-file)
+        [[ $# -ge 2 ]] || die "--network-id-file requires a value"
+        NETWORK_ID_FILE_REL="$2"
+        shift 2
+        ;;
+      --secrets-file)
+        [[ $# -ge 2 ]] || die "--secrets-file requires a value"
+        SECRETS_FILE_REL="$2"
         shift 2
         ;;
       --authority-listen)
@@ -665,7 +679,11 @@ build_config_json() {
 
   local buf="{\n"
   buf+="  \"roles\": ${roles_json},\n"
-  buf+="  \"network_id\": \"${NETWORK_ID}\",\n"
+  if [[ -n "$NETWORK_ID" ]]; then
+    buf+="  \"network_id\": \"${NETWORK_ID}\",\n"
+  else
+    buf+="  \"network_id_file\": \"$(json_escape "${MESHD_ROOT}${NETWORK_ID_FILE_REL}")\",\n"
+  fi
   buf+="  \"key_dir\": \"$(json_escape "$KEY_DIR")\",\n"
   buf+="  \"data_dir\": \"$(json_escape "$DATA_DIR")\",\n"
   buf+="  \"log_level\": \"$(json_escape "$LOG_LEVEL")\""
@@ -700,6 +718,8 @@ build_config_json() {
         buf+="      \"sub_secret_hex\": \"${OPT_SUB_HEX}\""
       fi
       buf+="\n    }"
+    elif [[ -n "$SECRETS_FILE_REL" ]]; then
+      buf+=",\n    \"secrets_file\": \"$(json_escape "${MESHD_ROOT}${SECRETS_FILE_REL}")\""
     fi
     buf+="\n  }"
   fi
@@ -791,8 +811,13 @@ do_install() {
     esac
   done
 
+  if [[ -n "$NETWORK_ID" && -n "$NETWORK_ID_FILE_REL" ]]; then
+    die "--network-id and --network-id-file cannot both be specified"
+  fi
   if [[ -n "$NETWORK_ID" ]]; then
     is_hex64 "$NETWORK_ID" || die "--network-id must be 64 lowercase hex characters"
+  elif [[ -z "$NETWORK_ID_FILE_REL" ]]; then
+    NETWORK_ID_FILE_REL="${CONFIG_DIR_REL}/network_id"
   fi
   for hname in OPT_CRED_HEX OPT_PSEUDO_HEX OPT_SUB_HEX; do
     local hval="${!hname}"
@@ -800,6 +825,14 @@ do_install() {
       is_hex64 "$hval" || die "${hname} must be 64 lowercase hex characters"
     fi
   done
+  if [[ -n "$SECRETS_FILE_REL" ]]; then
+    [[ "$has_auth" -eq 1 ]] || die "--secrets-file requires authority role"
+    if [[ -n "$OPT_CRED_HEX" || -n "$OPT_PSEUDO_HEX" || -n "$OPT_SUB_HEX" ]]; then
+      die "--secrets-file cannot be combined with inline --cred-secret-hex/--pseudo-secret-hex/--sub-secret-hex"
+    fi
+  elif [[ "$has_auth" -eq 1 && -z "$NETWORK_ID" && -z "$OPT_CRED_HEX" && -z "$OPT_PSEUDO_HEX" && -z "$OPT_SUB_HEX" ]]; then
+    SECRETS_FILE_REL="${CONFIG_DIR_REL}/authority-secrets.json"
+  fi
 
   case "${LOG_LEVEL,,}" in
     debug|info|warn|error) ;;
@@ -954,7 +987,7 @@ do_install() {
   fi
 
   local node_id="" sign_key="" box_key="" issuer_key="" issuer_key_id=""
-  local reality_pub="" awg_pub="" overlay_pub="" hy2_sha=""
+  local reality_pub="" awg_pub="" overlay_pub="" hy2_sha="" hy2_pub="" hy2_spki_sha=""
   if [[ -n "$pub_json" ]]; then
     node_id="$(json_get_str "$pub_json" "node_id")"
     sign_key="$(json_get_str "$pub_json" "sign_key")"
@@ -965,24 +998,22 @@ do_install() {
     awg_pub="$(json_get_str "$pub_json" "awg_public")"
     overlay_pub="$(json_get_str "$pub_json" "overlay_public")"
     hy2_sha="$(json_get_str "$pub_json" "hy2_cert_sha256")"
+    hy2_pub="$(json_get_str "$pub_json" "hy2_public_key")"
+    hy2_spki_sha="$(json_get_str "$pub_json" "hy2_spki_sha256")"
   fi
 
-  # 4. Write /etc/meshd/config.json when --network-id is provided.
+  # 4. Write /etc/meshd/config.json in one pass (using network_id_file if --network-id is omitted).
   local cfg_path="${CONFIG_DIR}/config.json"
   local cfg_changed=0
-  if [[ -n "$NETWORK_ID" ]]; then
-    if [[ -f "$cfg_path" ]] && ! manifest_has "config_file" "${CONFIG_DIR_REL}/config.json"; then
-      die "refusing to overwrite unmanaged config file $cfg_path"
-    fi
-    local cfg_json
-    cfg_json="$(build_config_json "$has_auth" "$has_node" "$sign_key" "$node_id")"
-    if write_atomic_file "$cfg_path" "0640" "$cfg_json" 1; then
-      cfg_changed=1
-    fi
-    manifest_add "config_file" "${CONFIG_DIR_REL}/config.json"
-  else
-    warn "--network-id not provided; skipping ${cfg_path} and service start until network_id is known."
+  if [[ -f "$cfg_path" ]] && ! manifest_has "config_file" "${CONFIG_DIR_REL}/config.json"; then
+    die "refusing to overwrite unmanaged config file $cfg_path"
   fi
+  local cfg_json
+  cfg_json="$(build_config_json "$has_auth" "$has_node" "$sign_key" "$node_id")"
+  if write_atomic_file "$cfg_path" "0640" "$cfg_json" 1; then
+    cfg_changed=1
+  fi
+  manifest_add "config_file" "${CONFIG_DIR_REL}/config.json"
 
   # 5. Install hardened systemd unit.
   local unit_content unit_changed=0
@@ -999,7 +1030,7 @@ do_install() {
     configure_firewall "$fw_backend"
   fi
 
-  # 7. Enable / start systemd unit.
+  # 7. Enable / start systemd unit when network_id and secrets (if configured) are present.
   local unit_name
   unit_name="$(basename "$UNIT_PATH_REL")"
   if [[ "$unit_changed" -eq 1 ]]; then
@@ -1007,7 +1038,20 @@ do_install() {
   fi
   run_cmd systemctl enable "$unit_name"
 
-  if [[ -n "$NETWORK_ID" && "$NO_START" -eq 0 ]]; then
+  local net_ready=0 secrets_ready=1
+  local nid_file_host="${MESHD_ROOT}${NETWORK_ID_FILE_REL}"
+  local sec_file_host=""
+  if [[ -n "$NETWORK_ID" ]] || [[ -n "$NETWORK_ID_FILE_REL" && -s "$nid_file_host" ]]; then
+    net_ready=1
+  fi
+  if [[ -n "$SECRETS_FILE_REL" ]]; then
+    sec_file_host="${MESHD_ROOT}${SECRETS_FILE_REL}"
+    if [[ ! -s "$sec_file_host" ]]; then
+      secrets_ready=0
+    fi
+  fi
+
+  if [[ "$net_ready" -eq 1 && "$secrets_ready" -eq 1 && "$NO_START" -eq 0 ]]; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
       run_cmd systemctl start "$unit_name"
     elif is_our_service_active; then
@@ -1036,11 +1080,26 @@ do_install() {
     log "awg_public=${awg_pub}"
     log "overlay_public=${overlay_pub}"
     log "hy2_cert_sha256=${hy2_sha}"
+    if [[ -n "$hy2_pub" ]]; then
+      log "hy2_public_key=${hy2_pub}"
+    fi
+    if [[ -n "$hy2_spki_sha" ]]; then
+      log "hy2_spki_sha256=${hy2_spki_sha}"
+    fi
   fi
-  if [[ -z "$NETWORK_ID" ]]; then
+  if [[ "$net_ready" -eq 0 || "$secrets_ready" -eq 0 ]]; then
     log ""
-    log "Next step: run bootstrap-admin.sh on your laptop to create the network and obtain network_id,"
-    log "then re-run install.sh with --network-id <NETWORK_ID> to write ${cfg_path} and start ${unit_name}."
+    log "VPS installation complete (pending network bootstrap; ${cfg_path} is ready)."
+    log "Next steps:"
+    log "  1. Run bootstrap-admin.sh on your laptop to create the network and export secrets."
+    if [[ -n "$SECRETS_FILE_REL" ]]; then
+      log "  2. Copy authority-secrets.json (mode 0600, owner ${SERVICE_USER}) to ${SECRETS_FILE_REL} on this VPS."
+    fi
+    if [[ -z "$NETWORK_ID" ]]; then
+      log "  3. Write network_id (64 lowercase hex chars) to ${NETWORK_ID_FILE_REL} on this VPS."
+    fi
+    log "  4. Start meshd: sudo systemctl start ${unit_name}"
+    log "  5. Push initial state from your laptop: meshctl sync push"
   fi
 }
 
