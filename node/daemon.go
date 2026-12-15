@@ -129,6 +129,14 @@ func (d *Daemon) ProbeStats() probesink.StatsSnapshot {
 	return d.probeSrv.Handler().Stats()
 }
 
+// ProbeSinkAddr returns the bound address of the probe-sink listener, or "".
+func (d *Daemon) ProbeSinkAddr() string {
+	if d.probeSrv == nil {
+		return ""
+	}
+	return d.probeSrv.Addr()
+}
+
 // LastApplied returns a clone of the last successfully applied DesiredNode.
 func (d *Daemon) LastApplied() (corenode.DesiredNode, bool) {
 	d.mu.Lock()

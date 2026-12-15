@@ -247,7 +247,6 @@ func TestAuthorityAndNodeConvergeUsersWithinOneSyncRound(t *testing.T) {
 	}
 
 	inAddr, inPort, _ := freeTCPAddr(t)
-	_, psPort, psAddr := freeTCPAddr(t)
 	stub := &srvnode.StubCompiler{
 		Inbounds: []srvnode.InboundTemplate{{
 			Tag:        "xhttp-in",
@@ -269,7 +268,7 @@ func TestAuthorityAndNodeConvergeUsersWithinOneSyncRound(t *testing.T) {
 		}},
 		ProbeSink: corenode.ProbeSink{
 			Enabled: true,
-			Port:    psPort,
+			Port:    18480,
 			Addrs:   []netip.Addr{netip.MustParseAddr("127.0.0.1")},
 		},
 	}
@@ -288,8 +287,7 @@ func TestAuthorityAndNodeConvergeUsersWithinOneSyncRound(t *testing.T) {
 		PollJitter:   0,
 		ProbeSink: config.ProbeSinkConfig{
 			Enabled:    true,
-			ListenAddr: psAddr,
-			Port:       psPort,
+			ListenAddr: "127.0.0.1:0",
 		},
 		Engine:   eng,
 		Compiler: stub,
@@ -388,7 +386,7 @@ func TestAuthorityAndNodeConvergeUsersWithinOneSyncRound(t *testing.T) {
 	}
 
 	// Verify probe sink responds and counts.
-	resp, err := http.Get("http://" + psAddr + "/ping")
+	resp, err := http.Get("http://" + nd.ProbeSinkAddr() + "/ping")
 	if err != nil {
 		t.Fatal(err)
 	}
