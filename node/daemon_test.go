@@ -546,15 +546,20 @@ func TestNodeRollbackOnErrApplyPartialAndKeyExpiry(t *testing.T) {
 
 	me := &mockEngine{}
 	nd, err := srvnode.NewDaemon(srvnode.Config{
-		NetworkID:   netID,
-		NodeID:      nodeID,
-		SignKey:     nodeSign,
-		BoxKey:      boxSK,
-		Authorities: []config.AuthorityPeer{{URL: "https://" + authSrv.Addr(), SignKey: hex.EncodeToString(authPub[:])}},
-		Engine:      me,
-		Compiler:    &staticCompiler{},
-		Clock:       clk,
-		Rand:        testRand{},
+		NetworkID: netID,
+		NodeID:    nodeID,
+		SignKey:   nodeSign,
+		BoxKey:    boxSK,
+		// The second authority is unreachable: its error must not hide the
+		// apply failure reported for the first one.
+		Authorities: []config.AuthorityPeer{
+			{URL: "https://" + authSrv.Addr(), SignKey: hex.EncodeToString(authPub[:])},
+			{URL: "https://127.0.0.1:1", SignKey: hex.EncodeToString(authPub[:])},
+		},
+		Engine:   me,
+		Compiler: &staticCompiler{},
+		Clock:    clk,
+		Rand:     testRand{},
 	})
 	if err != nil {
 		t.Fatal(err)
