@@ -1,0 +1,459 @@
+// meshd is the MeshVPN server daemon supporting authority and node roles.
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/netip"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	gosync "sync"
+	"syscall"
+	"time"
+
+	"meshvpn.local/core/env"
+	"meshvpn.local/core/sync"
+	"meshvpn.local/engine/meshbox"
+	"meshvpn.local/server/authority"
+	"meshvpn.local/server/config"
+	srvengine "meshvpn.local/server/engine"
+	"meshvpn.local/server/keys"
+	srvnode "meshvpn.local/server/node"
+)
+
+// Build metadata injected via -ldflags.
+var (
+	Version = "dev"
+	Commit  = "unknown"
+)
+
+func main() {
+	os.Exit(dispatch(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func usage(w io.Writer) int {
+	_, _ = fmt.Fprintf(w, `meshd (%s/%s)
+
+usage:
+  meshd init-keys --dir DIR [--authority] [--force] [--json]
+  meshd run --config FILE
+  meshd version
+`, runtime.GOOS, runtime.GOARCH)
+	return 2
+}
+
+func dispatch(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		return usage(stderr)
+	}
+	switch args[0] {
+	case "--version", "-version", "version":
+		_, _ = fmt.Fprintf(stdout, "meshd %s (%s) %s/%s %s\n", Version, Commit, runtime.GOOS, runtime.GOARCH, runtime.Version())
+		return 0
+	case "-h", "--help", "help":
+		usage(stdout)
+		return 0
+	case "init-keys":
+		if err := cmdInitKeys(args[1:], stdout, stderr); err != nil {
+			_, _ = fmt.Fprintf(stderr, "meshd init-keys: %v\n", err)
+			return 1
+		}
+		return 0
+	case "run":
+		if err := cmdRun(args[1:], stderr); err != nil {
+			_, _ = fmt.Fprintf(stderr, "meshd run: %v\n", err)
+			return 1
+		}
+		return 0
+	default:
+		return usage(stderr)
+	}
+}
+
+func cmdInitKeys(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("init-keys", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", "", "directory to store generated keys")
+	withAuth := fs.Bool("authority", false, "also generate authority issuer key")
+	force := fs.Bool("force", false, "overwrite existing keys")
+	jsonOut := fs.Bool("json", false, "print public key metadata as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*dir) == "" || fs.NArg() != 0 {
+		return errors.New("need --dir DIR")
+	}
+	info, err := keys.InitKeys(*dir, keys.InitOptions{
+		WithAuthority: *withAuth,
+		Force:         *force,
+		Rand:          rand.Reader,
+	})
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(info)
+	}
+	_, _ = fmt.Fprintf(stdout, "node_id=%s\nsign_key=%s\nbox_key=%s\n", info.NodeID, info.SignKey, info.BoxKey)
+	if info.IssuerKey != "" {
+		_, _ = fmt.Fprintf(stdout, "issuer_key_id=%s\nissuer_key=%s\n", info.IssuerKeyID, info.IssuerKey)
+	}
+	return nil
+}
+
+func cmdRun(args []string, stderr io.Writer) error {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath := fs.String("config", "", "path to meshd JSON config file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*cfgPath) == "" || fs.NArg() != 0 {
+		return errors.New("need --config FILE")
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	return runDaemon(ctx, cfg, stderr)
+}
+
+func runDaemon(ctx context.Context, cfg *config.Config, stderr io.Writer) error {
+	log := newLogger(stderr, cfg.LogLevel)
+	ks, err := keys.LoadKeys(cfg.KeyDir)
+	if err != nil {
+		return err
+	}
+	defer ks.Close()
+
+	netID, err := cfg.NetworkIDHash()
+	if err != nil {
+		return err
+	}
+	clk := realClock{}
+	rnd := realRand{}
+
+	var authSrv *authority.Server
+	if cfg.HasRole(config.RoleAuthority) {
+		if ks.IssuerKey == nil {
+			return errors.New("authority role requires issuer.key (run meshd init-keys --authority)")
+		}
+		var store sync.Store
+		if cfg.DataDir != "" {
+			ds, err := openDirStorage(filepath.Join(cfg.DataDir, "authority"))
+			if err != nil {
+				return err
+			}
+			ms, err := sync.OpenStorageStore(ds)
+			if err != nil {
+				return err
+			}
+			store = ms
+		} else {
+			store = sync.NewMemStore()
+		}
+		sec, err := secretsFromConfig(cfg.Authority.SecretGen, cfg.Authority.Secrets)
+		if err != nil {
+			return err
+		}
+		authSrv, err = authority.NewServer(authority.ServerConfig{
+			NetworkID:           netID,
+			AuthorityID:         ks.NodeID,
+			SignKey:             ks.SignKey,
+			IssuerKey:           *ks.IssuerKey,
+			ListenAddr:          cfg.Authority.ListenAddr,
+			PublicSubListenAddr: cfg.Authority.PublicSubListenAddr,
+			PublicTLSCertPath:   cfg.Authority.TLSCertPath,
+			PublicTLSKeyPath:    cfg.Authority.TLSKeyPath,
+			Peers:               cfg.Authority.Peers,
+			SyncInterval:        cfg.Authority.SyncInterval.Duration(),
+			RequestTimeout:      cfg.Authority.RequestTimeout.Duration(),
+			SyncOpsTimeout:      cfg.Authority.SyncOpsTimeout.Duration(),
+			BundleTTL:           cfg.Authority.BundleTTL.Duration(),
+			Store:               store,
+			Clock:               clk,
+			Rand:                rnd,
+			Secrets:             sec,
+			Logger:              log.With("role", "authority"),
+		})
+		if err != nil {
+			return err
+		}
+		if err := authSrv.Start(ctx); err != nil {
+			return err
+		}
+		log.Info("authority started", "listen", authSrv.Addr())
+		defer func() { _ = authSrv.Close() }()
+	}
+
+	var nodeDaemon *srvnode.Daemon
+	if cfg.HasRole(config.RoleNode) {
+		mbSrv, err := meshbox.NewServer(meshbox.ServerConfig{LogLevel: cfg.Node.LogLevel})
+		if err != nil {
+			return err
+		}
+		eng, err := srvengine.NewAdapter(mbSrv, ks)
+		if err != nil {
+			_ = mbSrv.Close()
+			return err
+		}
+		var ovPtr *netip.Addr
+		if cfg.Node.OverlayAddr != "" {
+			a, err := netip.ParseAddr(cfg.Node.OverlayAddr)
+			if err != nil {
+				_ = eng.Close()
+				return err
+			}
+			ovPtr = &a
+		}
+		nodeDaemon, err = srvnode.NewDaemon(srvnode.Config{
+			NetworkID:    netID,
+			NodeID:       ks.NodeID,
+			SignKey:      ks.SignKey,
+			BoxKey:       ks.BoxKey,
+			Authorities:  cfg.Node.Authorities,
+			PollInterval: cfg.Node.PollInterval.Duration(),
+			PollJitter:   cfg.Node.PollJitter.Duration(),
+			OverlayAddr:  ovPtr,
+			ProbeSink:    cfg.Node.ProbeSink,
+			Engine:       eng,
+			Compiler:     &srvnode.StubCompiler{},
+			Clock:        clk,
+			Rand:         rnd,
+			Logger:       log.With("role", "node"),
+		})
+		if err != nil {
+			_ = eng.Close()
+			return err
+		}
+		defer func() { _ = nodeDaemon.Close() }()
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- nodeDaemon.Run(ctx)
+		}()
+		select {
+		case <-ctx.Done():
+			if err := <-errCh; err != nil && !errors.Is(err, context.Canceled) {
+				return err
+			}
+			return nil
+		case err := <-errCh:
+			return err
+		}
+	}
+
+	<-ctx.Done()
+	return nil
+}
+
+func secretsFromConfig(gen uint64, cfg *config.AuthoritySecrets) (authority.SecretsSnapshot, error) {
+	var out authority.SecretsSnapshot
+	out.SecretGen = gen
+	if cfg == nil {
+		return out, nil
+	}
+	out.GRotatedAtUnix = cfg.GRotatedAtUnixSec
+	out.GGraceSec = cfg.GGraceSec
+	if cfg.CredSecretHex != "" {
+		b, err := hex.DecodeString(cfg.CredSecretHex)
+		if err != nil || len(b) != 32 {
+			return out, errors.New("invalid cred_secret_hex")
+		}
+		copy(out.CredSecret[:], b)
+		out.HasCredSecret = true
+		keys.Zeroize(b)
+	}
+	if cfg.PseudoSecretHex != "" {
+		b, err := hex.DecodeString(cfg.PseudoSecretHex)
+		if err != nil || len(b) != 32 {
+			return out, errors.New("invalid pseudo_secret_hex")
+		}
+		copy(out.PseudoSecret[:], b)
+		out.HasPseudoSecret = true
+		keys.Zeroize(b)
+	}
+	if cfg.SubSecretHex != "" {
+		b, err := hex.DecodeString(cfg.SubSecretHex)
+		if err != nil || len(b) != 32 {
+			return out, errors.New("invalid sub_secret_hex")
+		}
+		copy(out.SubSecret[:], b)
+		out.HasSubSecret = true
+		keys.Zeroize(b)
+	}
+	if cfg.PrevSubSecretHex != "" {
+		b, err := hex.DecodeString(cfg.PrevSubSecretHex)
+		if err != nil || len(b) != 32 {
+			return out, errors.New("invalid prev_sub_secret_hex")
+		}
+		var prev [32]byte
+		copy(prev[:], b)
+		out.PrevSubSecret = &prev
+		keys.Zeroize(b)
+	}
+	return out, nil
+}
+
+func newLogger(w io.Writer, level string) *slog.Logger {
+	var lvl slog.Level
+	switch strings.ToLower(level) {
+	case "debug":
+		lvl = slog.LevelDebug
+	case "warn":
+		lvl = slog.LevelWarn
+	case "error":
+		lvl = slog.LevelError
+	default:
+		lvl = slog.LevelInfo
+	}
+	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: lvl}))
+}
+
+type realClock struct{}
+
+func (realClock) Now() int64 { return time.Now().UnixMilli() }
+func (realClock) AfterFunc(delay int64, f func()) env.Timer {
+	return time.AfterFunc(time.Duration(delay)*time.Millisecond, f)
+}
+
+type realRand struct{}
+
+func (realRand) Uint64() uint64 {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return uint64(b[0]) | uint64(b[1])<<8 | uint64(b[2])<<16 | uint64(b[3])<<24 |
+		uint64(b[4])<<32 | uint64(b[5])<<40 | uint64(b[6])<<48 | uint64(b[7])<<56
+}
+func (r realRand) IntN(n int) int {
+	if n <= 0 {
+		panic("IntN: non-positive n")
+	}
+	return int(r.Uint64() % uint64(n)) //nolint:gosec // n > 0 checked above
+}
+func (realRand) Read(p []byte) (int, error) { return rand.Read(p) }
+
+// dirStorage implements env.Storage over a local directory with 0600 files.
+type dirStorage struct {
+	root string
+	mu   gosync.Mutex
+}
+
+func openDirStorage(root string) (*dirStorage, error) {
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return nil, err
+	}
+	return &dirStorage{root: root}, nil
+}
+
+func (s *dirStorage) keyPath(k string) string {
+	return filepath.Join(s.root, hex.EncodeToString([]byte(k)))
+}
+
+func (s *dirStorage) Get(key string) ([]byte, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, err := os.ReadFile(s.keyPath(key))
+	if err != nil {
+		return nil, false
+	}
+	return b, true
+}
+
+func (s *dirStorage) Put(key string, val []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = writeAtomic0600(s.keyPath(key), val)
+}
+
+func (s *dirStorage) Delete(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = os.Remove(s.keyPath(key))
+}
+
+func (s *dirStorage) Keys(prefix string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entries, err := os.ReadDir(s.root)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		rawKey, err := hex.DecodeString(e.Name())
+		if err != nil {
+			continue
+		}
+		k := string(rawKey)
+		if strings.HasPrefix(k, prefix) {
+			out = append(out, k)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (s *dirStorage) Apply(b *env.Batch) error {
+	if b == nil || b.Len() == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, op := range b.Ops {
+		p := s.keyPath(op.Key)
+		if op.Delete {
+			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			continue
+		}
+		if err := writeAtomic0600(p, op.Val); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *dirStorage) Sync() error { return nil }
+
+func writeAtomic0600(path string, val []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return err
+	}
+	if _, err := tmp.Write(val); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	return os.Rename(name, path)
+}
