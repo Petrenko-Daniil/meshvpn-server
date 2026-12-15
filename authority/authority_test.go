@@ -608,6 +608,42 @@ func TestAuthorityAuthzAndStaleBundle(t *testing.T) {
 		t.Fatalf("cross-node GetBundle status = %d, want 403", resp.StatusCode)
 	}
 
+	// A Node with the "authority" role (authority,node meshd) fetches its own
+	// node bundle; another node's bundle stays forbidden.
+	peerClient := mTLSClient(t, tn.auth2Sign, a1Pub[:])
+	ownReq := &sync.GetBundleRequest{
+		Version:   1,
+		NetworkID: tn.netID[:],
+		Audience:  sync.Audience{Kind: sync.AudienceNode, ID: tn.auth2ID[:]},
+	}
+	raw, _ = ownReq.Encode()
+	resp, err = peerClient.Post(baseURL+sync.PathGetBundle, "application/cbor", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("authority node own GetBundle status = %d, want 200", resp.StatusCode)
+	}
+	if ownResp, err := sync.DecodeGetBundleResponse(ownBody); err != nil || ownResp.Status != sync.BundleOK {
+		t.Fatalf("authority node own GetBundle = (%+v, %v), want BundleOK", ownResp, err)
+	}
+	crossReq := &sync.GetBundleRequest{
+		Version:   1,
+		NetworkID: tn.netID[:],
+		Audience:  sync.Audience{Kind: sync.AudienceNode, ID: tn.nodeID[:]},
+	}
+	raw, _ = crossReq.Encode()
+	resp, err = peerClient.Post(baseURL+sync.PathGetBundle, "application/cbor", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("authority node cross-node GetBundle status = %d, want 403", resp.StatusCode)
+	}
+
 	// Unknown KnownChainHead triggers BundleStale.
 	staleReq := &sync.GetBundleRequest{
 		Version:        1,
