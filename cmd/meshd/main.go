@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"meshvpn.local/core/bundle"
+	"meshvpn.local/core/chain"
 	"meshvpn.local/core/env"
 	"meshvpn.local/core/sync"
 	"meshvpn.local/engine/meshbox"
@@ -112,6 +113,8 @@ func cmdInitKeys(args []string, stdout, stderr io.Writer) error {
 	if info.IssuerKey != "" {
 		_, _ = fmt.Fprintf(stdout, "issuer_key_id=%s\nissuer_key=%s\n", info.IssuerKeyID, info.IssuerKey)
 	}
+	_, _ = fmt.Fprintf(stdout, "reality_public=%s\nawg_public=%s\noverlay_public=%s\nhy2_cert_sha256=%s\nhy2_public_key=%s\nhy2_spki_sha256=%s\n",
+		info.RealityPublic, info.AWGPublic, info.OverlayPublic, info.Hy2CertSHA256, info.Hy2PublicKey, info.Hy2SPKISHA256)
 	return nil
 }
 
@@ -135,6 +138,10 @@ func cmdRun(args []string, stderr io.Writer) error {
 }
 
 func runDaemon(ctx context.Context, cfg *config.Config, stderr io.Writer) error {
+	return runDaemonWithPoll(ctx, cfg, stderr, time.Second)
+}
+
+func runDaemonWithPoll(ctx context.Context, cfg *config.Config, stderr io.Writer, netIDPoll time.Duration) error {
 	log := newLogger(stderr, cfg.LogLevel)
 	ks, err := keys.LoadKeys(cfg.KeyDir)
 	if err != nil {
@@ -142,18 +149,22 @@ func runDaemon(ctx context.Context, cfg *config.Config, stderr io.Writer) error 
 	}
 	defer ks.Close()
 
-	netID, err := cfg.NetworkIDHash()
+	if cfg.HasRole(config.RoleAuthority) && ks.IssuerKey == nil {
+		return errors.New("authority role requires issuer.key (run meshd init-keys --authority)")
+	}
+
+	netID, ready, err := waitForNetworkID(ctx, cfg, netIDPoll, log)
 	if err != nil {
 		return err
+	}
+	if !ready {
+		return nil
 	}
 	clk := realClock{}
 	rnd := realRand{}
 
 	var authSrv *authority.Server
 	if cfg.HasRole(config.RoleAuthority) {
-		if ks.IssuerKey == nil {
-			return errors.New("authority role requires issuer.key (run meshd init-keys --authority)")
-		}
 		var store sync.Store
 		if cfg.DataDir != "" {
 			ds, err := openDirStorage(filepath.Join(cfg.DataDir, "authority"))
@@ -168,7 +179,22 @@ func runDaemon(ctx context.Context, cfg *config.Config, stderr io.Writer) error 
 		} else {
 			store = sync.NewMemStore()
 		}
-		sec, err := secretsFromConfig(cfg.Authority.SecretGen, cfg.Authority.Secrets)
+		secGen := cfg.Authority.SecretGen
+		secCfg := cfg.Authority.Secrets
+		if cfg.Authority.SecretsFile != "" {
+			fileGen, fileSec, err := config.LoadAuthoritySecretsFile(cfg.Authority.SecretsFile, netID)
+			if err != nil {
+				return err
+			}
+			if secGen != 0 && fileGen != 0 && secGen != fileGen {
+				return fmt.Errorf("authority secret_gen (%d) conflicts with secrets_file secret_gen (%d)", secGen, fileGen)
+			}
+			if secGen == 0 {
+				secGen = fileGen
+			}
+			secCfg = fileSec
+		}
+		sec, err := secretsFromConfig(secGen, secCfg)
 		if err != nil {
 			return err
 		}
@@ -261,6 +287,30 @@ func runDaemon(ctx context.Context, cfg *config.Config, stderr io.Writer) error 
 
 	<-ctx.Done()
 	return nil
+}
+
+func waitForNetworkID(ctx context.Context, cfg *config.Config, pollInterval time.Duration, log *slog.Logger) (chain.Hash, bool, error) {
+	netID, ready, err := config.ResolveNetworkID(cfg)
+	if err != nil || ready {
+		return netID, ready, err
+	}
+	log.Info("waiting for network_id", "path", cfg.NetworkIDFile)
+	if pollInterval <= 0 {
+		pollInterval = time.Second
+	}
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return chain.Hash{}, false, nil
+		case <-ticker.C:
+			netID, ready, err = config.ResolveNetworkID(cfg)
+			if err != nil || ready {
+				return netID, ready, err
+			}
+		}
+	}
 }
 
 func probeSinkFromConfig(cfg config.ProbeSinkConfig) *bundle.ProbeSink {

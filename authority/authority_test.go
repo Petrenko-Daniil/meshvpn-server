@@ -713,3 +713,70 @@ func TestAuthoritySubmitOpRetryAfterHeader(t *testing.T) {
 		t.Fatalf("Retry-After header = %q (err=%v), want > 1", resp2.Header.Get("Retry-After"), err)
 	}
 }
+
+func TestEmptyAuthorityBootstrapSubmitOp(t *testing.T) {
+	t.Parallel()
+	tn := newTestNet(t)
+	clk := &realClock{}
+	srv, err := NewServer(ServerConfig{
+		NetworkID:   tn.netID,
+		AuthorityID: tn.auth1ID,
+		SignKey:     tn.auth1Sign,
+		IssuerKey:   tn.issuer1,
+		ListenAddr:  "127.0.0.1:0",
+		Store:       sync.NewMemStore(), // intentionally empty
+		Clock:       clk,
+		Rand:        realRand{},
+		Secrets:     tn.secrets,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := srv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	authPub := tn.auth1Sign.Public()
+	url := "https://" + srv.Addr() + sync.PathSubmitOp
+
+	// Unrelated key (not in Genesis chain) must be rejected with 401.
+	stranger := makeKey(t, 99)
+	strangerClient := mTLSClient(t, stranger, ed25519.PublicKey(authPub[:]))
+	reqValid := &sync.SubmitOpRequest{
+		Version:   1,
+		NetworkID: tn.netID[:],
+		Op:        tn.initialOps[0],
+		AUMs:      tn.aums,
+	}
+	rawValid, _ := reqValid.Encode()
+	respBad, err := strangerClient.Post(url, "application/cbor", bytes.NewReader(rawValid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respBad.Body.Close()
+	if respBad.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("stranger SubmitOp status = %d, want 401", respBad.StatusCode)
+	}
+
+	// Valid admin key with Genesis-anchored AUMs bootstraps the empty authority.
+	adminClient := mTLSClient(t, tn.admin, ed25519.PublicKey(authPub[:]))
+	respOK, err := adminClient.Post(url, "application/cbor", bytes.NewReader(rawValid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyOK, _ := io.ReadAll(respOK.Body)
+	_ = respOK.Body.Close()
+	if respOK.StatusCode != http.StatusOK {
+		t.Fatalf("bootstrap SubmitOp status = %d (%q), want 200", respOK.StatusCode, bodyOK)
+	}
+	sResp, err := sync.DecodeSubmitOpResponse(bodyOK)
+	if err != nil || sResp.Status != sync.SubmitAccepted {
+		t.Fatalf("bootstrap SubmitOpResponse = (%+v, %v), want accepted", sResp, err)
+	}
+	if _, hasHead := srv.Store().ChainHead(); !hasHead {
+		t.Fatal("expected ChainHead to be populated after bootstrap SubmitOp")
+	}
+}

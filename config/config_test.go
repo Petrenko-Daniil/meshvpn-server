@@ -2,8 +2,12 @@ package config
 
 import (
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"meshvpn.local/core/chain"
 )
 
 var testNetID = strings.Repeat("a", 64)
@@ -123,6 +127,18 @@ func TestConfigValidationRejectsInvalid(t *testing.T) {
 			json: `{"roles": ["node"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "node": {"authorities": [{"url": "https://127.0.0.1:8443"}], "poll_interval": "5s", "poll_jitter": "10s"}}`,
 		},
 		{
+			name: "missing network_id and network_id_file",
+			json: `{"roles": ["authority"], "key_dir": "/tmp/k", "authority": {"listen_addr": "127.0.0.1:8443"}}`,
+		},
+		{
+			name: "both network_id and network_id_file",
+			json: `{"roles": ["authority"], "network_id": "` + testNetID + `", "network_id_file": "/tmp/nid", "key_dir": "/tmp/k", "authority": {"listen_addr": "127.0.0.1:8443"}}`,
+		},
+		{
+			name: "both secrets and secrets_file",
+			json: `{"roles": ["authority"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "authority": {"listen_addr": "127.0.0.1:8443", "secrets_file": "/tmp/sec.json", "secrets": {"cred_secret_hex": "` + testNetID + `"}}}`,
+		},
+		{
 			name: "unknown json field",
 			json: `{"roles": ["authority"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "extra": 1, "authority": {"listen_addr": "127.0.0.1:8443"}}`,
 		},
@@ -149,5 +165,75 @@ func TestAuthoritySecretsRedacted(t *testing.T) {
 	}
 	if lv := s.LogValue(); lv.Kind() != slog.KindString || lv.String() != "[redacted]" {
 		t.Fatalf("LogValue = %v, want [redacted]", lv)
+	}
+}
+
+func TestResolveNetworkIDAndLoadSecretsFile(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	nidPath := filepath.Join(dir, "network_id")
+	cfg, err := Parse([]byte(`{
+		"roles": ["authority"],
+		"network_id_file": "` + filepath.ToSlash(nidPath) + `",
+		"key_dir": "/tmp/k",
+		"authority": {
+			"listen_addr": "127.0.0.1:8443",
+			"secrets_file": "` + filepath.ToSlash(filepath.Join(dir, "secrets.json")) + `"
+		}
+	}`))
+	if err != nil {
+		t.Fatalf("Parse pending network_id_file config: %v", err)
+	}
+	if _, ready, err := ResolveNetworkID(cfg); err != nil || ready {
+		t.Fatalf("missing file: got ready=%v err=%v, want (false, nil)", ready, err)
+	}
+	if err := os.WriteFile(nidPath, []byte("   \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ready, err := ResolveNetworkID(cfg); err != nil || ready {
+		t.Fatalf("empty file: got ready=%v err=%v, want (false, nil)", ready, err)
+	}
+	if err := os.WriteFile(nidPath, []byte("not-hex\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ResolveNetworkID(cfg); err == nil {
+		t.Fatal("expected error for malformed network_id_file")
+	}
+	if err := os.WriteFile(nidPath, []byte(testNetID+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	netHash, ready, err := ResolveNetworkID(cfg)
+	if err != nil || !ready || netHash == (chain.Hash{}) {
+		t.Fatalf("valid network_id_file: got (%x, %v, %v)", netHash, ready, err)
+	}
+
+	secPath := filepath.Join(dir, "secrets.json")
+	secJSON := `{
+		"version": 1,
+		"network_id": "` + testNetID + `",
+		"secret_gen": 2,
+		"cred_secret_hex": "` + strings.Repeat("1", 64) + `",
+		"pseudo_secret_hex": "` + strings.Repeat("2", 64) + `",
+		"sub_secret_hex": "` + strings.Repeat("3", 64) + `"
+	}`
+	if err := os.WriteFile(secPath, []byte(secJSON), 0o644); err != nil { //nolint:gosec // testing insecure permission check
+		t.Fatal(err)
+	}
+	if _, _, err := LoadAuthoritySecretsFile(secPath, netHash); err == nil {
+		t.Fatal("expected LoadAuthoritySecretsFile to reject 0644 permissions")
+	}
+	if err := os.Chmod(secPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wrongNet := chain.Hash{0xff}
+	if _, _, err := LoadAuthoritySecretsFile(secPath, wrongNet); err == nil {
+		t.Fatal("expected LoadAuthoritySecretsFile to reject mismatched network_id")
+	}
+	gen, sec, err := LoadAuthoritySecretsFile(secPath, netHash)
+	if err != nil {
+		t.Fatalf("LoadAuthoritySecretsFile: %v", err)
+	}
+	if gen != 2 || sec.CredSecretHex != strings.Repeat("1", 64) {
+		t.Fatalf("unexpected loaded secrets: gen=%d sec=%+v", gen, sec)
 	}
 }

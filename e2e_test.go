@@ -6,7 +6,6 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -21,7 +20,6 @@ import (
 	"meshvpn.local/core/bundle"
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/compile"
-	"meshvpn.local/core/creds"
 	"meshvpn.local/core/crypto"
 	"meshvpn.local/core/env"
 	"meshvpn.local/core/hlc"
@@ -157,14 +155,10 @@ func TestEndToEndMeshctlAuthorityNodeMeshbox(t *testing.T) {
 	runMeshctl(t, nowMs, "--state-dir", stateDir, "--json",
 		"key", "add", "--authority-issuer", "--public-key", authPub.IssuerKey, "--label", "auth-e2e")
 
-	// 3. Seed authority Store with the trust chain and initial Network op from meshctl.
+	// 3. Export 0600 authority secrets via meshctl and load them via server/config.
 	w, err := meshctl.OpenWorkspace(stateDir, clk.Now, rand.Reader)
 	if err != nil {
 		t.Fatalf("open meshctl workspace: %v", err)
-	}
-	owner, err := meshctl.LoadOwnerSecrets(stateDir, nil, io.Discard)
-	if err != nil {
-		t.Fatalf("load owner secrets: %v", err)
 	}
 	var netID chain.Hash
 	netBytes, err := hex.DecodeString(w.Config.NetworkID)
@@ -173,57 +167,31 @@ func TestEndToEndMeshctlAuthorityNodeMeshbox(t *testing.T) {
 	}
 	copy(netID[:], netBytes)
 
-	authStore := sync.NewMemStore()
-	head, ok := w.Store.ChainHead()
-	if !ok {
-		t.Fatal("missing initial chain head in meshctl store")
-	}
-	aums, err := w.Store.ChainPath(head)
-	if err != nil {
-		t.Fatalf("meshctl chain path: %v", err)
-	}
-	for _, aum := range aums {
-		if _, _, err := authStore.AddAUM(aum); err != nil {
-			t.Fatalf("seed authority AUM: %v", err)
-		}
-	}
-	for _, h := range w.Store.OpHashes() {
-		copies, has := w.Store.GetOps(h)
-		if !has {
-			continue
-		}
-		for _, opRaw := range copies {
-			if _, _, err := authStore.PutOp(opRaw); err != nil {
-				t.Fatalf("seed authority op: %v", err)
-			}
-		}
-	}
+	secretsPath := filepath.Join(tmp, "authority-secrets.json")
+	runMeshctl(t, nowMs, "--state-dir", stateDir,
+		"authority", "secrets", "export", "--out", secretsPath)
 
-	credSec, err := creds.CredSecret(owner.MasterSecret, netID[:], 1)
+	secGen, cfgSec, err := config.LoadAuthoritySecretsFile(secretsPath, netID)
 	if err != nil {
-		t.Fatal(err)
-	}
-	pseudoSec, err := creds.PseudoSecret(owner.MasterSecret, netID[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	subSec, err := creds.SubSecret(owner.MasterSecret, netID[:], 1)
-	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("LoadAuthoritySecretsFile: %v", err)
 	}
 	var sec authority.SecretsSnapshot
-	sec.SecretGen = 1
+	sec.SecretGen = secGen
 	sec.HasCredSecret = true
 	sec.HasPseudoSecret = true
 	sec.HasSubSecret = true
-	copy(sec.CredSecret[:], credSec)
-	copy(sec.PseudoSecret[:], pseudoSec)
-	copy(sec.SubSecret[:], subSec)
+	credBytes, _ := hex.DecodeString(cfgSec.CredSecretHex)
+	pseudoBytes, _ := hex.DecodeString(cfgSec.PseudoSecretHex)
+	subBytes, _ := hex.DecodeString(cfgSec.SubSecretHex)
+	copy(sec.CredSecret[:], credBytes)
+	copy(sec.PseudoSecret[:], pseudoBytes)
+	copy(sec.SubSecret[:], subBytes)
 
-	// 4. Start the real HTTPS/mTLS authority server with DefaultCompiler (core/compile).
+	// 4. Start the real HTTPS/mTLS authority server with an EMPTY store (no manual seeding).
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
+	authStore := sync.NewMemStore()
 	authSrv, err := authority.NewServer(authority.ServerConfig{
 		NetworkID:   netID,
 		AuthorityID: authKS.NodeID,
@@ -247,6 +215,18 @@ func TestEndToEndMeshctlAuthorityNodeMeshbox(t *testing.T) {
 	runMeshctl(t, nowMs, "--state-dir", stateDir,
 		"authority", "add", "--url", authURL, "--sign-key", authPub.SignKey, "--node-id", authPub.NodeID)
 
+	// Push Genesis, AddKey(admin), AddKey(issuer), and initial Network op via `meshctl sync push`.
+	pushOut := runMeshctl(t, nowMs, "--state-dir", stateDir, "--json", "sync", "push")
+	var pushResp struct {
+		OK          bool `json:"ok"`
+		Authorities []struct {
+			Accepted int `json:"accepted"`
+		} `json:"authorities"`
+	}
+	if err := json.Unmarshal([]byte(pushOut), &pushResp); err != nil || !pushResp.OK || len(pushResp.Authorities) != 1 || pushResp.Authorities[0].Accepted != 1 {
+		t.Fatalf("sync push resp = %q (%v), want ok with 1 accepted Network op", pushOut, err)
+	}
+
 	// 5. Provision profile, node, user, and device live via meshctl -> authority.
 	nowMs += 1000
 	clk.ms.Store(nowMs)
@@ -264,10 +244,6 @@ func TestEndToEndMeshctlAuthorityNodeMeshbox(t *testing.T) {
 		t.Fatalf("profile add resp = %q (%v), want accepted", profOut, err)
 	}
 
-	rawRealityPub, err := base64.RawURLEncoding.DecodeString(nodePub.RealityPublic)
-	if err != nil || len(rawRealityPub) != 32 {
-		t.Fatalf("decode node RealityPublic: %v", err)
-	}
 	epPort := probeFreeTCPPort(t)
 	nowMs += 1000
 	clk.ms.Store(nowMs)
@@ -279,7 +255,7 @@ func TestEndToEndMeshctlAuthorityNodeMeshbox(t *testing.T) {
 		"--overlay", "100.64.0.10",
 		"--endpoint", "ref=ep1,addr=192.0.2.10,port="+strconv.Itoa(int(epPort))+",profile=reality-e2e,bucket=default",
 		"--region", "EU",
-		"--reality-key", hex.EncodeToString(rawRealityPub),
+		"--reality-key", nodePub.RealityPublic,
 		"--reality-short-id", "0102")
 	var nodeResp struct {
 		Status string `json:"status"`

@@ -79,13 +79,14 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 
 // Config configures a meshd process.
 type Config struct {
-	Roles     []string         `json:"roles"`
-	NetworkID string           `json:"network_id"`
-	KeyDir    string           `json:"key_dir"`
-	DataDir   string           `json:"data_dir,omitempty"`
-	LogLevel  string           `json:"log_level,omitempty"`
-	Authority *AuthorityConfig `json:"authority,omitempty"`
-	Node      *NodeConfig      `json:"node,omitempty"`
+	Roles         []string         `json:"roles"`
+	NetworkID     string           `json:"network_id,omitempty"`
+	NetworkIDFile string           `json:"network_id_file,omitempty"`
+	KeyDir        string           `json:"key_dir"`
+	DataDir       string           `json:"data_dir,omitempty"`
+	LogLevel      string           `json:"log_level,omitempty"`
+	Authority     *AuthorityConfig `json:"authority,omitempty"`
+	Node          *NodeConfig      `json:"node,omitempty"`
 }
 
 // AuthorityConfig configures the authority role.
@@ -101,6 +102,7 @@ type AuthorityConfig struct {
 	BundleTTL           Duration          `json:"bundle_ttl,omitempty"`
 	SecretGen           uint64            `json:"secret_gen,omitempty"`
 	Secrets             *AuthoritySecrets `json:"secrets,omitempty"`
+	SecretsFile         string            `json:"secrets_file,omitempty"`
 }
 
 // AuthoritySecrets holds authority secret keys (hex-encoded 32-byte values)
@@ -221,6 +223,102 @@ func (c *Config) NetworkIDHash() (chain.Hash, error) {
 	return parseHash32(c.NetworkID)
 }
 
+// ResolveNetworkID resolves the network ID from c.NetworkID or c.NetworkIDFile.
+// If c.NetworkIDFile is configured and does not exist yet (or is empty),
+// it returns (zero, false, nil) so meshd can wait in pending bootstrap state.
+func ResolveNetworkID(c *Config) (chain.Hash, bool, error) {
+	if c.NetworkID != "" {
+		h, err := parseHash32(c.NetworkID)
+		if err != nil {
+			return chain.Hash{}, false, err
+		}
+		return h, true, nil
+	}
+	if strings.TrimSpace(c.NetworkIDFile) == "" {
+		return chain.Hash{}, false, errors.New("config: network_id or network_id_file is required")
+	}
+	raw, err := os.ReadFile(c.NetworkIDFile) //nolint:gosec // operator-supplied network_id_file path
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return chain.Hash{}, false, nil
+		}
+		return chain.Hash{}, false, fmt.Errorf("config: read network_id_file %s: %w", c.NetworkIDFile, err)
+	}
+	s := strings.TrimSpace(string(raw))
+	if s == "" {
+		return chain.Hash{}, false, nil
+	}
+	h, err := parseHash32(s)
+	if err != nil {
+		return chain.Hash{}, false, fmt.Errorf("config: network_id_file %s: %w", c.NetworkIDFile, err)
+	}
+	return h, true, nil
+}
+
+type secretsFileDoc struct {
+	Version           uint8  `json:"version,omitempty"`
+	NetworkID         string `json:"network_id,omitempty"`
+	SecretGen         uint64 `json:"secret_gen,omitempty"`
+	CredSecretHex     string `json:"cred_secret_hex,omitempty"`
+	PseudoSecretHex   string `json:"pseudo_secret_hex,omitempty"`
+	SubSecretHex      string `json:"sub_secret_hex,omitempty"`
+	PrevSubSecretHex  string `json:"prev_sub_secret_hex,omitempty"`
+	GRotatedAtUnixSec uint64 `json:"g_rotated_at_unix,omitempty"`
+	GGraceSec         uint64 `json:"g_grace_sec,omitempty"`
+}
+
+// LoadAuthoritySecretsFile reads a 0600 JSON secrets file exported by
+// `meshctl authority secrets export` and validates its permissions, network_id,
+// and hex secret fields.
+func LoadAuthoritySecretsFile(path string, expectedNetID chain.Hash) (uint64, *AuthoritySecrets, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, nil, fmt.Errorf("config: stat authority.secrets_file %s: %w", path, err)
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return 0, nil, fmt.Errorf("config: authority.secrets_file %s has insecure permissions %04o (want 0600)", path, perm)
+	}
+	raw, err := os.ReadFile(path) //nolint:gosec // operator-supplied secrets_file path
+	if err != nil {
+		return 0, nil, fmt.Errorf("config: read authority.secrets_file %s: %w", path, err)
+	}
+	defer clear(raw)
+
+	var doc secretsFileDoc
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&doc); err != nil {
+		return 0, nil, fmt.Errorf("config: parse authority.secrets_file %s: %w", path, err)
+	}
+	if doc.Version != 0 && doc.Version != 1 {
+		return 0, nil, fmt.Errorf("config: authority.secrets_file %s: unsupported version %d", path, doc.Version)
+	}
+	if doc.NetworkID != "" {
+		nid, err := parseHash32(doc.NetworkID)
+		if err != nil {
+			return 0, nil, fmt.Errorf("config: authority.secrets_file %s network_id: %w", path, err)
+		}
+		if nid != expectedNetID {
+			return 0, nil, fmt.Errorf("config: authority.secrets_file %s network_id mismatch", path)
+		}
+	}
+	if doc.SecretGen > 1<<63-1 {
+		return 0, nil, fmt.Errorf("config: authority.secrets_file %s secret_gen exceeds 2^63-1", path)
+	}
+	sec := &AuthoritySecrets{
+		CredSecretHex:     doc.CredSecretHex,
+		PseudoSecretHex:   doc.PseudoSecretHex,
+		SubSecretHex:      doc.SubSecretHex,
+		PrevSubSecretHex:  doc.PrevSubSecretHex,
+		GRotatedAtUnixSec: doc.GRotatedAtUnixSec,
+		GGraceSec:         doc.GGraceSec,
+	}
+	if err := sec.validate(); err != nil {
+		return 0, nil, err
+	}
+	return doc.SecretGen, sec, nil
+}
+
 // Validate checks every structural, role, placement, and cryptographic format
 // invariant on c.
 func (c *Config) Validate() error {
@@ -239,8 +337,15 @@ func (c *Config) Validate() error {
 		}
 		seenRoles[r] = struct{}{}
 	}
-	if _, err := parseHash32(c.NetworkID); err != nil {
-		return fmt.Errorf("config: network_id: %w", err)
+	if c.NetworkID != "" && c.NetworkIDFile != "" {
+		return errors.New("config: network_id and network_id_file are mutually exclusive")
+	}
+	if c.NetworkID != "" {
+		if _, err := parseHash32(c.NetworkID); err != nil {
+			return fmt.Errorf("config: network_id: %w", err)
+		}
+	} else if strings.TrimSpace(c.NetworkIDFile) == "" {
+		return errors.New("config: network_id or network_id_file is required")
 	}
 	if strings.TrimSpace(c.KeyDir) == "" {
 		return errors.New("config: key_dir is required")
@@ -315,6 +420,12 @@ func (a *AuthorityConfig) validate() error {
 	}
 	if a.SecretGen > 1<<63-1 {
 		return errors.New("config: authority.secret_gen exceeds 2^63-1")
+	}
+	if a.Secrets != nil && a.SecretsFile != "" {
+		return errors.New("config: authority.secrets and authority.secrets_file are mutually exclusive")
+	}
+	if a.SecretsFile != "" && strings.TrimSpace(a.SecretsFile) == "" {
+		return errors.New("config: authority.secrets_file cannot be whitespace")
 	}
 	if a.Secrets != nil {
 		if err := a.Secrets.validate(); err != nil {

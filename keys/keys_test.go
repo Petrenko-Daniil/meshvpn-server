@@ -2,6 +2,8 @@ package keys
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"testing"
@@ -19,8 +21,30 @@ func TestInitAndLoadKeysPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InitKeys: %v", err)
 	}
-	if len(info.NodeID) != 64 || len(info.SignKey) != 64 || len(info.IssuerKey) != 64 {
-		t.Fatalf("unexpected public info lengths: %+v", info)
+	for name, val := range map[string]string{
+		"node_id":         info.NodeID,
+		"sign_key":        info.SignKey,
+		"box_key":         info.BoxKey,
+		"issuer_key_id":   info.IssuerKeyID,
+		"issuer_key":      info.IssuerKey,
+		"reality_public":  info.RealityPublic,
+		"awg_public":      info.AWGPublic,
+		"overlay_public":  info.OverlayPublic,
+		"hy2_cert_sha256": info.Hy2CertSHA256,
+		"hy2_spki_sha256": info.Hy2SPKISHA256,
+	} {
+		b, err := hex.DecodeString(val)
+		if err != nil || len(b) != 32 {
+			t.Fatalf("field %s = %q (err=%v, len=%d), want 64-char hex (32 bytes)", name, val, err, len(b))
+		}
+	}
+	spkiBytes, err := hex.DecodeString(info.Hy2PublicKey)
+	if err != nil || len(spkiBytes) == 0 || len(spkiBytes) > 256 {
+		t.Fatalf("hy2_public_key invalid hex/len: err=%v len=%d", err, len(spkiBytes))
+	}
+	spkiSum := sha256.Sum256(spkiBytes)
+	if hex.EncodeToString(spkiSum[:]) != info.Hy2SPKISHA256 {
+		t.Fatalf("hy2_spki_sha256 = %s, want %x", info.Hy2SPKISHA256, spkiSum)
 	}
 
 	// Refuses overwrite without Force.
@@ -46,6 +70,13 @@ func TestInitAndLoadKeysPermissions(t *testing.T) {
 	defer ks.Close()
 	if ks.IssuerKey == nil {
 		t.Fatal("expected IssuerKey to be loaded")
+	}
+	if ks.RealityPub != info.RealityPublic || ks.AWGPub != info.AWGPublic || ks.OverlayPub != info.OverlayPublic {
+		t.Fatalf("LoadKeys pub mismatch vs InitKeys: got (%s,%s,%s), want (%s,%s,%s)",
+			ks.RealityPub, ks.AWGPub, ks.OverlayPub, info.RealityPublic, info.AWGPublic, info.OverlayPublic)
+	}
+	if hex.EncodeToString(ks.Hy2SPKISHA256[:]) != info.Hy2SPKISHA256 {
+		t.Fatalf("LoadKeys Hy2SPKISHA256 = %x, want %s", ks.Hy2SPKISHA256, info.Hy2SPKISHA256)
 	}
 	if _, err := ks.ResolvePrivateKey("reality/0"); err != nil {
 		t.Fatalf("ResolvePrivateKey(reality/0): %v", err)

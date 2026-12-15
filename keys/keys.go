@@ -51,7 +51,9 @@ type InitOptions struct {
 }
 
 // PublicInfo describes the public keys and identifiers produced by InitKeys.
-// It contains no private key material.
+// All binary keys and hashes are encoded as lowercase hexadecimal strings so
+// they can be passed directly to `meshctl node add`. It contains no private
+// key material.
 type PublicInfo struct {
 	NodeID        string `json:"node_id"`
 	SignKey       string `json:"sign_key"`
@@ -62,6 +64,8 @@ type PublicInfo struct {
 	AWGPublic     string `json:"awg_public"`
 	OverlayPublic string `json:"overlay_public"`
 	Hy2CertSHA256 string `json:"hy2_cert_sha256"`
+	Hy2PublicKey  string `json:"hy2_public_key"`
+	Hy2SPKISHA256 string `json:"hy2_spki_sha256"`
 }
 
 // KeySet holds the loaded private and public key material for a node/authority.
@@ -79,6 +83,7 @@ type KeySet struct {
 	Hy2CertPEM    string
 	Hy2KeyPEM     string
 	Hy2CertSHA256 [32]byte
+	Hy2SPKISHA256 [32]byte
 }
 
 // KeyResolver resolves logical KeyRef names from DesiredNode to local key material.
@@ -151,7 +156,7 @@ func InitKeys(dir string, opts InitOptions) (*PublicInfo, error) {
 	if nowFn == nil {
 		nowFn = func() int64 { return time.Now().UnixMilli() }
 	}
-	hy2CertPEM, hy2KeyPEM, hy2SHA, err := generateHy2Cert(opts.Rand, time.UnixMilli(nowFn()))
+	hy2CertPEM, hy2KeyPEM, hy2SHA, hy2SPKI, hy2SPKISHA, err := generateHy2Cert(opts.Rand, time.UnixMilli(nowFn()))
 	if err != nil {
 		return nil, fmt.Errorf("keys: hy2 cert: %w", err)
 	}
@@ -195,6 +200,8 @@ func InitKeys(dir string, opts InitOptions) (*PublicInfo, error) {
 		AWGPublic:     awgPub,
 		OverlayPublic: overlayPub,
 		Hy2CertSHA256: hex.EncodeToString(hy2SHA[:]),
+		Hy2PublicKey:  hex.EncodeToString(hy2SPKI),
+		Hy2SPKISHA256: hex.EncodeToString(hy2SPKISHA[:]),
 	}
 	if issuerKey != nil {
 		ipub := issuerKey.Public()
@@ -293,6 +300,10 @@ func LoadKeys(dir string) (*KeySet, error) {
 	if block == nil || block.Type != "CERTIFICATE" {
 		return nil, errors.New("keys: invalid hy2.crt PEM")
 	}
+	hy2Cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("keys: parse hy2.crt: %w", err)
+	}
 
 	return &KeySet{
 		NodeID:        nid,
@@ -308,6 +319,7 @@ func LoadKeys(dir string) (*KeySet, error) {
 		Hy2CertPEM:    string(hy2CertRaw),
 		Hy2KeyPEM:     string(hy2KeyRaw),
 		Hy2CertSHA256: sha256.Sum256(block.Bytes),
+		Hy2SPKISHA256: sha256.Sum256(hy2Cert.RawSubjectPublicKeyInfo),
 	}, nil
 }
 
@@ -402,7 +414,7 @@ func generateAdmissibleEd25519(rand io.Reader) (crypto.PrivateKey, error) {
 	return crypto.PrivateKey{}, errors.New("failed to generate admissible ed25519 key")
 }
 
-func generateX25519Strings(rand io.Reader, enc *base64.Encoding) (priv, pub string, err error) {
+func generateX25519Strings(rand io.Reader, privEnc *base64.Encoding) (priv, pubHex string, err error) {
 	var sk [32]byte
 	if _, err := io.ReadFull(rand, sk[:]); err != nil {
 		return "", "", err
@@ -416,11 +428,11 @@ func generateX25519Strings(rand io.Reader, enc *base64.Encoding) (priv, pub stri
 	if err != nil {
 		return "", "", err
 	}
-	return enc.EncodeToString(k.Bytes()), enc.EncodeToString(k.PublicKey().Bytes()), nil
+	return privEnc.EncodeToString(k.Bytes()), hex.EncodeToString(k.PublicKey().Bytes()), nil
 }
 
-func x25519PubFromEncoded(privStr string, enc *base64.Encoding) (string, error) {
-	raw, err := enc.DecodeString(strings.TrimSpace(privStr))
+func x25519PubFromEncoded(privStr string, privEnc *base64.Encoding) (string, error) {
+	raw, err := privEnc.DecodeString(strings.TrimSpace(privStr))
 	if err != nil {
 		return "", err
 	}
@@ -429,17 +441,17 @@ func x25519PubFromEncoded(privStr string, enc *base64.Encoding) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	return enc.EncodeToString(k.PublicKey().Bytes()), nil
+	return hex.EncodeToString(k.PublicKey().Bytes()), nil
 }
 
-func generateHy2Cert(rand io.Reader, now time.Time) (certPEM, keyPEM string, sha [32]byte, err error) {
+func generateHy2Cert(rand io.Reader, now time.Time) (certPEM, keyPEM string, sha [32]byte, spkiDER []byte, spkiSHA [32]byte, err error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand)
 	if err != nil {
-		return "", "", sha, err
+		return "", "", sha, nil, spkiSHA, err
 	}
 	serial, err := randomSerial(rand)
 	if err != nil {
-		return "", "", sha, err
+		return "", "", sha, nil, spkiSHA, err
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
@@ -451,16 +463,20 @@ func generateHy2Cert(rand io.Reader, now time.Time) (certPEM, keyPEM string, sha
 	}
 	der, err := x509.CreateCertificate(rand, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
-		return "", "", sha, err
+		return "", "", sha, nil, spkiSHA, err
+	}
+	spki, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		return "", "", sha, nil, spkiSHA, err
 	}
 	kder, err := x509.MarshalECPrivateKey(key)
 	if err != nil {
-		return "", "", sha, err
+		return "", "", sha, nil, spkiSHA, err
 	}
 	defer Zeroize(kder)
 	certBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	keyBytes := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kder})
-	return string(certBytes), string(keyBytes), sha256.Sum256(der), nil
+	return string(certBytes), string(keyBytes), sha256.Sum256(der), spki, sha256.Sum256(spki), nil
 }
 
 func randomSerial(rand io.Reader) (*big.Int, error) {

@@ -322,7 +322,89 @@ func (s *Server) handleNotFound(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleSubmitOp(w http.ResponseWriter, r *http.Request) {
-	s.handleCBORPost(w, r, sync.MaxSubmitOpRequestBytes, s.auth.HandleSubmitOpRawResult)
+	if r.Method != http.MethodPost {
+		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed, Detail: "method must be POST"})
+		return
+	}
+	if !isCBORContentType(r.Header.Get("Content-Type")) {
+		writeCBORError(w, &sync.Error{Code: sync.CodeUnsupportedMediaType, HTTPStatus: sync.HTTPStatusUnsupportedMediaType, Detail: "expected application/cbor"})
+		return
+	}
+	caller, authErr := s.authenticateRequest(r, false)
+	if authErr != nil && !errors.Is(authErr, sync.ErrUnauthorized) {
+		writeCBORError(w, authErr)
+		return
+	}
+	body, err := readLimitedBody(r.Body, sync.MaxSubmitOpRequestBytes)
+	if err != nil {
+		writeCBORError(w, err)
+		return
+	}
+	if authErr != nil {
+		var ok bool
+		if caller, ok = s.authenticateBootstrapSubmitOp(r, body); !ok {
+			writeCBORError(w, authErr)
+			return
+		}
+	}
+	res := s.auth.HandleSubmitOpRawResult(caller, body)
+	setRetryAfter(w, res.Status, res.RetryAfter)
+	writeCBORRaw(w, res.Status, res.Body)
+}
+
+// authenticateBootstrapSubmitOp authorizes the initial SubmitOp carrying the
+// Genesis AUM (matching s.cfg.NetworkID) when this authority's store has no
+// chain head yet, provided the mTLS leaf Ed25519 key is active in that chain.
+func (s *Server) authenticateBootstrapSubmitOp(r *http.Request, body []byte) (sync.Caller, bool) {
+	if _, hasHead := s.cfg.Store.ChainHead(); hasHead {
+		return sync.Caller{}, false
+	}
+	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+		return sync.Caller{}, false
+	}
+	edPub, ok := r.TLS.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
+	if !ok || len(edPub) != ed25519.PublicKeySize {
+		return sync.Caller{}, false
+	}
+	req, err := sync.DecodeSubmitOpRequest(body)
+	if err != nil || !bytes.Equal(req.NetworkID, s.cfg.NetworkID[:]) {
+		return sync.Caller{}, false
+	}
+	if len(req.AUMs) == 0 || len(req.AUMs) > sync.MaxSubmitOpAUMs {
+		return sync.Caller{}, false
+	}
+	ch := chain.New()
+	for i, rawAUM := range req.AUMs {
+		a, err := chain.Decode(rawAUM)
+		if err != nil {
+			return sync.Caller{}, false
+		}
+		if i == 0 {
+			ah, err := a.Hash()
+			if err != nil || a.Kind != chain.KindGenesis || ah != s.cfg.NetworkID {
+				return sync.Caller{}, false
+			}
+		}
+		if _, err := ch.Add(rawAUM); err != nil {
+			return sync.Caller{}, false
+		}
+	}
+	head, ok := ch.Head()
+	if !ok {
+		return sync.Caller{}, false
+	}
+	cs, ok := ch.State(head)
+	if !ok {
+		return sync.Caller{}, false
+	}
+	kid := chain.KeyIDOf(chain.KeyTypeEd25519, edPub)
+	if _, rev := cs.Revoked(kid); rev {
+		return sync.Caller{}, false
+	}
+	if _, active := cs.Key(kid); !active {
+		return sync.Caller{}, false
+	}
+	return sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(kid[:])}, true
 }
 
 func (s *Server) handleSyncDigest(w http.ResponseWriter, r *http.Request) {
