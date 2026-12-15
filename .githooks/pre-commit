@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Blocks commits that contain private data or violate repo hygiene rules.
+# Installed via `make hooks` (git config core.hooksPath .githooks).
+set -euo pipefail
+root="$(git rev-parse --show-toplevel)"
+# In a linked worktree .private/ lives next to the main checkout, not here.
+main_root="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)"
+export PATH="$main_root/.tools:$PATH"
+fail=0
+
+# 1. Nothing from private paths may be staged.
+if git diff --cached --name-only | grep -E '(^|/)\.private/|\.private\.' ; then
+  echo "pre-commit: private files are staged (see above). Unstage them." >&2
+  fail=1
+fi
+
+# 2. Optional maintainer-local denylist (one literal per line). Contributors usually
+#    do not have it; the check is skipped when the file is absent.
+deny="$main_root/.private/denylist.txt"
+if [[ -f "$deny" ]]; then
+  patterns="$(grep -vE '^\s*(#|$)' "$deny" || true)"
+  if [[ -n "$patterns" ]] && git diff --cached -U0 --no-color | grep -E '^\+' | grep -F -n -f <(printf '%s\n' "$patterns") >/dev/null; then
+    echo "pre-commit: staged changes contain a literal from the local denylist." >&2
+    echo "            Run: git diff --cached | grep -F -f \"$deny\"" >&2
+    fail=1
+  fi
+fi
+
+# 3. Generic secret scanner (required).
+if command -v gitleaks >/dev/null 2>&1; then
+  if ! gitleaks git --staged --no-banner --redact --config "$root/.gitleaks.toml" "$root" >/dev/null 2>&1; then
+    echo "pre-commit: gitleaks found possible secrets. Run: gitleaks git --staged --redact -v" >&2
+    fail=1
+  fi
+else
+  echo "pre-commit: gitleaks is required but not installed. Install it via: make tools" >&2
+  fail=1
+fi
+
+# 4. Component separation and vectors-vs-implementation checks.
+# Override with MESHVPN_ALLOW_MULTI_COMPONENT=1 or automatically during a merge.
+allow_multi=0
+if [[ "${MESHVPN_ALLOW_MULTI_COMPONENT:-0}" == "1" ]]; then
+  allow_multi=1
+elif [[ -f "$(git rev-parse --git-path MERGE_HEAD)" ]]; then
+  allow_multi=1
+fi
+
+if [[ "$allow_multi" -eq 0 ]]; then
+  has_spec=0
+  has_core=0
+  has_client=0
+  has_lab=0
+  has_vectors=0
+  has_impl_go=0
+
+  while IFS= read -r path; do
+    [[ -z "$path" ]] && continue
+
+    if [[ "$path" == */* ]]; then
+      case "${path%%/*}" in
+        spec)   has_spec=1 ;;
+        core)   has_core=1 ;;
+        client) has_client=1 ;;
+        lab)    has_lab=1 ;;
+      esac
+    fi
+
+    if [[ "$path" == spec/vectors/* ]]; then
+      has_vectors=1
+    fi
+
+    if [[ ( "$path" == core/*.go || "$path" == client/*.go ) && "$path" != *_test.go ]]; then
+      has_impl_go=1
+    fi
+  done < <(git diff --cached --name-only --no-renames)
+
+  component_count=$((has_spec + has_core + has_client + has_lab))
+  if (( component_count > 1 )); then
+    components=()
+    if [[ "$has_spec" -eq 1 ]]; then components+=("spec"); fi
+    if [[ "$has_core" -eq 1 ]]; then components+=("core"); fi
+    if [[ "$has_client" -eq 1 ]]; then components+=("client"); fi
+    if [[ "$has_lab" -eq 1 ]]; then components+=("lab"); fi
+    echo "pre-commit: one component per commit: staged changes touch multiple components (${components[*]})." >&2
+    echo "            Split into separate commits, or set MESHVPN_ALLOW_MULTI_COMPONENT=1 for merge commits." >&2
+    fail=1
+  fi
+
+  if (( has_vectors && has_impl_go )); then
+    echo "pre-commit: vectors and implementation must be committed separately (staged spec/vectors/** with core/ or client/ non-test .go files)." >&2
+    echo "            Split into separate commits, or set MESHVPN_ALLOW_MULTI_COMPONENT=1 for merge commits." >&2
+    fail=1
+  fi
+fi
+
+exit $fail

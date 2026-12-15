@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Enforces the commit message convention from CONTRIBUTING.md:
+#
+#     <scope>: <imperative summary in English>
+#
+#     optional body
+#
+#     Refs: #<n>
+#     Fixes: #<n>
+set -euo pipefail
+msg_file="$1"
+body="$(grep -vE '^\s*#' "$msg_file" || true)"
+subject="$(head -n1 <<<"$body")"
+
+# Allow git-generated merge/revert/fixup subjects.
+if [[ "$subject" =~ ^(Merge|Revert|fixup!|squash!) ]]; then exit 0; fi
+
+scope_re='[a-z0-9][a-z0-9/_.-]*'
+if ! [[ "$subject" =~ ^${scope_re}(,\ ?${scope_re})*:\ .+ ]]; then
+  cat >&2 <<'MSG'
+commit-msg: subject must look like
+    <scope>: <imperative summary in English>
+  e.g.
+    core/oplog: apply future-dated ops only when their time comes
+    client, spec: rename the path probe field
+See CONTRIBUTING.md.
+MSG
+  exit 1
+fi
+
+if (( ${#subject} > 100 )); then
+  echo "commit-msg: subject is ${#subject} chars, keep it <= 100." >&2; exit 1
+fi
+
+if grep -qP '[\x{0400}-\x{04FF}]' <<<"$body"; then
+  echo "commit-msg: commit messages are written in English (Cyrillic found)." >&2; exit 1
+fi
+
+# Issue references must use the trailer form "Refs: #<n>" or "Fixes: #<n>".
+if grep -iE '^(refs|fixes):' <<<"$body" | grep -vqE '^(Refs|Fixes): #[0-9]+$'; then
+  echo "commit-msg: issue trailers must be exactly 'Refs: #<n>' or 'Fixes: #<n>'." >&2; exit 1
+fi
+
+if grep -qiE '^co-authored-by:.*(claude|anthropic|gemini|openai|copilot)' <<<"$body"; then
+  echo "commit-msg: Co-Authored-By trailers for AI tools are not accepted; the human committer is the author." >&2
+  exit 1
+fi

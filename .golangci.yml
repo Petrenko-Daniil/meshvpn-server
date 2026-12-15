@@ -1,0 +1,70 @@
+version: "2"
+linters:
+  default: standard
+  enable:
+    - depguard
+    - errorlint
+    - forbidigo
+    - gosec
+    - misspell
+    - revive
+    - unconvert
+  settings:
+    depguard:
+      rules:
+        determinism:
+          list-mode: lax
+          files:
+            - "**/core/chain/**"
+            - "**/core/oplog/**"
+            - "**/core/creds/**"
+            - "**/core/sync/**"
+            - "**/core/hlc/**"
+            - "**/core/cbor/**"
+            - "**/core/path/**"
+            - "core/chain/**"
+            - "core/oplog/**"
+            - "core/creds/**"
+            - "core/sync/**"
+            - "core/hlc/**"
+            - "core/cbor/**"
+            - "core/path/**"
+            - "!$test"
+          deny:
+            - pkg: math/rand$
+              desc: "determinism: global randomness is forbidden; inject an io.Reader"
+            - pkg: math/rand/v2$
+              desc: "determinism: global randomness is forbidden; inject an io.Reader"
+            - pkg: crypto/rand$
+              desc: "determinism: randomness must come via injected io.Reader"
+            - pkg: net$
+              desc: "determinism: direct network access is forbidden; inject a Network interface"
+            - pkg: net/http$
+              desc: "determinism: direct HTTP access is forbidden; inject a Network interface"
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: '^time\.(Now|Since|Until|Sleep|After|Tick|NewTimer|NewTicker)$'
+          msg: "determinism: wall-clock time is forbidden in core logic; inject a Clock"
+        - pattern: '^os\.(Open|Create|ReadFile|WriteFile|Remove|MkdirAll)$'
+          msg: "determinism: direct filesystem access is forbidden in core logic; inject Storage"
+    gosec:
+      excludes:
+        - G104 # unchecked errors are covered by errcheck
+  exclusions:
+    rules:
+      - path: '_test\.go$'
+        linters:
+          - depguard
+          - forbidigo
+      - path-except: '(^|/)core/(chain|oplog|creds|sync|hlc|cbor|path)(/|$)'
+        linters:
+          - depguard
+          - forbidigo
+      # The path simulator is a harness like core/sim: it owns a seeded PRNG.
+      - path: '(^|/)core/path/pathsim/'
+        linters:
+          - depguard
+formatters:
+  enable:
+    - gofmt
