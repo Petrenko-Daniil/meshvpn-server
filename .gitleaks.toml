@@ -1,0 +1,18 @@
+# Generic scan on top of gitleaks defaults. Exact literals of real secrets
+# live in .private/denylist.txt (checked by .githooks/pre-commit).
+[extend]
+useDefault = true
+
+[[rules]]
+id = "mtproto-secret"
+description = "MTProto proxy secret (ee/dd-prefixed hex)"
+regex = '''(?i)\b(ee|dd)[0-9a-f]{32,}\b'''
+
+[[rules]]
+id = "vless-uuid-in-share-link"
+description = "Credential inside a vless:// or trojan:// share link"
+regex = '''(?i)(vless|vmess|trojan|hysteria2|hy2|ss)://[^\s"']{16,}'''
+
+[[allowlists]]
+description = "Documentation address ranges"
+regexes = ['''192\.0\.2\.\d+''', '''198\.51\.100\.\d+''', '''203\.0\.113\.\d+''', '''2001:db8:''']

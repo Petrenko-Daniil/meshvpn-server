@@ -1,0 +1,10 @@
+/bin/
+*.test
+*.out
+coverage.*
+/.private/
+/CLAUDE.local.md
+/AGENTS.local.md
+/.claude/
+__pycache__/
+*.pyc
