@@ -1,0 +1,587 @@
+#!/usr/bin/env bash
+# Self-contained test suite for server/deploy/{install.sh,bootstrap-admin.sh,meshd.service}.
+# Runs strictly inside temporary directories via MESHD_ROOT and stubbed system tools on PATH.
+set -euo pipefail
+
+DEPLOY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_SH="${DEPLOY_DIR}/install.sh"
+BOOTSTRAP_SH="${DEPLOY_DIR}/bootstrap-admin.sh"
+
+TMP_BASE="$(mktemp -d)"
+trap 'rm -rf "$TMP_BASE"' EXIT
+
+PASS=0
+FAIL=0
+
+assert_eq() {
+  local want="$1" got="$2" msg="$3"
+  if [[ "$want" != "$got" ]]; then
+    printf 'FAIL: %s (want=%q, got=%q)\n' "$msg" "$want" "$got" >&2
+    FAIL=$((FAIL + 1))
+    return 1
+  fi
+}
+
+assert_contains() {
+  local haystack="$1" needle="$2" msg="$3"
+  if [[ "$haystack" != *"$needle"* ]]; then
+    printf 'FAIL: %s (expected substring %q)\n' "$msg" "$needle" >&2
+    FAIL=$((FAIL + 1))
+    return 1
+  fi
+}
+
+assert_not_contains() {
+  local haystack="$1" needle="$2" msg="$3"
+  if [[ "$haystack" == *"$needle"* ]]; then
+    printf 'FAIL: %s (unexpected substring %q)\n' "$msg" "$needle" >&2
+    FAIL=$((FAIL + 1))
+    return 1
+  fi
+}
+
+assert_file_exists() {
+  local path="$1" msg="$2"
+  if [[ ! -e "$path" ]]; then
+    printf 'FAIL: %s (missing %s)\n' "$msg" "$path" >&2
+    FAIL=$((FAIL + 1))
+    return 1
+  fi
+}
+
+assert_file_missing() {
+  local path="$1" msg="$2"
+  if [[ -e "$path" ]]; then
+    printf 'FAIL: %s (unexpectedly exists: %s)\n' "$msg" "$path" >&2
+    FAIL=$((FAIL + 1))
+    return 1
+  fi
+}
+
+make_env() {
+  local name="$1"
+  local env_dir="${TMP_BASE}/${name}"
+  mkdir -p "${env_dir}/bin" "${env_dir}/root" "${env_dir}/logs" "${env_dir}/state"
+  printf '%s\n' "$env_dir"
+}
+
+write_stubs() {
+  local env_dir="$1"
+  local bin_dir="${env_dir}/bin"
+  local log_dir="${env_dir}/logs"
+  local state_dir="${env_dir}/state"
+
+  cat >"${bin_dir}/meshd" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "init-keys" ]]; then
+  shift
+  dir=""
+  auth=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --dir) dir="$2"; shift 2 ;;
+      --authority) auth=1; shift ;;
+      --json|--force) shift ;;
+      *) shift ;;
+    esac
+  done
+  mkdir -p "$dir"
+  for f in sign.key box.key reality.key awg.key overlay.key hy2.key; do
+    printf 'stub-secret-%s\n' "$f" >"${dir}/${f}"
+    chmod 0600 "${dir}/${f}"
+  done
+  printf 'stub-cert\n' >"${dir}/hy2.crt"
+  if [[ "$auth" -eq 1 ]]; then
+    printf 'stub-secret-issuer\n' >"${dir}/issuer.key"
+    chmod 0600 "${dir}/issuer.key"
+  fi
+  nid="1111111111111111111111111111111111111111111111111111111111111111"
+  sk="2222222222222222222222222222222222222222222222222222222222222222"
+  bk="3333333333333333333333333333333333333333333333333333333333333333"
+  ikid="4444444444444444444444444444444444444444444444444444444444444444"
+  ik="5555555555555555555555555555555555555555555555555555555555555555"
+  hy2="6666666666666666666666666666666666666666666666666666666666666666"
+  if [[ "$auth" -eq 1 ]]; then
+    cat >"${dir}/public.json" <<JSON
+{
+  "node_id": "${nid}",
+  "sign_key": "${sk}",
+  "box_key": "${bk}",
+  "issuer_key_id": "${ikid}",
+  "issuer_key": "${ik}",
+  "reality_public": "cmVhbGl0eS1wdWJsaWMtc3R1Yg",
+  "awg_public": "YXdnLXB1YmxpYy1zdHViCg==",
+  "overlay_public": "b3ZlcmxheS1wdWJsaWMtc3R1Yg==",
+  "hy2_cert_sha256": "${hy2}"
+}
+JSON
+  else
+    cat >"${dir}/public.json" <<JSON
+{
+  "node_id": "${nid}",
+  "sign_key": "${sk}",
+  "box_key": "${bk}",
+  "reality_public": "cmVhbGl0eS1wdWJsaWMtc3R1Yg",
+  "awg_public": "YXdnLXB1YmxpYy1zdHViCg==",
+  "overlay_public": "b3ZlcmxheS1wdWJsaWMtc3R1Yg==",
+  "hy2_cert_sha256": "${hy2}"
+}
+JSON
+  fi
+  cat "${dir}/public.json"
+  exit 0
+fi
+exit 0
+EOF
+  chmod +x "${bin_dir}/meshd"
+
+  cat >"${bin_dir}/systemctl" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'systemctl %s\n' "\$*" >>"${log_dir}/systemctl.log"
+if [[ "\${1:-}" == "is-active" ]]; then
+  if [[ -f "${state_dir}/meshd.active" ]]; then
+    exit 0
+  fi
+  exit 3
+fi
+if [[ "\${1:-}" == "start" || "\${1:-}" == "restart" ]]; then
+  touch "${state_dir}/meshd.active"
+elif [[ "\${1:-}" == "stop" ]]; then
+  rm -f "${state_dir}/meshd.active"
+fi
+exit 0
+EOF
+  chmod +x "${bin_dir}/systemctl"
+
+  cat >"${bin_dir}/nft" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'nft %s\n' "\$*" >>"${log_dir}/nft.log"
+rules_file="${state_dir}/nft_inet_meshd.txt"
+if [[ "\${1:-}" == "list" && "\${2:-}" == "table" && "\${3:-}" == "inet" && "\${4:-}" == "meshd" ]]; then
+  if [[ -f "\$rules_file" ]]; then
+    cat "\$rules_file"
+    exit 0
+  fi
+  exit 1
+fi
+if [[ "\${1:-}" == "add" && "\${2:-}" == "table" && "\${3:-}" == "inet" && "\${4:-}" == "meshd" ]]; then
+  printf 'table inet meshd {\n  chain input {\n' >"\$rules_file"
+  exit 0
+fi
+if [[ "\${1:-}" == "add" && "\${2:-}" == "chain" && "\${3:-}" == "inet" && "\${4:-}" == "meshd" ]]; then
+  exit 0
+fi
+if [[ "\${1:-}" == "add" && "\${2:-}" == "rule" && "\${3:-}" == "inet" && "\${4:-}" == "meshd" && "\${5:-}" == "input" ]]; then
+  shift 5
+  printf '    %s\n' "\$*" >>"\$rules_file"
+  exit 0
+fi
+if [[ "\${1:-}" == "delete" && "\${2:-}" == "table" && "\${3:-}" == "inet" && "\${4:-}" == "meshd" ]]; then
+  rm -f "\$rules_file"
+  exit 0
+fi
+echo "unexpected nft invocation: \$*" >&2
+exit 1
+EOF
+  chmod +x "${bin_dir}/nft"
+
+  cat >"${bin_dir}/ufw" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'ufw %s\n' "\$*" >>"${log_dir}/ufw.log"
+ufw_file="${state_dir}/ufw_rules.txt"
+if [[ "\${1:-}" == "status" ]]; then
+  if [[ -f "${state_dir}/ufw.active" ]]; then
+    printf 'Status: active\n\nTo                         Action      From\n--                         ------      ----\n'
+    [[ -f "\$ufw_file" ]] && cat "\$ufw_file"
+    exit 0
+  fi
+  printf 'Status: inactive\n'
+  exit 0
+fi
+if [[ "\${1:-}" == "allow" ]]; then
+  printf '%-26s ALLOW       Anywhere\n' "\$2" >>"\$ufw_file"
+  exit 0
+fi
+if [[ "\${1:-}" == "delete" && "\${2:-}" == "allow" ]]; then
+  grep -vxF "\$(printf '%-26s ALLOW       Anywhere' "\$3")" "\$ufw_file" >"\${ufw_file}.tmp" || true
+  mv "\${ufw_file}.tmp" "\$ufw_file"
+  exit 0
+fi
+exit 0
+EOF
+  chmod +x "${bin_dir}/ufw"
+
+  cat >"${bin_dir}/ss" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -f "${state_dir}/ss.out" ]]; then
+  cat "${state_dir}/ss.out"
+fi
+exit 0
+EOF
+  chmod +x "${bin_dir}/ss"
+}
+
+run_test() {
+  local name="$1"
+  shift
+  if ( set -euo pipefail; "$@" ); then
+    printf 'PASS: %s\n' "$name"
+    PASS=$((PASS + 1))
+  else
+    printf 'FAIL: %s\n' "$name" >&2
+    FAIL=$((FAIL + 1))
+  fi
+}
+
+NET_ID="7777777777777777777777777777777777777777777777777777777777777777"
+
+test_dry_run() {
+  local env_dir
+  env_dir="$(make_env dryrun)"
+  write_stubs "$env_dir"
+  local out
+  out="$(PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --dry-run \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority,node \
+    --entry \
+    --authority-listen 127.0.0.1:8443 \
+    --port 443/tcp \
+    --port 8443/udp \
+    --firewall nft)"
+  assert_contains "$out" "[dry-run] check port not in use: tcp/127.0.0.1/8443" "dry-run port check"
+  assert_contains "$out" "[dry-run] install -m 0755" "dry-run binary install"
+  assert_contains "$out" "[dry-run] write ${env_dir}/root/etc/meshd/config.json" "dry-run config write"
+  assert_contains "$out" "[dry-run] nft add rule inet meshd input tcp dport 443 accept" "dry-run nft tcp rule"
+  assert_contains "$out" "[dry-run] nft add rule inet meshd input udp dport 8443 accept" "dry-run nft udp rule"
+  assert_not_contains "$out" "tcp dport 8443" "loopback 8443/tcp must not be opened in firewall"
+  assert_contains "$out" "[dry-run] systemctl enable meshd.service" "dry-run systemctl enable"
+  assert_contains "$out" "[dry-run] systemctl start meshd.service" "dry-run systemctl start"
+  assert_file_missing "${env_dir}/root/etc/meshd/config.json" "dry-run must not write config"
+  assert_file_missing "${env_dir}/root/usr/local/bin/meshd" "dry-run must not copy binary"
+  assert_file_missing "${env_dir}/logs/systemctl.log" "dry-run must not invoke systemctl"
+  assert_file_missing "${env_dir}/logs/nft.log" "dry-run must not invoke nft"
+}
+
+test_install_idempotent_and_uninstall_nft() {
+  local env_dir
+  env_dir="$(make_env nft_full)"
+  write_stubs "$env_dir"
+
+  # Create pre-existing unrelated files that uninstall must leave untouched.
+  mkdir -p "${env_dir}/root/etc/meshd" "${env_dir}/root/etc/systemd/system"
+  printf 'keep-me=1\n' >"${env_dir}/root/etc/meshd/custom.conf"
+  printf '[Unit]\nDescription=Other\n' >"${env_dir}/root/etc/systemd/system/other.service"
+
+  local out
+  out="$(PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority,node \
+    --entry \
+    --overlay-addr 100.64.0.1 \
+    --authority-listen 127.0.0.1:8443 \
+    --port 443/tcp \
+    --port 8443/udp \
+    --firewall nft)"
+
+  assert_contains "$out" "node_id=1111111111111111111111111111111111111111111111111111111111111111" "prints node_id"
+  assert_contains "$out" "issuer_key=5555555555555555555555555555555555555555555555555555555555555555" "prints issuer_key"
+  assert_file_exists "${env_dir}/root/usr/local/bin/meshd" "binary installed"
+  assert_file_exists "${env_dir}/root/etc/meshd/config.json" "config installed"
+  assert_file_exists "${env_dir}/root/var/lib/meshd/keys/sign.key" "keys initialized"
+  assert_file_exists "${env_dir}/root/etc/systemd/system/meshd.service" "systemd unit installed"
+
+  local unit_txt cfg_txt nft_log sys_log
+  unit_txt="$(cat "${env_dir}/root/etc/systemd/system/meshd.service")"
+  assert_contains "$unit_txt" "NoNewPrivileges=yes" "unit NoNewPrivileges"
+  assert_contains "$unit_txt" "ProtectSystem=strict" "unit ProtectSystem=strict"
+  assert_contains "$unit_txt" "CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN" "unit minimal caps"
+  assert_contains "$unit_txt" "StateDirectory=meshd" "unit StateDirectory"
+
+  cfg_txt="$(cat "${env_dir}/root/etc/meshd/config.json")"
+  assert_contains "$cfg_txt" "\"network_id\": \"${NET_ID}\"" "config network_id"
+  assert_contains "$cfg_txt" "\"is_entry\": true" "config is_entry"
+  assert_contains "$cfg_txt" "\"listen_addr\": \"127.0.0.1:8443\"" "config authority listen_addr"
+
+  nft_log="$(cat "${env_dir}/logs/nft.log")"
+  assert_contains "$nft_log" "nft add table inet meshd" "nft creates inet meshd"
+  assert_contains "$nft_log" "nft add rule inet meshd input tcp dport 443 accept" "nft opens 443/tcp"
+  assert_contains "$nft_log" "nft add rule inet meshd input udp dport 8443 accept" "nft opens 8443/udp"
+  assert_not_contains "$nft_log" "flush" "nft must never flush"
+  assert_not_contains "$nft_log" "inet filter" "nft must not touch other tables"
+  assert_not_contains "$nft_log" "tcp dport 8443" "nft must not open loopback port"
+
+  sys_log="$(cat "${env_dir}/logs/systemctl.log")"
+  assert_contains "$sys_log" "systemctl daemon-reload" "systemctl daemon-reload"
+  assert_contains "$sys_log" "systemctl enable meshd.service" "systemctl enable meshd"
+  assert_contains "$sys_log" "systemctl start meshd.service" "systemctl start meshd"
+  assert_not_contains "$sys_log" "other.service" "must never touch other services"
+
+  # Idempotency check: simulate meshd listening on its ports & active.
+  cat >"${env_dir}/state/ss.out" <<'SS'
+tcp LISTEN 0 4096 127.0.0.1:8443 0.0.0.0:* users:(("meshd",pid=100,fd=3))
+tcp LISTEN 0 4096 0.0.0.0:443 0.0.0.0:* users:(("meshd",pid=100,fd=4))
+udp UNCONN 0 0 0.0.0.0:8443 0.0.0.0:* users:(("meshd",pid=100,fd=5))
+SS
+  printf 'MARKER\n' >>"${env_dir}/logs/nft.log"
+  printf 'MARKER\n' >>"${env_dir}/logs/systemctl.log"
+  printf 'orig-sign-key\n' >"${env_dir}/root/var/lib/meshd/keys/sign.key"
+
+  local out2
+  out2="$(PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority,node \
+    --entry \
+    --overlay-addr 100.64.0.1 \
+    --authority-listen 127.0.0.1:8443 \
+    --port 443/tcp \
+    --port 8443/udp \
+    --firewall nft)"
+  assert_contains "$out2" "Existing keys found" "idempotent re-run preserves keys"
+  assert_eq "orig-sign-key" "$(cat "${env_dir}/root/var/lib/meshd/keys/sign.key")" "sign.key untouched on re-run"
+
+  local nft_after sys_after
+  nft_after="$(sed -n '/^MARKER$/,$p' "${env_dir}/logs/nft.log")"
+  sys_after="$(sed -n '/^MARKER$/,$p' "${env_dir}/logs/systemctl.log")"
+  assert_not_contains "$nft_after" "nft add rule" "idempotent re-run adds no duplicate nft rules"
+  assert_not_contains "$sys_after" "systemctl restart" "idempotent re-run does not restart unchanged service"
+
+  # Uninstall: removes only its own artefacts.
+  PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" uninstall >/dev/null
+  assert_file_missing "${env_dir}/root/usr/local/bin/meshd" "uninstall removes binary"
+  assert_file_missing "${env_dir}/root/etc/meshd/config.json" "uninstall removes config.json"
+  assert_file_missing "${env_dir}/root/etc/systemd/system/meshd.service" "uninstall removes unit"
+  assert_file_missing "${env_dir}/root/var/lib/meshd/keys/sign.key" "uninstall removes keys"
+  assert_file_exists "${env_dir}/root/etc/meshd/custom.conf" "uninstall preserves unrelated config file"
+  assert_file_exists "${env_dir}/root/etc/systemd/system/other.service" "uninstall preserves other unit"
+
+  nft_log="$(cat "${env_dir}/logs/nft.log")"
+  assert_contains "$nft_log" "nft delete table inet meshd" "uninstall deletes inet meshd table"
+  sys_log="$(cat "${env_dir}/logs/systemctl.log")"
+  assert_contains "$sys_log" "systemctl stop meshd.service" "uninstall stops meshd"
+  assert_contains "$sys_log" "systemctl disable meshd.service" "uninstall disables meshd"
+
+  # Second uninstall is idempotent.
+  PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" uninstall >/dev/null
+}
+
+test_port_in_use_refusal() {
+  local env_dir
+  env_dir="$(make_env port_conflict)"
+  write_stubs "$env_dir"
+  cat >"${env_dir}/state/ss.out" <<'SS'
+tcp LISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=42,fd=6))
+SS
+  local rc=0
+  local err_out
+  err_out="$(PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority,node \
+    --entry \
+    --port 443/tcp \
+    --firewall nft 2>&1)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    printf 'FAIL: expected non-zero exit when port 443 is in use\n' >&2
+    return 1
+  fi
+  assert_contains "$err_out" "tcp/443" "mentions conflicting port"
+  assert_contains "$err_out" "already in use" "explains port conflict"
+  assert_file_missing "${env_dir}/root/usr/local/bin/meshd" "port conflict leaves no binary"
+  assert_file_missing "${env_dir}/root/etc/meshd/config.json" "port conflict leaves no config"
+  assert_file_missing "${env_dir}/logs/nft.log" "port conflict leaves no firewall changes"
+}
+
+test_unmanaged_service_refusal_and_adr0031() {
+  local env_dir
+  env_dir="$(make_env safety)"
+  write_stubs "$env_dir"
+  mkdir -p "${env_dir}/root/etc/systemd/system"
+  printf '[Unit]\nDescription=Preexisting custom meshd\n' >"${env_dir}/root/etc/systemd/system/meshd.service"
+
+  local rc=0 err_out=""
+  err_out="$(PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --firewall none 2>&1)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    printf 'FAIL: expected refusal on unmanaged meshd.service\n' >&2
+    return 1
+  fi
+  assert_contains "$err_out" "unmanaged unit" "refuses unmanaged unit"
+
+  # ADR-0031 §2.5: entry node authority cannot bind public IP.
+  rm -f "${env_dir}/root/etc/systemd/system/meshd.service"
+  rc=0
+  err_out="$(PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority,node \
+    --entry \
+    --authority-listen 192.0.2.10:8443 \
+    --firewall none 2>&1)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    printf 'FAIL: expected ADR-0031 refusal for public listen_addr on entry node\n' >&2
+    return 1
+  fi
+  assert_contains "$err_out" "ADR-0031" "enforces ADR-0031 placement"
+}
+
+test_ufw_install_and_uninstall() {
+  local env_dir
+  env_dir="$(make_env ufw_mode)"
+  write_stubs "$env_dir"
+  touch "${env_dir}/state/ufw.active"
+  printf '%-26s ALLOW       Anywhere\n' "22/tcp" >"${env_dir}/state/ufw_rules.txt"
+
+  PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority,node \
+    --entry \
+    --port 443/tcp \
+    --port 8443/udp >/dev/null
+
+  local ufw_rules
+  ufw_rules="$(cat "${env_dir}/state/ufw_rules.txt")"
+  assert_contains "$ufw_rules" "22/tcp" "preserves ssh ufw rule"
+  assert_contains "$ufw_rules" "443/tcp" "adds 443/tcp ufw rule"
+  assert_contains "$ufw_rules" "8443/udp" "adds 8443/udp ufw rule"
+
+  PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" uninstall >/dev/null
+  ufw_rules="$(cat "${env_dir}/state/ufw_rules.txt")"
+  assert_contains "$ufw_rules" "22/tcp" "uninstall preserves pre-existing 22/tcp rule"
+  assert_not_contains "$ufw_rules" "443/tcp" "uninstall removes 443/tcp rule"
+  assert_not_contains "$ufw_rules" "8443/udp" "uninstall removes 8443/udp rule"
+}
+
+test_bootstrap_admin() {
+  local env_dir
+  env_dir="$(make_env bootstrap)"
+  write_stubs "$env_dir"
+
+  cat >"${env_dir}/bin/meshctl" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'meshctl %s\n' "\$*" >>"${env_dir}/logs/meshctl.log"
+state=""
+args=("\$@")
+while [[ \$# -gt 0 ]]; do
+  case "\$1" in
+    --state-dir) state="\$2"; shift 2 ;;
+    --passphrase-file) shift 2 ;;
+    --offline|--json) shift ;;
+    init|authority|key|node|user|device|bundle) cmd="\$1"; shift; break ;;
+    *) shift ;;
+  esac
+done
+case "\$cmd" in
+  init)
+    mkdir -p "\$state"
+    printf '{"network_id":"%s"}\n' "${NET_ID}" >"${env_dir}/state/cfg.tmp"
+    mv "${env_dir}/state/cfg.tmp" "\${state}/config.json"
+    printf 'secret-owner\n' >"\${state}/owner.key"
+    printf '{"network_id":"%s","owner_key_file":"%s/owner.key"}\n' "${NET_ID}" "\$state"
+    ;;
+  authority|key)
+    printf '{"ok":true}\n'
+    ;;
+  node)
+    printf '{"node_id":"1111111111111111111111111111111111111111111111111111111111111111"}\n'
+    ;;
+  user)
+    printf '{"user_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}\n'
+    ;;
+  device)
+    printf '{"device_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}\n'
+    ;;
+  bundle)
+    if [[ "\${BUNDLE_MODE:-ok}" == "unimpl" ]]; then
+      echo "meshctl: bundle export: not implemented yet: core/compile is not available" >&2
+      exit 1
+    fi
+    out_file=""
+    while [[ \$# -gt 0 ]]; do
+      case "\$1" in
+        --out) out_file="\$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    printf 'BUNDLE' >"\$out_file"
+    ;;
+esac
+EOF
+  chmod +x "${env_dir}/bin/meshctl"
+
+  local dry_out
+  dry_out="$("$BOOTSTRAP_SH" \
+    --dry-run \
+    --meshctl "${env_dir}/bin/meshctl" \
+    --state-dir "${env_dir}/ctl" \
+    --no-passphrase \
+    --authority-url https://127.0.0.1:8443 \
+    --sign-key 2222222222222222222222222222222222222222222222222222222222222222 \
+    --box-key 3333333333333333333333333333333333333333333333333333333333333333 \
+    --issuer-key 5555555555555555555555555555555555555555555555555555555555555555 \
+    --bundle-out "${env_dir}/out.bundle")"
+  assert_contains "$dry_out" "[dry-run]" "bootstrap dry-run prints commands"
+  assert_file_missing "${env_dir}/logs/meshctl.log" "bootstrap dry-run invokes nothing"
+
+  local out
+  out="$("$BOOTSTRAP_SH" \
+    --meshctl "${env_dir}/bin/meshctl" \
+    --state-dir "${env_dir}/ctl" \
+    --no-passphrase \
+    --offline \
+    --authority-url https://127.0.0.1:8443 \
+    --sign-key 2222222222222222222222222222222222222222222222222222222222222222 \
+    --box-key 3333333333333333333333333333333333333333333333333333333333333333 \
+    --issuer-key 5555555555555555555555555555555555555555555555555555555555555555 \
+    --node-overlay 100.64.0.1 \
+    --endpoint "ref=vps1,addr=192.0.2.10,port=443,profile=reality" \
+    --bundle-out "${env_dir}/out.bundle")"
+
+  assert_file_exists "${env_dir}/out.bundle" "bundle exported"
+  assert_contains "$out" "NEVER copy to the server" "warns owner.key stays on laptop"
+  assert_contains "$out" "install.sh --network-id ${NET_ID}" "prints VPS next step"
+
+  local ctl_log
+  ctl_log="$(cat "${env_dir}/logs/meshctl.log")"
+  assert_contains "$ctl_log" "init --name meshvpn" "runs init"
+  assert_contains "$ctl_log" "authority add --url https://127.0.0.1:8443" "runs authority add"
+  assert_contains "$ctl_log" "key add --authority-issuer" "runs key add issuer"
+  assert_contains "$ctl_log" "node add" "runs node add"
+  assert_contains "$ctl_log" "user add" "runs user add"
+  assert_contains "$ctl_log" "device add" "runs device add"
+  assert_contains "$ctl_log" "bundle export" "runs bundle export"
+
+  # Also test graceful warning when core/compile is unimplemented in meshctl.
+  local out_unimpl
+  out_unimpl="$(BUNDLE_MODE=unimpl "$BOOTSTRAP_SH" \
+    --meshctl "${env_dir}/bin/meshctl" \
+    --state-dir "${env_dir}/ctl" \
+    --no-passphrase \
+    --authority-url https://127.0.0.1:8443 \
+    --sign-key 2222222222222222222222222222222222222222222222222222222222222222 \
+    --box-key 3333333333333333333333333333333333333333333333333333333333333333 \
+    --bundle-out "${env_dir}/out2.bundle" 2>&1)"
+  assert_contains "$out_unimpl" "core/compile" "warns cleanly when bundle export is unimplemented"
+}
+
+run_test "dry_run" test_dry_run
+run_test "install_idempotent_and_uninstall_nft" test_install_idempotent_and_uninstall_nft
+run_test "port_in_use_refusal" test_port_in_use_refusal
+run_test "unmanaged_service_refusal_and_adr0031" test_unmanaged_service_refusal_and_adr0031
+run_test "ufw_install_and_uninstall" test_ufw_install_and_uninstall
+run_test "bootstrap_admin" test_bootstrap_admin
+
+printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
+[[ "$FAIL" -eq 0 ]]

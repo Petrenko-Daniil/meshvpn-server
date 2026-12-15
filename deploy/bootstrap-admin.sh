@@ -1,0 +1,322 @@
+#!/usr/bin/env bash
+# Admin-laptop bootstrap script for MeshVPN (ADR-0027, ADR-0031).
+# Runs: meshctl init -> authority add -> (key add issuer) -> node add -> user add -> device add -> bundle export.
+# Keeps owner.key strictly on the admin laptop; never copies root or master secrets to the server.
+set -euo pipefail
+umask 077
+
+MESHCTL_BIN="meshctl"
+STATE_DIR=""
+PASSPHRASE_FILE=""
+NO_PASSPHRASE=0
+OFFLINE=0
+DRY_RUN=0
+
+NETWORK_NAME="meshvpn"
+OVERLAY_PREFIX="100.64.0.0/10"
+AUTHORITY_URL=""
+SIGN_KEY=""
+BOX_KEY=""
+NODE_ID=""
+ISSUER_KEY=""
+NODE_LABEL="node-1"
+ROLES="authority,entry,exit"
+NODE_OVERLAY=""
+REGION=""
+HY2_CERT_SHA256=""
+declare -a ENDPOINTS=()
+declare -a TAGS=()
+
+USER_NAME="admin"
+DEVICE_LABEL="laptop"
+DEVICE_KIND="linux"
+DEVICE_BOX_KEY=""
+BUNDLE_OUT="./first-device.bundle"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  bootstrap-admin.sh --authority-url URL --sign-key HEX --box-key HEX [options]
+
+Required:
+  --authority-url URL      Authority HTTPS URL (e.g. https://127.0.0.1:8443 or https://192.0.2.10:8443)
+  --sign-key HEX           Node Ed25519 sign_key (64 hex chars, printed by install.sh)
+  --box-key HEX            Node X25519 box_key (64 hex chars, printed by install.sh)
+
+Options:
+  --meshctl PATH           Path to meshctl binary (default: meshctl)
+  --state-dir DIR          meshctl state directory (default: $MESHCTL_STATE_DIR or ~/.config/meshctl)
+  --passphrase-file PATH   Passphrase file for owner.key / admin keyring
+  --no-passphrase          Initialize owner/admin keys without passphrase (testing/quick start only)
+  --offline                Pass --offline when submitting ops (useful before VPS meshd starts)
+  --network-name NAME      Network name (default: meshvpn)
+  --overlay-prefix CIDR    Overlay network CIDR (default: 100.64.0.0/10)
+  --node-id HEX            Node ID (64 hex chars, optional; derived from sign_key if omitted)
+  --issuer-key HEX         Authority issuer Ed25519 public key (64 hex chars, printed by install.sh)
+  --node-label NAME        Label prefix for issuer key (default: node-1)
+  --roles ROLES            Comma-separated node roles (default: authority,entry,exit)
+  --node-overlay IP        Node overlay IP address
+  --endpoint SPEC          Node endpoint ref=...,addr=...,port=...,profile=... (repeatable)
+  --region REGION          Coarse region hint (e.g. EU)
+  --tag TAG                Node tag (repeatable)
+  --hy2-cert-sha256 HEX    Optional Hysteria2 certificate SHA-256 (64 hex chars)
+  --user-name NAME         Initial user display name (default: admin)
+  --device-label LABEL     Initial device label (default: laptop)
+  --device-kind KIND       Initial device kind: android|windows|linux|openwrt (default: linux)
+  --device-box-key HEX     Initial device X25519 box_key (64 hex chars; uses --manual if omitted)
+  --bundle-out PATH        Output path for exported device bundle (default: ./first-device.bundle)
+  --dry-run                Print every meshctl command without executing
+  -h, --help               Show this help
+EOF
+}
+
+log() { printf '%s\n' "$*"; }
+warn() { printf 'WARNING: %s\n' "$*" >&2; }
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+is_hex64() {
+  [[ "$1" =~ ^[0-9a-f]{64}$ ]]
+}
+
+json_get_str() {
+  local json="$1" key="$2"
+  printf '%s\n' "$json" | sed -n -E "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\"([^\"]*)\".*/\1/p" | head -n1
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --meshctl) MESHCTL_BIN="$2"; shift 2 ;;
+      --state-dir) STATE_DIR="$2"; shift 2 ;;
+      --passphrase-file) PASSPHRASE_FILE="$2"; shift 2 ;;
+      --no-passphrase) NO_PASSPHRASE=1; shift ;;
+      --offline) OFFLINE=1; shift ;;
+      --dry-run) DRY_RUN=1; shift ;;
+      --network-name) NETWORK_NAME="$2"; shift 2 ;;
+      --overlay-prefix) OVERLAY_PREFIX="$2"; shift 2 ;;
+      --authority-url) AUTHORITY_URL="$2"; shift 2 ;;
+      --sign-key) SIGN_KEY="${2,,}"; shift 2 ;;
+      --box-key) BOX_KEY="${2,,}"; shift 2 ;;
+      --node-id) NODE_ID="${2,,}"; shift 2 ;;
+      --issuer-key) ISSUER_KEY="${2,,}"; shift 2 ;;
+      --node-label) NODE_LABEL="$2"; shift 2 ;;
+      --roles) ROLES="$2"; shift 2 ;;
+      --node-overlay) NODE_OVERLAY="$2"; shift 2 ;;
+      --endpoint) ENDPOINTS+=("$2"); shift 2 ;;
+      --region) REGION="$2"; shift 2 ;;
+      --tag) TAGS+=("$2"); shift 2 ;;
+      --hy2-cert-sha256) HY2_CERT_SHA256="${2,,}"; shift 2 ;;
+      --user-name) USER_NAME="$2"; shift 2 ;;
+      --device-label) DEVICE_LABEL="$2"; shift 2 ;;
+      --device-kind) DEVICE_KIND="$2"; shift 2 ;;
+      --device-box-key) DEVICE_BOX_KEY="${2,,}"; shift 2 ;;
+      --bundle-out) BUNDLE_OUT="$2"; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+}
+
+effective_state_dir() {
+  if [[ -n "$STATE_DIR" ]]; then
+    printf '%s\n' "$STATE_DIR"
+  elif [[ -n "${MESHCTL_STATE_DIR:-}" ]]; then
+    printf '%s\n' "$MESHCTL_STATE_DIR"
+  else
+    local base="${XDG_CONFIG_HOME:-$HOME/.config}"
+    printf '%s/meshctl\n' "$base"
+  fi
+}
+
+run_meshctl() {
+  local -a cmd=("$MESHCTL_BIN")
+  if [[ -n "$STATE_DIR" ]]; then
+    cmd+=("--state-dir" "$STATE_DIR")
+  fi
+  if [[ -n "$PASSPHRASE_FILE" ]]; then
+    cmd+=("--passphrase-file" "$PASSPHRASE_FILE")
+  fi
+  cmd+=("$@")
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '[dry-run]'
+    printf ' %q' "${cmd[@]}"
+    printf '\n'
+    return 0
+  fi
+  "${cmd[@]}"
+}
+
+main() {
+  parse_args "$@"
+
+  [[ -n "$AUTHORITY_URL" ]] || die "--authority-url is required"
+  [[ "$AUTHORITY_URL" == https://* ]] || die "--authority-url must start with https://"
+  is_hex64 "$SIGN_KEY" || die "--sign-key must be 64 lowercase hex characters"
+  is_hex64 "$BOX_KEY" || die "--box-key must be 64 lowercase hex characters"
+  if [[ -n "$NODE_ID" ]]; then
+    is_hex64 "$NODE_ID" || die "--node-id must be 64 lowercase hex characters"
+  fi
+  if [[ -n "$ISSUER_KEY" ]]; then
+    is_hex64 "$ISSUER_KEY" || die "--issuer-key must be 64 lowercase hex characters"
+  fi
+  if [[ -n "$HY2_CERT_SHA256" ]]; then
+    is_hex64 "$HY2_CERT_SHA256" || die "--hy2-cert-sha256 must be 64 lowercase hex characters"
+  fi
+  if [[ -n "$DEVICE_BOX_KEY" ]]; then
+    is_hex64 "$DEVICE_BOX_KEY" || die "--device-box-key must be 64 lowercase hex characters"
+  fi
+
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    command -v "$MESHCTL_BIN" >/dev/null 2>&1 || die "meshctl binary '$MESHCTL_BIN' not found"
+  fi
+
+  local resolved_dir
+  resolved_dir="$(effective_state_dir)"
+
+  # 1. meshctl init
+  local network_id="" owner_key_file="${resolved_dir}/owner.key"
+  if [[ -f "${resolved_dir}/config.json" && "$DRY_RUN" -eq 0 ]]; then
+    local cfg_json
+    cfg_json="$(cat "${resolved_dir}/config.json")"
+    network_id="$(json_get_str "$cfg_json" "network_id")"
+    log "Using existing meshctl workspace at ${resolved_dir} (network_id=${network_id})."
+  else
+    local -a init_args=("init" "--name" "$NETWORK_NAME" "--overlay-prefix" "$OVERLAY_PREFIX" "--json")
+    if [[ "$NO_PASSPHRASE" -eq 1 ]]; then
+      init_args+=("--no-passphrase")
+    fi
+    local init_out=""
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      run_meshctl "${init_args[@]}"
+      network_id="<NETWORK_ID>"
+    else
+      init_out="$(run_meshctl "${init_args[@]}")"
+      network_id="$(json_get_str "$init_out" "network_id")"
+      local okf
+      okf="$(json_get_str "$init_out" "owner_key_file")"
+      [[ -n "$okf" ]] && owner_key_file="$okf"
+    fi
+  fi
+
+  # 2. meshctl authority add (+ optional authority issuer key admission)
+  local -a auth_args=("authority" "add" "--url" "$AUTHORITY_URL" "--sign-key" "$SIGN_KEY")
+  if [[ -n "$NODE_ID" ]]; then
+    auth_args+=("--node-id" "$NODE_ID")
+  fi
+  run_meshctl "${auth_args[@]}" >/dev/null
+
+  if [[ -n "$ISSUER_KEY" ]]; then
+    run_meshctl key add --authority-issuer --public-key "$ISSUER_KEY" --label "${NODE_LABEL}-issuer" >/dev/null
+  fi
+
+  # 3. meshctl node add
+  local -a global_op_flags=()
+  if [[ "$OFFLINE" -eq 1 ]]; then
+    global_op_flags+=("--offline")
+  fi
+  local -a node_args=("${global_op_flags[@]}" "node" "add" "--sign-key" "$SIGN_KEY" "--box-key" "$BOX_KEY" "--role" "$ROLES" "--json")
+  if [[ -n "$NODE_ID" ]]; then
+    node_args+=("--id" "$NODE_ID")
+  fi
+  if [[ -n "$NODE_OVERLAY" ]]; then
+    node_args+=("--overlay" "$NODE_OVERLAY")
+  fi
+  if [[ -n "$REGION" ]]; then
+    node_args+=("--region" "$REGION")
+  fi
+  if [[ -n "$HY2_CERT_SHA256" ]]; then
+    node_args+=("--hy2-cert-sha256" "$HY2_CERT_SHA256")
+  fi
+  local ep t
+  for ep in "${ENDPOINTS[@]}"; do
+    node_args+=("--endpoint" "$ep")
+  done
+  for t in "${TAGS[@]}"; do
+    node_args+=("--tag" "$t")
+  done
+
+  local node_out="" registered_node_id="$NODE_ID"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    run_meshctl "${node_args[@]}"
+    [[ -n "$registered_node_id" ]] || registered_node_id="<NODE_ID>"
+  else
+    node_out="$(run_meshctl "${node_args[@]}")"
+    registered_node_id="$(json_get_str "$node_out" "node_id")"
+  fi
+
+  # 4. meshctl user add
+  local user_out="" user_id=""
+  local -a user_args=("${global_op_flags[@]}" "user" "add" "--name" "$USER_NAME" "--status" "active" "--json")
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    run_meshctl "${user_args[@]}"
+    user_id="<USER_ID>"
+  else
+    user_out="$(run_meshctl "${user_args[@]}")"
+    user_id="$(json_get_str "$user_out" "user_id")"
+  fi
+
+  # 5. meshctl device add
+  local -a dev_args=("${global_op_flags[@]}" "device" "add" "--user" "$user_id" "--kind" "$DEVICE_KIND" "--label" "$DEVICE_LABEL" "--json")
+  if [[ -n "$DEVICE_BOX_KEY" ]]; then
+    dev_args+=("--box-key" "$DEVICE_BOX_KEY")
+  else
+    dev_args+=("--manual")
+  fi
+  local dev_out="" device_id=""
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    run_meshctl "${dev_args[@]}"
+    device_id="<DEVICE_ID>"
+  else
+    dev_out="$(run_meshctl "${dev_args[@]}")"
+    device_id="$(json_get_str "$dev_out" "device_id")"
+  fi
+
+  # 6. meshctl bundle export
+  local bundle_exported=0
+  local -a bundle_args=("bundle" "export" "--audience" "device" "--id" "$device_id" "--out" "$BUNDLE_OUT")
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    run_meshctl "${bundle_args[@]}"
+    bundle_exported=1
+  else
+    local bundle_err=""
+    if bundle_err="$(run_meshctl "${bundle_args[@]}" 2>&1)"; then
+      bundle_exported=1
+    elif [[ "$bundle_err" == *"not implemented yet"* || "$bundle_err" == *"core/compile is not available"* ]]; then
+      warn "meshctl bundle export skipped: ${bundle_err}"
+      bundle_exported=0
+    else
+      die "meshctl bundle export failed: ${bundle_err}"
+    fi
+  fi
+
+  # 7. Print summary and next steps.
+  log ""
+  log "=== Bootstrap complete (owner.key stays on this laptop) ==="
+  log "state_dir:      ${resolved_dir}"
+  log "owner_key_file: ${owner_key_file} (NEVER copy to the server)"
+  log "network_id:     ${network_id}"
+  log "node_id:        ${registered_node_id}"
+  log "user_id:        ${user_id}"
+  log "device_id:      ${device_id}"
+  if [[ "$bundle_exported" -eq 1 ]]; then
+    log "bundle_file:    ${BUNDLE_OUT}"
+  else
+    log "bundle_file:    (not exported; core/compile not yet wired into meshctl)"
+  fi
+  log ""
+  log "Next steps:"
+  if [[ "$OFFLINE" -eq 1 ]]; then
+    log "  1. On the VPS, finalize /etc/meshd/config.json and start meshd:"
+    log "     sudo ./install.sh --network-id ${network_id} [your original flags]"
+    log "  2. If the authority listens on 127.0.0.1, open an SSH tunnel from this laptop:"
+    log "     ssh -N -L 8443:127.0.0.1:8443 root@<VPS_IP>"
+    log "  3. Verify authority health: meshctl --state-dir ${resolved_dir} status"
+  else
+    log "  1. Verify authority health: meshctl --state-dir ${resolved_dir} status"
+  fi
+  if [[ "$bundle_exported" -eq 1 ]]; then
+    log "  - Import ${BUNDLE_OUT} on your client device: meshvpn up --bundle ${BUNDLE_OUT}"
+  fi
+}
+
+main "$@"

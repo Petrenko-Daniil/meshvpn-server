@@ -1,0 +1,1205 @@
+#!/usr/bin/env bash
+# Idempotent, hardened installer/uninstaller for MeshVPN meshd on Linux VPS.
+# Supports --dry-run and MESHD_ROOT for isolated testing without touching the host.
+set -euo pipefail
+umask 027
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MESHD_ROOT="${MESHD_ROOT:-}"
+if [[ "${MESHD_ROOT}" == "/" ]]; then
+  MESHD_ROOT=""
+else
+  MESHD_ROOT="${MESHD_ROOT%/}"
+fi
+
+ACTION="install"
+BINARY_SRC=""
+BIN_DEST_REL="/usr/local/bin/meshd"
+SERVICE_USER="meshd"
+CONFIG_DIR_REL="/etc/meshd"
+DATA_DIR_REL="/var/lib/meshd"
+UNIT_PATH_REL="/etc/systemd/system/meshd.service"
+
+ROLES_CSV="authority,node"
+NETWORK_ID=""
+AUTHORITY_LISTEN=""
+PUBLIC_SUB_LISTEN=""
+PROBE_SINK_LISTEN=""
+IS_ENTRY=1
+OVERLAY_ADDR=""
+LOG_LEVEL="info"
+FIREWALL_MODE="auto"
+DRY_RUN=0
+NO_START=0
+
+OPT_CRED_HEX=""
+OPT_PSEUDO_HEX=""
+OPT_SUB_HEX=""
+
+declare -a AUTHORITY_PEERS=()
+declare -a NODE_AUTHORITIES=()
+declare -a OPEN_PORTS=()
+
+usage() {
+  cat <<'EOF'
+Usage:
+  install.sh [install] [options]
+  install.sh uninstall [--dry-run] [--data-dir DIR] [--config-dir DIR] [--bin-dest PATH]
+
+Options:
+  --binary PATH                Path to compiled meshd binary (required on fresh install)
+  --bin-dest PATH              Install path inside MESHD_ROOT (default: /usr/local/bin/meshd)
+  --user NAME                  System user/group name (default: meshd)
+  --config-dir DIR             Config directory inside MESHD_ROOT (default: /etc/meshd)
+  --data-dir DIR               State/data directory inside MESHD_ROOT (default: /var/lib/meshd)
+  --role ROLES                 Comma-separated roles: authority, node, or authority,node (default: authority,node)
+  --network-id HEX             64 lowercase hex network_id (required to write config.json and start service)
+  --authority-listen HOST:PORT Authority HTTPS listen address (default: 127.0.0.1:8443 on entry node, else 0.0.0.0:8443)
+  --public-sub-listen ADDR     Optional public subscription listener (forbidden on entry nodes)
+  --authority-peer SPEC        Peer authority URL[|signkey=HEX|nodeid=HEX] (repeatable)
+  --node-authority SPEC        Upstream authority URL[|signkey=HEX|nodeid=HEX] (repeatable)
+  --entry / --no-entry         Whether node is a public entry node (default: --entry)
+  --overlay-addr IP            Optional node overlay IP address
+  --probe-sink-listen ADDR     Optional loopback/overlay probe-sink listen address
+  --port PORT/PROTO            Public port to open in firewall, e.g. 443/tcp or 8443/udp (repeatable)
+  --firewall MODE              Firewall backend: auto, nft, ufw, none (default: auto)
+  --cred-secret-hex HEX        Optional 64-hex cred_secret for authority.secrets
+  --pseudo-secret-hex HEX      Optional 64-hex pseudo_secret for authority.secrets
+  --sub-secret-hex HEX         Optional 64-hex sub_secret for authority.secrets
+  --log-level LEVEL            Log level: debug, info, warn, error (default: info)
+  --no-start                   Install and configure without starting meshd.service
+  --dry-run                    Print every action without executing
+  --uninstall                  Alias for 'uninstall' subcommand
+  -h, --help                   Show this help
+EOF
+}
+
+log() {
+  printf '%s\n' "$*"
+}
+
+warn() {
+  printf 'WARNING: %s\n' "$*" >&2
+}
+
+die() {
+  printf 'ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+run_cmd() {
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '[dry-run]'
+    printf ' %q' "$@"
+    printf '\n'
+    return 0
+  fi
+  "$@"
+}
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  printf '%s' "$s"
+}
+
+json_get_str() {
+  local json="$1" key="$2"
+  printf '%s\n' "$json" | sed -n -E "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\"([^\"]*)\".*/\1/p" | head -n1
+}
+
+is_hex64() {
+  [[ "$1" =~ ^[0-9a-f]{64}$ ]]
+}
+
+split_host_port() {
+  local hp="$1"
+  local host port
+  if [[ "$hp" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
+    host="${BASH_REMATCH[1]}"
+    port="${BASH_REMATCH[2]}"
+  elif [[ "$hp" =~ ^([^:]+):([0-9]+)$ ]]; then
+    host="${BASH_REMATCH[1]}"
+    port="${BASH_REMATCH[2]}"
+  else
+    return 1
+  fi
+  if [[ -z "$port" ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
+    return 1
+  fi
+  printf '%s\t%s\n' "$host" "$((10#$port))"
+}
+
+is_loopback_host() {
+  local h="${1,,}"
+  [[ "$h" == "127.0.0.1" || "$h" == "::1" || "$h" == "localhost" || "$h" == 127.* ]]
+}
+
+is_wildcard_host() {
+  local h="$1"
+  [[ "$h" == "0.0.0.0" || "$h" == "::" || "$h" == "*" || "$h" == "" ]]
+}
+
+parse_peer_spec() {
+  local raw="$1"
+  local url="" sign_key="" node_id=""
+  local IFS='|'
+  read -r -a parts <<<"$raw"
+  url="${parts[0]}"
+  [[ "$url" == https://* ]] || die "invalid authority URL '$url': must start with https://"
+  local i kv k v
+  for (( i = 1; i < ${#parts[@]}; i++ )); do
+    kv="${parts[$i]}"
+    [[ "$kv" == *=* ]] || die "invalid authority attribute '$kv' in '$raw'"
+    k="${kv%%=*}"
+    v="${kv#*=}"
+    k="${k,,}"
+    v="${v,,}"
+    case "$k" in
+      signkey|sign-key|sign_key)
+        is_hex64 "$v" || die "invalid sign_key in '$raw' (expected 64 lowercase hex)"
+        sign_key="$v"
+        ;;
+      nodeid|node-id|node_id)
+        is_hex64 "$v" || die "invalid node_id in '$raw' (expected 64 lowercase hex)"
+        node_id="$v"
+        ;;
+      *)
+        die "unknown authority attribute '$k' in '$raw'"
+        ;;
+    esac
+  done
+  printf '%s\t%s\t%s\n' "$url" "$sign_key" "$node_id"
+}
+
+parse_args() {
+  if [[ $# -gt 0 ]]; then
+    case "$1" in
+      install|uninstall)
+        ACTION="$1"
+        shift
+        ;;
+    esac
+  fi
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --uninstall)
+        ACTION="uninstall"
+        shift
+        ;;
+      --binary)
+        [[ $# -ge 2 ]] || die "--binary requires a value"
+        BINARY_SRC="$2"
+        shift 2
+        ;;
+      --bin-dest)
+        [[ $# -ge 2 ]] || die "--bin-dest requires a value"
+        BIN_DEST_REL="$2"
+        shift 2
+        ;;
+      --user)
+        [[ $# -ge 2 ]] || die "--user requires a value"
+        SERVICE_USER="$2"
+        shift 2
+        ;;
+      --config-dir)
+        [[ $# -ge 2 ]] || die "--config-dir requires a value"
+        CONFIG_DIR_REL="$2"
+        shift 2
+        ;;
+      --data-dir)
+        [[ $# -ge 2 ]] || die "--data-dir requires a value"
+        DATA_DIR_REL="$2"
+        shift 2
+        ;;
+      --role|--roles)
+        [[ $# -ge 2 ]] || die "$1 requires a value"
+        ROLES_CSV="$2"
+        shift 2
+        ;;
+      --network-id)
+        [[ $# -ge 2 ]] || die "--network-id requires a value"
+        NETWORK_ID="$2"
+        shift 2
+        ;;
+      --authority-listen)
+        [[ $# -ge 2 ]] || die "--authority-listen requires a value"
+        AUTHORITY_LISTEN="$2"
+        shift 2
+        ;;
+      --public-sub-listen)
+        [[ $# -ge 2 ]] || die "--public-sub-listen requires a value"
+        PUBLIC_SUB_LISTEN="$2"
+        shift 2
+        ;;
+      --authority-peer)
+        [[ $# -ge 2 ]] || die "--authority-peer requires a value"
+        AUTHORITY_PEERS+=("$2")
+        shift 2
+        ;;
+      --node-authority)
+        [[ $# -ge 2 ]] || die "--node-authority requires a value"
+        NODE_AUTHORITIES+=("$2")
+        shift 2
+        ;;
+      --entry)
+        IS_ENTRY=1
+        shift
+        ;;
+      --no-entry)
+        IS_ENTRY=0
+        shift
+        ;;
+      --overlay-addr)
+        [[ $# -ge 2 ]] || die "--overlay-addr requires a value"
+        OVERLAY_ADDR="$2"
+        shift 2
+        ;;
+      --probe-sink-listen)
+        [[ $# -ge 2 ]] || die "--probe-sink-listen requires a value"
+        PROBE_SINK_LISTEN="$2"
+        shift 2
+        ;;
+      --port)
+        [[ $# -ge 2 ]] || die "--port requires a value"
+        OPEN_PORTS+=("$2")
+        shift 2
+        ;;
+      --firewall)
+        [[ $# -ge 2 ]] || die "--firewall requires a value"
+        FIREWALL_MODE="$2"
+        shift 2
+        ;;
+      --cred-secret-hex)
+        [[ $# -ge 2 ]] || die "--cred-secret-hex requires a value"
+        OPT_CRED_HEX="$2"
+        shift 2
+        ;;
+      --pseudo-secret-hex)
+        [[ $# -ge 2 ]] || die "--pseudo-secret-hex requires a value"
+        OPT_PSEUDO_HEX="$2"
+        shift 2
+        ;;
+      --sub-secret-hex)
+        [[ $# -ge 2 ]] || die "--sub-secret-hex requires a value"
+        OPT_SUB_HEX="$2"
+        shift 2
+        ;;
+      --log-level)
+        [[ $# -ge 2 ]] || die "--log-level requires a value"
+        LOG_LEVEL="$2"
+        shift 2
+        ;;
+      --no-start)
+        NO_START=1
+        shift
+        ;;
+      --dry-run)
+        DRY_RUN=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        die "unknown option: $1"
+        ;;
+    esac
+  done
+}
+
+resolve_paths() {
+  BIN_DEST="${MESHD_ROOT}${BIN_DEST_REL}"
+  CONFIG_DIR="${MESHD_ROOT}${CONFIG_DIR_REL}"
+  DATA_DIR="${MESHD_ROOT}${DATA_DIR_REL}"
+  KEY_DIR="${DATA_DIR}/keys"
+  UNIT_PATH="${MESHD_ROOT}${UNIT_PATH_REL}"
+  MANIFEST_PATH="${DATA_DIR}/.install-manifest"
+}
+
+manifest_has() {
+  local key="$1" val="$2"
+  [[ -f "$MANIFEST_PATH" ]] || return 1
+  grep -Fxq "${key}=${val}" "$MANIFEST_PATH"
+}
+
+manifest_has_key() {
+  local key="$1"
+  [[ -f "$MANIFEST_PATH" ]] || return 1
+  grep -q "^${key}=" "$MANIFEST_PATH"
+}
+
+manifest_get() {
+  local key="$1"
+  [[ -f "$MANIFEST_PATH" ]] || return 0
+  sed -n "s/^${key}=//p" "$MANIFEST_PATH"
+}
+
+manifest_add() {
+  local key="$1" val="$2"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "[dry-run] record in manifest: ${key}=${val}"
+    return 0
+  fi
+  mkdir -p "$(dirname "$MANIFEST_PATH")"
+  chmod 0700 "$(dirname "$MANIFEST_PATH")" || true
+  touch "$MANIFEST_PATH"
+  chmod 0600 "$MANIFEST_PATH"
+  if ! grep -Fxq "${key}=${val}" "$MANIFEST_PATH"; then
+    printf '%s=%s\n' "$key" "$val" >>"$MANIFEST_PATH"
+  fi
+}
+
+detect_firewall() {
+  case "$FIREWALL_MODE" in
+    none)
+      printf 'none\n'
+      return 0
+      ;;
+    ufw)
+      command -v ufw >/dev/null 2>&1 || die "--firewall ufw requested, but ufw is not installed"
+      printf 'ufw\n'
+      return 0
+      ;;
+    nft)
+      command -v nft >/dev/null 2>&1 || die "--firewall nft requested, but nft is not installed"
+      printf 'nft\n'
+      return 0
+      ;;
+    auto)
+      if command -v ufw >/dev/null 2>&1; then
+        local ufw_st
+        ufw_st="$(ufw status 2>/dev/null || true)"
+        if grep -qi 'Status: active' <<<"$ufw_st"; then
+          printf 'ufw\n'
+          return 0
+        fi
+      fi
+      if command -v nft >/dev/null 2>&1; then
+        printf 'nft\n'
+      else
+        printf 'none\n'
+      fi
+      return 0
+      ;;
+    *)
+      die "invalid --firewall mode '$FIREWALL_MODE' (expected auto, nft, ufw, none)"
+      ;;
+  esac
+}
+
+check_unit_ownership() {
+  if [[ -e "$UNIT_PATH" ]]; then
+    if manifest_has "unit_path" "$UNIT_PATH_REL"; then
+      return 0
+    fi
+    if grep -Fq '# Managed by MeshVPN server/deploy/install.sh' "$UNIT_PATH"; then
+      return 0
+    fi
+    die "refusing to modify or restart pre-existing unmanaged unit $UNIT_PATH"
+  fi
+}
+
+is_our_service_active() {
+  if [[ ! -e "$UNIT_PATH" ]]; then
+    return 1
+  fi
+  if ! manifest_has "unit_path" "$UNIT_PATH_REL" && ! grep -Fq '# Managed by MeshVPN server/deploy/install.sh' "$UNIT_PATH"; then
+    return 1
+  fi
+  command -v systemctl >/dev/null 2>&1 || return 1
+  systemctl is-active --quiet "$(basename "$UNIT_PATH_REL")" 2>/dev/null
+}
+
+extract_ss_host_port() {
+  local raw="$1"
+  local host="" port=""
+  if [[ "$raw" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
+    host="${BASH_REMATCH[1]}"
+    port="${BASH_REMATCH[2]}"
+  elif [[ "$raw" =~ ^([^:]+):([0-9]+)$ ]]; then
+    host="${BASH_REMATCH[1]}"
+    port="${BASH_REMATCH[2]}"
+  else
+    return 1
+  fi
+  host="${host%%%*}"
+  printf '%s\t%s\n' "$host" "$port"
+}
+
+check_ports_available() {
+  local -a specs=("$@")
+  if [[ ${#specs[@]} -eq 0 ]]; then
+    return 0
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    local sp
+    for sp in "${specs[@]}"; do
+      log "[dry-run] check port not in use: $sp"
+    done
+    return 0
+  fi
+
+  command -v ss >/dev/null 2>&1 || die "'ss' command is required to verify listening ports are free"
+  local ss_out
+  ss_out="$(ss -H -lntup 2>/dev/null || ss -H -lntu 2>/dev/null || true)"
+  local our_active=0
+  if is_our_service_active; then
+    our_active=1
+  fi
+
+  local sp proto want_host want_port
+  for sp in "${specs[@]}"; do
+    IFS='/' read -r proto want_host want_port <<<"$sp"
+    while IFS= read -r line; do
+      [[ -z "$line" ]] && continue
+      local lproto laddr_raw lhost lport
+      lproto="$(awk '{print $1}' <<<"$line")"
+      lproto="${lproto,,}"
+      [[ "$lproto" == "$proto" || "$lproto" == "${proto}6" ]] || continue
+      laddr_raw="$(awk '{print $5}' <<<"$line")"
+      if ! IFS=$'\t' read -r lhost lport <<<"$(extract_ss_host_port "$laddr_raw")"; then
+        continue
+      fi
+      [[ "$lport" == "$want_port" ]] || continue
+
+      local conflict=0
+      if is_wildcard_host "$want_host" || is_wildcard_host "$lhost" || [[ "$want_host" == "$lhost" ]]; then
+        conflict=1
+      fi
+      if [[ "$conflict" -eq 1 ]]; then
+        if [[ "$our_active" -eq 1 && "$line" == *'("meshd",'* ]]; then
+          continue
+        fi
+        die "port ${proto}/${want_port} (bind ${want_host}) is already in use: ${line}"
+      fi
+    done <<<"$ss_out"
+  done
+}
+
+configure_firewall() {
+  local fw_backend="$1"
+  shift
+  local -a public_ports=("$@")
+  if [[ ${#public_ports[@]} -eq 0 ]]; then
+    log "No public ports requested for firewall."
+    return 0
+  fi
+  case "$fw_backend" in
+    none)
+      warn "No supported firewall (ufw/nft) active or found; skipping firewall rules for: ${public_ports[*]}"
+      return 0
+      ;;
+    nft)
+      if [[ "$DRY_RUN" -eq 1 ]]; then
+        log "[dry-run] ensure nftables table inet meshd and chain input exist"
+        local p proto port
+        for p in "${public_ports[@]}"; do
+          IFS='/' read -r port proto <<<"$p"
+          log "[dry-run] nft add rule inet meshd input $proto dport $port accept"
+        done
+        return 0
+      fi
+      local existing=""
+      if ! existing="$(nft list table inet meshd 2>/dev/null)"; then
+        nft add table inet meshd
+        nft add chain inet meshd input '{ type filter hook input priority filter; policy accept; }'
+        existing=""
+      fi
+      manifest_add "fw_nft_table" "inet meshd"
+      local p proto port
+      for p in "${public_ports[@]}"; do
+        IFS='/' read -r port proto <<<"$p"
+        if ! grep -qE "(^|[[:space:]])${proto} dport ${port}([[:space:]]|$)" <<<"$existing"; then
+          nft add rule inet meshd input "$proto" dport "$port" accept
+          existing="$(nft list table inet meshd 2>/dev/null || true)"
+        fi
+      done
+      ;;
+    ufw)
+      if [[ "$DRY_RUN" -eq 1 ]]; then
+        local p
+        for p in "${public_ports[@]}"; do
+          log "[dry-run] ufw allow $p"
+        done
+        return 0
+      fi
+      local status_out p port proto
+      status_out="$(ufw status 2>/dev/null || true)"
+      for p in "${public_ports[@]}"; do
+        IFS='/' read -r port proto <<<"$p"
+        if ! grep -qE "^${port}/${proto}[[:space:]]+ALLOW" <<<"$status_out"; then
+          ufw allow "${port}/${proto}"
+          manifest_add "fw_ufw_rule" "${port}/${proto}"
+          status_out="$(ufw status 2>/dev/null || true)"
+        fi
+      done
+      ;;
+  esac
+}
+
+ensure_system_user() {
+  if [[ -n "$MESHD_ROOT" ]]; then
+    log "Using MESHD_ROOT=${MESHD_ROOT}; skipping host user/group creation for '${SERVICE_USER}'."
+    return 0
+  fi
+  if id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "[dry-run] useradd --system --no-create-home --home-dir ${DATA_DIR_REL} --shell /usr/sbin/nologin --user-group ${SERVICE_USER}"
+    return 0
+  fi
+  if command -v useradd >/dev/null 2>&1; then
+    useradd --system --no-create-home --home-dir "$DATA_DIR_REL" --shell /usr/sbin/nologin --user-group "$SERVICE_USER"
+  elif command -v adduser >/dev/null 2>&1; then
+    adduser --system --no-create-home --home "$DATA_DIR_REL" --shell /usr/sbin/nologin --group "$SERVICE_USER"
+  else
+    die "neither useradd nor adduser found to create system user '$SERVICE_USER'"
+  fi
+  manifest_add "user_created" "1"
+  manifest_add "service_user" "$SERVICE_USER"
+}
+
+own_path() {
+  local mode="$1" target="$2"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "[dry-run] chmod $mode $target"
+    return 0
+  fi
+  chmod "$mode" "$target"
+  if [[ -z "$MESHD_ROOT" ]]; then
+    chown "${SERVICE_USER}:${SERVICE_USER}" "$target"
+  fi
+}
+
+install_binary() {
+  if [[ -z "$BINARY_SRC" ]]; then
+    if [[ -x "$BIN_DEST" ]]; then
+      return 1
+    fi
+    die "--binary PATH is required when ${BIN_DEST} is not yet installed"
+  fi
+  [[ -f "$BINARY_SRC" ]] || die "meshd binary not found at '$BINARY_SRC'"
+
+  if [[ -e "$BIN_DEST" ]] && cmp -s "$BINARY_SRC" "$BIN_DEST"; then
+    manifest_add "bin_path" "$BIN_DEST_REL"
+    return 1
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "[dry-run] install -m 0755 $BINARY_SRC $BIN_DEST"
+    return 0
+  fi
+  mkdir -p "$(dirname "$BIN_DEST")"
+  local tmp="${BIN_DEST}.tmp.$$"
+  cp "$BINARY_SRC" "$tmp"
+  chmod 0755 "$tmp"
+  mv -f "$tmp" "$BIN_DEST"
+  manifest_add "bin_path" "$BIN_DEST_REL"
+  return 0
+}
+
+write_atomic_file() {
+  local path="$1" mode="$2" content="$3" owner_meshd="${4:-0}"
+  if [[ -f "$path" ]]; then
+    local cur
+    cur="$(cat "$path")"
+    if [[ "$cur" == "$content" ]]; then
+      return 1
+    fi
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "[dry-run] write $path (mode $mode)"
+    return 0
+  fi
+  mkdir -p "$(dirname "$path")"
+  local tmp="${path}.tmp.$$"
+  printf '%s\n' "$content" >"$tmp"
+  chmod "$mode" "$tmp"
+  if [[ "$owner_meshd" -eq 1 && -z "$MESHD_ROOT" ]]; then
+    chown "${SERVICE_USER}:${SERVICE_USER}" "$tmp"
+  fi
+  mv -f "$tmp" "$path"
+  return 0
+}
+
+render_peers_json() {
+  local -a specs=("$@")
+  local out="" first=1 spec url sk nid item
+  for spec in "${specs[@]}"; do
+    IFS=$'\t' read -r url sk nid <<<"$(parse_peer_spec "$spec")"
+    item="{\"url\": \"$(json_escape "$url")\""
+    if [[ -n "$nid" ]]; then
+      item+=", \"node_id\": \"${nid}\""
+    fi
+    if [[ -n "$sk" ]]; then
+      item+=", \"sign_key\": \"${sk}\""
+    fi
+    item+="}"
+    if [[ "$first" -eq 1 ]]; then
+      out="$item"
+      first=0
+    else
+      out+=", $item"
+    fi
+  done
+  printf '[%s]' "$out"
+}
+
+build_config_json() {
+  local has_auth="$1" has_node="$2" sign_key="$3" node_id="$4"
+  local roles_json=""
+  if [[ "$has_auth" -eq 1 && "$has_node" -eq 1 ]]; then
+    roles_json='["authority", "node"]'
+  elif [[ "$has_auth" -eq 1 ]]; then
+    roles_json='["authority"]'
+  else
+    roles_json='["node"]'
+  fi
+
+  local buf="{\n"
+  buf+="  \"roles\": ${roles_json},\n"
+  buf+="  \"network_id\": \"${NETWORK_ID}\",\n"
+  buf+="  \"key_dir\": \"$(json_escape "$KEY_DIR")\",\n"
+  buf+="  \"data_dir\": \"$(json_escape "$DATA_DIR")\",\n"
+  buf+="  \"log_level\": \"$(json_escape "$LOG_LEVEL")\""
+
+  if [[ "$has_auth" -eq 1 ]]; then
+    local peers_json="[]"
+    if [[ ${#AUTHORITY_PEERS[@]} -gt 0 ]]; then
+      peers_json="$(render_peers_json "${AUTHORITY_PEERS[@]}")"
+    fi
+    buf+=",\n  \"authority\": {\n"
+    buf+="    \"listen_addr\": \"$(json_escape "$AUTHORITY_LISTEN")\""
+    if [[ -n "$PUBLIC_SUB_LISTEN" ]]; then
+      buf+=",\n    \"public_sub_listen_addr\": \"$(json_escape "$PUBLIC_SUB_LISTEN")\""
+    fi
+    if [[ ${#AUTHORITY_PEERS[@]} -gt 0 ]]; then
+      buf+=",\n    \"peers\": ${peers_json}"
+    fi
+    if [[ -n "$OPT_CRED_HEX" || -n "$OPT_PSEUDO_HEX" || -n "$OPT_SUB_HEX" ]]; then
+      buf+=",\n    \"secrets\": {\n"
+      local sec_first=1
+      if [[ -n "$OPT_CRED_HEX" ]]; then
+        buf+="      \"cred_secret_hex\": \"${OPT_CRED_HEX}\""
+        sec_first=0
+      fi
+      if [[ -n "$OPT_PSEUDO_HEX" ]]; then
+        [[ "$sec_first" -eq 1 ]] || buf+=",\n"
+        buf+="      \"pseudo_secret_hex\": \"${OPT_PSEUDO_HEX}\""
+        sec_first=0
+      fi
+      if [[ -n "$OPT_SUB_HEX" ]]; then
+        [[ "$sec_first" -eq 1 ]] || buf+=",\n"
+        buf+="      \"sub_secret_hex\": \"${OPT_SUB_HEX}\""
+      fi
+      buf+="\n    }"
+    fi
+    buf+="\n  }"
+  fi
+
+  if [[ "$has_node" -eq 1 ]]; then
+    local -a effective_auths=("${NODE_AUTHORITIES[@]}")
+    if [[ ${#effective_auths[@]} -eq 0 && "$has_auth" -eq 1 ]]; then
+      local a_host a_port connect_hp
+      IFS=$'\t' read -r a_host a_port <<<"$(split_host_port "$AUTHORITY_LISTEN")"
+      if [[ "$a_host" == "0.0.0.0" || "$a_host" == "*" ]]; then
+        connect_hp="127.0.0.1:${a_port}"
+      elif [[ "$a_host" == "::" ]]; then
+        connect_hp="[::1]:${a_port}"
+      else
+        connect_hp="$AUTHORITY_LISTEN"
+      fi
+      local local_url="https://${connect_hp}"
+      local local_spec="$local_url"
+      if [[ -n "$sign_key" ]]; then
+        local_spec+="|signkey=${sign_key}"
+      fi
+      if [[ -n "$node_id" ]]; then
+        local_spec+="|nodeid=${node_id}"
+      fi
+      effective_auths=("$local_spec")
+    fi
+    [[ ${#effective_auths[@]} -gt 0 ]] || die "node role requires at least one --node-authority when authority role is disabled"
+    local auths_json
+    auths_json="$(render_peers_json "${effective_auths[@]}")"
+    local entry_bool="false"
+    [[ "$IS_ENTRY" -eq 1 ]] && entry_bool="true"
+    buf+=",\n  \"node\": {\n"
+    buf+="    \"is_entry\": ${entry_bool},\n"
+    if [[ -n "$OVERLAY_ADDR" ]]; then
+      buf+="    \"overlay_addr\": \"$(json_escape "$OVERLAY_ADDR")\",\n"
+    fi
+    buf+="    \"authorities\": ${auths_json}"
+    if [[ -n "$PROBE_SINK_LISTEN" ]]; then
+      buf+=",\n    \"probe_sink\": {\n      \"enabled\": true,\n      \"listen_addr\": \"$(json_escape "$PROBE_SINK_LISTEN")\"\n    }"
+    fi
+    buf+="\n  }"
+  fi
+
+  buf+="\n}"
+  printf '%b' "$buf"
+}
+
+build_unit_content() {
+  local tmpl_path="${SCRIPT_DIR}/meshd.service"
+  [[ -f "$tmpl_path" ]] || die "missing systemd unit template at $tmpl_path"
+  local content
+  content="$(cat "$tmpl_path")"
+  if [[ "$BIN_DEST_REL" != "/usr/local/bin/meshd" ]]; then
+    content="${content//\/usr\/local\/bin\/meshd/$BIN_DEST_REL}"
+  fi
+  if [[ "$CONFIG_DIR_REL" != "/etc/meshd" ]]; then
+    content="${content//\/etc\/meshd/$CONFIG_DIR_REL}"
+  fi
+  if [[ "$SERVICE_USER" != "meshd" ]]; then
+    content="${content//User=meshd/User=$SERVICE_USER}"
+    content="${content//Group=meshd/Group=$SERVICE_USER}"
+  fi
+  printf '%s' "$content"
+}
+
+do_install() {
+  if [[ -z "$MESHD_ROOT" && "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
+    die "must run as root on target host (or use --dry-run / MESHD_ROOT for testing)"
+  fi
+
+  local has_auth=0 has_node=0
+  local IFS=',' r
+  read -r -a role_arr <<<"$ROLES_CSV"
+  [[ ${#role_arr[@]} -gt 0 ]] || die "--role cannot be empty"
+  for r in "${role_arr[@]}"; do
+    r="${r// /}"
+    case "$r" in
+      authority)
+        [[ "$has_auth" -eq 0 ]] || die "duplicate role 'authority'"
+        has_auth=1
+        ;;
+      node)
+        [[ "$has_node" -eq 0 ]] || die "duplicate role 'node'"
+        has_node=1
+        ;;
+      *)
+        die "unknown role '$r' (expected authority or node)"
+        ;;
+    esac
+  done
+
+  if [[ -n "$NETWORK_ID" ]]; then
+    is_hex64 "$NETWORK_ID" || die "--network-id must be 64 lowercase hex characters"
+  fi
+  for hname in OPT_CRED_HEX OPT_PSEUDO_HEX OPT_SUB_HEX; do
+    local hval="${!hname}"
+    if [[ -n "$hval" ]]; then
+      is_hex64 "$hval" || die "${hname} must be 64 lowercase hex characters"
+    fi
+  done
+
+  case "${LOG_LEVEL,,}" in
+    debug|info|warn|error) ;;
+    *) die "invalid --log-level '$LOG_LEVEL'" ;;
+  esac
+
+  if [[ "$has_auth" -eq 1 && -z "$AUTHORITY_LISTEN" ]]; then
+    if [[ "$has_node" -eq 1 && "$IS_ENTRY" -eq 1 ]]; then
+      AUTHORITY_LISTEN="127.0.0.1:8443"
+    else
+      AUTHORITY_LISTEN="0.0.0.0:8443"
+    fi
+  fi
+
+  local auth_host="" auth_port=""
+  if [[ "$has_auth" -eq 1 ]]; then
+    IFS=$'\t' read -r auth_host auth_port <<<"$(split_host_port "$AUTHORITY_LISTEN")" || die "invalid --authority-listen '$AUTHORITY_LISTEN'"
+  fi
+
+  local sub_host="" sub_port=""
+  if [[ -n "$PUBLIC_SUB_LISTEN" ]]; then
+    [[ "$has_auth" -eq 1 ]] || die "--public-sub-listen requires authority role"
+    IFS=$'\t' read -r sub_host sub_port <<<"$(split_host_port "$PUBLIC_SUB_LISTEN")" || die "invalid --public-sub-listen '$PUBLIC_SUB_LISTEN'"
+    [[ "$PUBLIC_SUB_LISTEN" != "$AUTHORITY_LISTEN" ]] || die "--public-sub-listen must differ from --authority-listen"
+  fi
+
+  local ps_host="" ps_port=""
+  if [[ -n "$PROBE_SINK_LISTEN" ]]; then
+    [[ "$has_node" -eq 1 ]] || die "--probe-sink-listen requires node role"
+    IFS=$'\t' read -r ps_host ps_port <<<"$(split_host_port "$PROBE_SINK_LISTEN")" || die "invalid --probe-sink-listen '$PROBE_SINK_LISTEN'"
+    if ! is_loopback_host "$ps_host" && [[ "$ps_host" != "$OVERLAY_ADDR" ]]; then
+      die "probe_sink listen address '$ps_host' must be loopback or overlay_addr"
+    fi
+  fi
+
+  if [[ "$has_auth" -eq 1 && "$has_node" -eq 1 && "$IS_ENTRY" -eq 1 ]]; then
+    if ! is_loopback_host "$auth_host" && [[ "$auth_host" != "$OVERLAY_ADDR" ]]; then
+      die "ADR-0031 §2.5: authority co-located on an entry node must bind listen_addr to loopback or overlay_addr (got '$auth_host')"
+    fi
+    if [[ -n "$PUBLIC_SUB_LISTEN" ]]; then
+      die "ADR-0031 §2.5: authority on an entry node must not configure --public-sub-listen"
+    fi
+  fi
+
+  # Validate node-authority specs up front.
+  local spec
+  for spec in "${AUTHORITY_PEERS[@]}"; do
+    parse_peer_spec "$spec" >/dev/null
+  done
+  for spec in "${NODE_AUTHORITIES[@]}"; do
+    parse_peer_spec "$spec" >/dev/null
+  done
+
+  # Validate and collect ports for conflict check and firewall rules.
+  local -a bind_checks=()
+  local -a fw_ports=()
+  if [[ "$has_auth" -eq 1 ]]; then
+    bind_checks+=("tcp/${auth_host}/${auth_port}")
+    if ! is_loopback_host "$auth_host"; then
+      fw_ports+=("${auth_port}/tcp")
+    fi
+  fi
+  if [[ -n "$PUBLIC_SUB_LISTEN" ]]; then
+    bind_checks+=("tcp/${sub_host}/${sub_port}")
+    if ! is_loopback_host "$sub_host"; then
+      fw_ports+=("${sub_port}/tcp")
+    fi
+  fi
+  if [[ -n "$PROBE_SINK_LISTEN" ]]; then
+    bind_checks+=("tcp/${ps_host}/${ps_port}")
+  fi
+
+  local pspec p_port p_proto
+  for pspec in "${OPEN_PORTS[@]}"; do
+    [[ "$pspec" =~ ^([0-9]+)/(tcp|udp)$ ]] || die "invalid --port '$pspec' (expected PORT/tcp or PORT/udp)"
+    p_port="${BASH_REMATCH[1]}"
+    p_proto="${BASH_REMATCH[2]}"
+    (( 10#$p_port >= 1 && 10#$p_port <= 65535 )) || die "invalid port number in '$pspec'"
+    p_port="$((10#$p_port))"
+    bind_checks+=("${p_proto}/0.0.0.0/${p_port}")
+    fw_ports+=("${p_port}/${p_proto}")
+  done
+
+  # Deduplicate fw_ports while preserving order.
+  local -a unique_fw_ports=()
+  local seen_fw=" "
+  for pspec in "${fw_ports[@]}"; do
+    if [[ "$seen_fw" != *" ${pspec} "* ]]; then
+      unique_fw_ports+=("$pspec")
+      seen_fw+="${pspec} "
+    fi
+  done
+
+  check_unit_ownership
+  check_ports_available "${bind_checks[@]}"
+  local fw_backend
+  fw_backend="$(detect_firewall)"
+
+  # 1. Create system user & directories.
+  ensure_system_user
+
+  if [[ ! -d "$DATA_DIR" ]]; then
+    run_cmd mkdir -p "$DATA_DIR"
+    own_path 0700 "$DATA_DIR"
+    manifest_add "data_dir" "$DATA_DIR_REL"
+  fi
+  if [[ ! -d "$KEY_DIR" ]]; then
+    run_cmd mkdir -p "$KEY_DIR"
+    own_path 0700 "$KEY_DIR"
+    manifest_add "keys_dir" "${DATA_DIR_REL}/keys"
+  fi
+  if [[ ! -d "$CONFIG_DIR" ]]; then
+    run_cmd mkdir -p "$CONFIG_DIR"
+    own_path 0750 "$CONFIG_DIR"
+    manifest_add "config_dir" "$CONFIG_DIR_REL"
+  fi
+
+  # 2. Install meshd binary.
+  local bin_changed=0
+  if install_binary; then
+    bin_changed=1
+  fi
+
+  # 3. Initialize node/authority keys if absent (idempotent).
+  local pub_json_path="${KEY_DIR}/public.json"
+  local sign_key_file="${KEY_DIR}/sign.key"
+  local issuer_key_file="${KEY_DIR}/issuer.key"
+  local pub_json=""
+
+  if [[ -f "$sign_key_file" ]]; then
+    if [[ "$has_auth" -eq 1 && ! -f "$issuer_key_file" ]]; then
+      die "existing keys in $KEY_DIR lack issuer.key required for authority role"
+    fi
+    log "Existing keys found in ${KEY_DIR}; keeping identity unchanged."
+    if [[ -f "$pub_json_path" ]]; then
+      pub_json="$(cat "$pub_json_path")"
+    fi
+  else
+    local -a init_args=("init-keys" "--dir" "$KEY_DIR" "--json")
+    if [[ "$has_auth" -eq 1 ]]; then
+      init_args=("init-keys" "--dir" "$KEY_DIR" "--authority" "--json")
+    fi
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      run_cmd "$BIN_DEST" "${init_args[@]}"
+    else
+      pub_json="$("$BIN_DEST" "${init_args[@]}")"
+      manifest_add "keys_initialized" "1"
+      if [[ -z "$MESHD_ROOT" ]]; then
+        chown -R "${SERVICE_USER}:${SERVICE_USER}" "$KEY_DIR"
+      fi
+    fi
+  fi
+
+  local node_id="" sign_key="" box_key="" issuer_key="" issuer_key_id=""
+  local reality_pub="" awg_pub="" overlay_pub="" hy2_sha=""
+  if [[ -n "$pub_json" ]]; then
+    node_id="$(json_get_str "$pub_json" "node_id")"
+    sign_key="$(json_get_str "$pub_json" "sign_key")"
+    box_key="$(json_get_str "$pub_json" "box_key")"
+    issuer_key="$(json_get_str "$pub_json" "issuer_key")"
+    issuer_key_id="$(json_get_str "$pub_json" "issuer_key_id")"
+    reality_pub="$(json_get_str "$pub_json" "reality_public")"
+    awg_pub="$(json_get_str "$pub_json" "awg_public")"
+    overlay_pub="$(json_get_str "$pub_json" "overlay_public")"
+    hy2_sha="$(json_get_str "$pub_json" "hy2_cert_sha256")"
+  fi
+
+  # 4. Write /etc/meshd/config.json when --network-id is provided.
+  local cfg_path="${CONFIG_DIR}/config.json"
+  local cfg_changed=0
+  if [[ -n "$NETWORK_ID" ]]; then
+    if [[ -f "$cfg_path" ]] && ! manifest_has "config_file" "${CONFIG_DIR_REL}/config.json"; then
+      die "refusing to overwrite unmanaged config file $cfg_path"
+    fi
+    local cfg_json
+    cfg_json="$(build_config_json "$has_auth" "$has_node" "$sign_key" "$node_id")"
+    if write_atomic_file "$cfg_path" "0640" "$cfg_json" 1; then
+      cfg_changed=1
+    fi
+    manifest_add "config_file" "${CONFIG_DIR_REL}/config.json"
+  else
+    warn "--network-id not provided; skipping ${cfg_path} and service start until network_id is known."
+  fi
+
+  # 5. Install hardened systemd unit.
+  local unit_content unit_changed=0
+  unit_content="$(build_unit_content)"
+  if write_atomic_file "$UNIT_PATH" "0644" "$unit_content" 0; then
+    unit_changed=1
+  fi
+  manifest_add "unit_path" "$UNIT_PATH_REL"
+
+  # 6. Configure firewall (narrowly scoped).
+  if [[ ${#unique_fw_ports[@]} -gt 0 ]]; then
+    configure_firewall "$fw_backend" "${unique_fw_ports[@]}"
+  else
+    configure_firewall "$fw_backend"
+  fi
+
+  # 7. Enable / start systemd unit.
+  local unit_name
+  unit_name="$(basename "$UNIT_PATH_REL")"
+  if [[ "$unit_changed" -eq 1 ]]; then
+    run_cmd systemctl daemon-reload
+  fi
+  run_cmd systemctl enable "$unit_name"
+
+  if [[ -n "$NETWORK_ID" && "$NO_START" -eq 0 ]]; then
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      run_cmd systemctl start "$unit_name"
+    elif is_our_service_active; then
+      if [[ "$bin_changed" -eq 1 || "$cfg_changed" -eq 1 || "$unit_changed" -eq 1 ]]; then
+        run_cmd systemctl restart "$unit_name"
+      fi
+    else
+      run_cmd systemctl start "$unit_name"
+    fi
+  fi
+
+  # 8. Print public identity for the admin.
+  log ""
+  log "=== meshd public identity ==="
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "[dry-run] would print public keys from ${pub_json_path}"
+  elif [[ -n "$pub_json" ]]; then
+    log "node_id=${node_id}"
+    log "sign_key=${sign_key}"
+    log "box_key=${box_key}"
+    if [[ -n "$issuer_key" ]]; then
+      log "issuer_key_id=${issuer_key_id}"
+      log "issuer_key=${issuer_key}"
+    fi
+    log "reality_public=${reality_pub}"
+    log "awg_public=${awg_pub}"
+    log "overlay_public=${overlay_pub}"
+    log "hy2_cert_sha256=${hy2_sha}"
+  fi
+  if [[ -z "$NETWORK_ID" ]]; then
+    log ""
+    log "Next step: run bootstrap-admin.sh on your laptop to create the network and obtain network_id,"
+    log "then re-run install.sh with --network-id <NETWORK_ID> to write ${cfg_path} and start ${unit_name}."
+  fi
+}
+
+do_uninstall() {
+  if [[ -z "$MESHD_ROOT" && "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
+    die "must run as root on target host (or use --dry-run / MESHD_ROOT for testing)"
+  fi
+
+  if [[ ! -f "$MANIFEST_PATH" ]]; then
+    log "No install manifest at ${MANIFEST_PATH}; nothing installed by install.sh to remove."
+    return 0
+  fi
+
+  local unit_rel cfg_rel bin_rel
+  unit_rel="$(manifest_get "unit_path" | head -n1)"
+  cfg_rel="$(manifest_get "config_file" | head -n1)"
+  bin_rel="$(manifest_get "bin_path" | head -n1)"
+
+  # 1. Stop, disable, and remove systemd unit only if we created it.
+  if [[ -n "$unit_rel" ]]; then
+    local unit_full="${MESHD_ROOT}${unit_rel}"
+    local unit_name
+    unit_name="$(basename "$unit_rel")"
+    if [[ -f "$unit_full" ]]; then
+      if [[ "$DRY_RUN" -eq 1 ]]; then
+        run_cmd systemctl stop "$unit_name"
+        run_cmd systemctl disable "$unit_name"
+        run_cmd rm -f "$unit_full"
+        run_cmd systemctl daemon-reload
+      else
+        if command -v systemctl >/dev/null 2>&1; then
+          systemctl stop "$unit_name" >/dev/null 2>&1 || true
+          systemctl disable "$unit_name" >/dev/null 2>&1 || true
+        fi
+        rm -f "$unit_full"
+        if command -v systemctl >/dev/null 2>&1; then
+          systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+      fi
+    fi
+  fi
+
+  # 2. Remove only the firewall rules/table created by install.sh.
+  if manifest_has "fw_nft_table" "inet meshd"; then
+    if command -v nft >/dev/null 2>&1; then
+      if [[ "$DRY_RUN" -eq 1 ]]; then
+        run_cmd nft delete table inet meshd
+      elif nft list table inet meshd >/dev/null 2>&1; then
+        nft delete table inet meshd
+      fi
+    fi
+  fi
+
+  local ufw_rule
+  while IFS= read -r ufw_rule; do
+    [[ -z "$ufw_rule" ]] && continue
+    if command -v ufw >/dev/null 2>&1; then
+      if [[ "$DRY_RUN" -eq 1 ]]; then
+        run_cmd ufw delete allow "$ufw_rule"
+      else
+        ufw delete allow "$ufw_rule" >/dev/null 2>&1 || true
+      fi
+    fi
+  done < <(manifest_get "fw_ufw_rule")
+
+  # 3. Remove config file we created (leaving any unrelated files intact).
+  if [[ -n "$cfg_rel" ]]; then
+    local cfg_full="${MESHD_ROOT}${cfg_rel}"
+    if [[ -e "$cfg_full" ]]; then
+      run_cmd rm -f "$cfg_full"
+    fi
+  fi
+  if manifest_has_key "config_dir"; then
+    local cfg_dir_rel
+    cfg_dir_rel="$(manifest_get "config_dir" | head -n1)"
+    local cfg_dir_full="${MESHD_ROOT}${cfg_dir_rel}"
+    if [[ -d "$cfg_dir_full" ]]; then
+      if [[ "$DRY_RUN" -eq 1 ]]; then
+        log "[dry-run] rmdir (if empty) $cfg_dir_full"
+      else
+        rmdir "$cfg_dir_full" 2>/dev/null || true
+      fi
+    fi
+  fi
+
+  # 4. Remove keys and data created by install.sh / meshd.
+  if manifest_has_key "keys_initialized" || manifest_has_key "keys_dir"; then
+    local kf
+    for kf in sign.key box.key issuer.key reality.key awg.key overlay.key hy2.key hy2.crt public.json; do
+      if [[ -e "${KEY_DIR}/${kf}" || "$DRY_RUN" -eq 1 ]]; then
+        run_cmd rm -f "${KEY_DIR}/${kf}"
+      fi
+    done
+    if [[ -d "$KEY_DIR" ]]; then
+      if [[ "$DRY_RUN" -eq 1 ]]; then
+        log "[dry-run] rmdir (if empty) $KEY_DIR"
+      else
+        rmdir "$KEY_DIR" 2>/dev/null || true
+      fi
+    fi
+  fi
+
+  if [[ -d "${DATA_DIR}/authority" ]]; then
+    run_cmd rm -rf "${DATA_DIR}/authority"
+  fi
+
+  if [[ -f "$MANIFEST_PATH" ]]; then
+    local user_was_created="" svc_user=""
+    user_was_created="$(manifest_get "user_created" | head -n1)"
+    svc_user="$(manifest_get "service_user" | head -n1)"
+    run_cmd rm -f "$MANIFEST_PATH"
+
+    if manifest_has_key "data_dir" && [[ -d "$DATA_DIR" ]]; then
+      if [[ "$DRY_RUN" -eq 1 ]]; then
+        log "[dry-run] rmdir (if empty) $DATA_DIR"
+      else
+        rmdir "$DATA_DIR" 2>/dev/null || true
+      fi
+    fi
+
+    # 5. Remove binary we installed.
+    if [[ -n "$bin_rel" ]]; then
+      local bin_full="${MESHD_ROOT}${bin_rel}"
+      if [[ -e "$bin_full" ]]; then
+        run_cmd rm -f "$bin_full"
+      fi
+    fi
+
+    # 6. Remove system user only if we created it on a real host.
+    if [[ "$user_was_created" == "1" && -n "$svc_user" && -z "$MESHD_ROOT" ]]; then
+      if id -u "$svc_user" >/dev/null 2>&1; then
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+          run_cmd userdel "$svc_user"
+        elif command -v userdel >/dev/null 2>&1; then
+          userdel "$svc_user" >/dev/null 2>&1 || true
+        elif command -v deluser >/dev/null 2>&1; then
+          deluser "$svc_user" >/dev/null 2>&1 || true
+        fi
+      fi
+    fi
+  fi
+
+  log "Uninstall complete."
+}
+
+main() {
+  parse_args "$@"
+  resolve_paths
+  case "$ACTION" in
+    install)
+      do_install
+      ;;
+    uninstall)
+      do_uninstall
+      ;;
+    *)
+      die "unknown action '$ACTION'"
+      ;;
+  esac
+}
+
+main "$@"
