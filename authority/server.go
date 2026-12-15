@@ -1,0 +1,1094 @@
+// Package authority implements the v1 HTTPS/TLS 1.3 + canonical CBOR
+// authority server and peer anti-entropy sync loop (ADR-0031,
+// spec/proto/authority/README.md).
+package authority
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/subtle"
+	"crypto/tls"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"mime"
+	"net"
+	"net/http"
+	"strings"
+	gosync "sync"
+	"time"
+
+	"meshvpn.local/core/bundle"
+	"meshvpn.local/core/cbor"
+	"meshvpn.local/core/chain"
+	"meshvpn.local/core/creds"
+	"meshvpn.local/core/crypto"
+	"meshvpn.local/core/env"
+	"meshvpn.local/core/hlc"
+	"meshvpn.local/core/oplog"
+	"meshvpn.local/core/sync"
+	"meshvpn.local/server/config"
+	"meshvpn.local/server/keys"
+)
+
+// ServerConfig configures the authority HTTPS server and peer sync loop.
+type ServerConfig struct {
+	NetworkID           chain.Hash
+	AuthorityID         [32]byte
+	SignKey             crypto.PrivateKey
+	IssuerKey           crypto.PrivateKey
+	ListenAddr          string
+	PublicSubListenAddr string
+	PublicTLSCertPath   string
+	PublicTLSKeyPath    string
+	Peers               []config.AuthorityPeer
+	SyncInterval        time.Duration
+	RequestTimeout      time.Duration
+	SyncOpsTimeout      time.Duration
+	BundleTTL           time.Duration
+	Store               sync.Store
+	Clock               env.Clock
+	Rand                env.Rand
+	RateLimiter         *sync.RateLimiter
+	NegCache            *sync.NegativeCache
+	Compiler            Compiler
+	Secrets             SecretsSnapshot
+	Logger              *slog.Logger
+}
+
+// Server serves the six v1 authority endpoints over HTTPS/TLS 1.3 and runs
+// periodic and triggered anti-entropy sync against peer authorities.
+type Server struct {
+	cfg      ServerConfig
+	auth     *sync.Authority
+	hlcClock *hlc.Clock
+	log      *slog.Logger
+
+	mu      gosync.Mutex
+	secrets SecretsSnapshot
+	lastSeq map[string]uint64 // audienceKey -> monotonic Seq
+
+	cacheMu          gosync.Mutex
+	cachedHead       chain.Hash
+	cachedOpsDig     crypto.Hash
+	cachedOplogState *oplog.State
+	cachedChainState *chain.State
+	cachedChainPath  [][]byte
+	cachedRawOps     [][]byte
+
+	ln        net.Listener
+	httpSrv   *http.Server
+	pubLn     net.Listener
+	pubSrv    *http.Server
+	syncCh    chan struct{}
+	syncMu    gosync.Mutex
+	inFlight  map[string]bool
+	wg        gosync.WaitGroup
+	stopOnce  gosync.Once
+	cancelRun context.CancelFunc
+}
+
+// NewServer constructs an authority Server. Call Start to bind listeners and
+// launch peer synchronization.
+func NewServer(cfg ServerConfig) (*Server, error) {
+	if cfg.Store == nil {
+		cfg.Store = sync.NewMemStore()
+	}
+	if cfg.Clock == nil {
+		return nil, errors.New("authority: nil Clock")
+	}
+	if cfg.Rand == nil {
+		return nil, errors.New("authority: nil Rand")
+	}
+	if cfg.RateLimiter == nil {
+		cfg.RateLimiter = sync.NewRateLimiter(cfg.Clock, sync.DefaultRateLimits())
+	}
+	if cfg.NegCache == nil {
+		cfg.NegCache = sync.NewNegativeCache(sync.DefaultNegativeCacheCap)
+	}
+	if cfg.Compiler == nil {
+		cfg.Compiler = &DefaultCompiler{Rand: cfg.Rand}
+	}
+	if cfg.SyncInterval <= 0 {
+		cfg.SyncInterval = config.DefaultSyncInterval
+	}
+	if cfg.RequestTimeout <= 0 {
+		cfg.RequestTimeout = config.DefaultRequestTimeout
+	}
+	if cfg.SyncOpsTimeout <= 0 {
+		cfg.SyncOpsTimeout = config.DefaultSyncOpsTimeout
+	}
+	if cfg.BundleTTL <= 0 {
+		cfg.BundleTTL = DefaultBundleTTL
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+
+	s := &Server{
+		cfg:      cfg,
+		hlcClock: hlc.NewClock(cfg.Clock.Now),
+		log:      cfg.Logger,
+		secrets:  cfg.Secrets,
+		lastSeq:  make(map[string]uint64),
+		syncCh:   make(chan struct{}, 1),
+		inFlight: make(map[string]bool),
+	}
+	s.auth = sync.NewAuthority(sync.AuthorityConfig{
+		NetworkID:   cfg.NetworkID,
+		AuthorityID: cfg.AuthorityID,
+		Store:       cfg.Store,
+		Clock:       cfg.Clock,
+		HLC:         s.hlcClock,
+		RateLimiter: cfg.RateLimiter,
+		NegCache:    cfg.NegCache,
+		OnAccepted: func(oplog.Hash) {
+			s.NotifySync()
+		},
+	})
+	return s, nil
+}
+
+// Store returns the underlying sync.Store.
+func (s *Server) Store() sync.Store { return s.cfg.Store }
+
+// CoreAuthority returns the underlying core/sync.Authority.
+func (s *Server) CoreAuthority() *sync.Authority { return s.auth }
+
+// UpdateSecrets updates the authority's active secret generation material.
+func (s *Server) UpdateSecrets(sec SecretsSnapshot) {
+	s.mu.Lock()
+	s.secrets = sec
+	s.mu.Unlock()
+}
+
+// Addr returns the primary HTTPS listener address, or "" if not started.
+func (s *Server) Addr() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ln == nil {
+		return ""
+	}
+	return s.ln.Addr().String()
+}
+
+// NotifySync wakes the background peer sync loop immediately.
+func (s *Server) NotifySync() {
+	select {
+	case s.syncCh <- struct{}{}:
+	default:
+	}
+}
+
+// Start binds the TLS 1.3 HTTPS listener(s) and starts the peer sync loop.
+func (s *Server) Start(ctx context.Context) error {
+	now := time.UnixMilli(s.cfg.Clock.Now())
+	leafCert, err := keys.Ed25519LeafCert(s.cfg.SignKey, s.cfg.Rand, now)
+	if err != nil {
+		return fmt.Errorf("authority: build tls cert: %w", err)
+	}
+	tlsCfg := &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{leafCert},
+		ClientAuth:   tls.RequestClientCert,
+	}
+	ln, err := tls.Listen("tcp", s.cfg.ListenAddr, tlsCfg)
+	if err != nil {
+		return fmt.Errorf("authority: listen %s: %w", s.cfg.ListenAddr, err)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	s.mu.Lock()
+	s.ln = ln
+	s.cancelRun = cancel
+	s.httpSrv = &http.Server{
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		TLSConfig:         tlsCfg,
+	}
+	s.mu.Unlock()
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		if err := s.httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.log.Warn("authority http serve error", "err", err)
+		}
+	}()
+
+	if s.cfg.PublicSubListenAddr != "" {
+		if err := s.startPublicSubListener(); err != nil {
+			_ = s.Close()
+			return err
+		}
+	}
+
+	if len(s.cfg.Peers) > 0 {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.peerSyncLoop(runCtx)
+		}()
+	}
+	return nil
+}
+
+func (s *Server) startPublicSubListener() error {
+	var pubTLSCfg *tls.Config
+	if s.cfg.PublicTLSCertPath != "" && s.cfg.PublicTLSKeyPath != "" {
+		cert, err := tls.LoadX509KeyPair(s.cfg.PublicTLSCertPath, s.cfg.PublicTLSKeyPath)
+		if err != nil {
+			return fmt.Errorf("authority: load public tls cert: %w", err)
+		}
+		pubTLSCfg = &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{cert},
+		}
+	} else {
+		cert, err := keys.Ed25519LeafCert(s.cfg.SignKey, s.cfg.Rand, time.UnixMilli(s.cfg.Clock.Now()))
+		if err != nil {
+			return err
+		}
+		pubTLSCfg = &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{cert},
+		}
+	}
+	ln, err := tls.Listen("tcp", s.cfg.PublicSubListenAddr, pubTLSCfg)
+	if err != nil {
+		return fmt.Errorf("authority: listen public sub %s: %w", s.cfg.PublicSubListenAddr, err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc(sync.PathGetSubscription, s.handleGetSubscription)
+	mux.HandleFunc(sync.PathGetSubscription+"/", s.handleGetSubscription)
+
+	s.mu.Lock()
+	s.pubLn = ln
+	s.pubSrv = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		TLSConfig:         pubTLSCfg,
+	}
+	s.mu.Unlock()
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		if err := s.pubSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.log.Warn("authority public sub serve error", "err", err)
+		}
+	}()
+	return nil
+}
+
+// Close shuts down the HTTP servers and stops the sync loop.
+func (s *Server) Close() error {
+	var err error
+	s.stopOnce.Do(func() {
+		s.mu.Lock()
+		if s.cancelRun != nil {
+			s.cancelRun()
+		}
+		httpSrv := s.httpSrv
+		pubSrv := s.pubSrv
+		s.mu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if httpSrv != nil {
+			err = httpSrv.Shutdown(ctx)
+		}
+		if pubSrv != nil {
+			if perr := pubSrv.Shutdown(ctx); err == nil {
+				err = perr
+			}
+		}
+		s.wg.Wait()
+	})
+	return err
+}
+
+// Handler returns the HTTP handler for all v1 authority endpoints.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc(sync.PathSubmitOp, s.handleSubmitOp)
+	mux.HandleFunc(sync.PathSyncDigest, s.handleSyncDigest)
+	mux.HandleFunc(sync.PathSyncOps, s.handleSyncOps)
+	mux.HandleFunc(sync.PathGetBundle, s.handleGetBundle)
+	mux.HandleFunc(sync.PathGetSubscription, s.handleGetSubscription)
+	mux.HandleFunc(sync.PathGetSubscription+"/", s.handleGetSubscription)
+	mux.HandleFunc(sync.PathHealth, s.handleHealth)
+	mux.HandleFunc("/", s.handleNotFound)
+	return mux
+}
+
+func (s *Server) handleNotFound(w http.ResponseWriter, _ *http.Request) {
+	writeCBORError(w, sync.ErrNotFound)
+}
+
+func (s *Server) handleSubmitOp(w http.ResponseWriter, r *http.Request) {
+	s.handleCBORPost(w, r, sync.MaxSubmitOpRequestBytes, func(caller sync.Caller, body []byte) (int, []byte) {
+		return s.auth.HandleSubmitOpRaw(caller, body)
+	})
+}
+
+func (s *Server) handleSyncDigest(w http.ResponseWriter, r *http.Request) {
+	s.handleCBORPost(w, r, sync.MaxSyncDigestRequestBytes, func(caller sync.Caller, body []byte) (int, []byte) {
+		return s.auth.HandleSyncDigestRaw(caller, body)
+	})
+}
+
+func (s *Server) handleSyncOps(w http.ResponseWriter, r *http.Request) {
+	s.handleCBORPost(w, r, sync.MaxSyncOpsRequestBytes, func(caller sync.Caller, body []byte) (int, []byte) {
+		return s.auth.HandleSyncOpsRaw(caller, body)
+	})
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed, Detail: "method must be GET"})
+		return
+	}
+	caller, _ := s.authenticateRequest(r, false)
+	status, body := s.auth.HandleHealthRaw(caller)
+	writeCBORRaw(w, status, body)
+}
+
+func (s *Server) handleCBORPost(w http.ResponseWriter, r *http.Request, maxBytes int, fn func(sync.Caller, []byte) (int, []byte)) {
+	if r.Method != http.MethodPost {
+		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed, Detail: "method must be POST"})
+		return
+	}
+	if !isCBORContentType(r.Header.Get("Content-Type")) {
+		writeCBORError(w, &sync.Error{Code: sync.CodeUnsupportedMediaType, HTTPStatus: sync.HTTPStatusUnsupportedMediaType, Detail: "expected application/cbor"})
+		return
+	}
+	caller, authErr := s.authenticateRequest(r, false)
+	if authErr != nil {
+		writeCBORError(w, authErr)
+		return
+	}
+	body, err := readLimitedBody(r.Body, maxBytes)
+	if err != nil {
+		writeCBORError(w, err)
+		return
+	}
+	status, respBody := fn(caller, body)
+	if status == sync.HTTPStatusTooManyRequests {
+		w.Header().Set("Retry-After", "1")
+	}
+	writeCBORRaw(w, status, respBody)
+}
+
+func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed, Detail: "method must be POST"})
+		return
+	}
+	if !isCBORContentType(r.Header.Get("Content-Type")) {
+		writeCBORError(w, &sync.Error{Code: sync.CodeUnsupportedMediaType, HTTPStatus: sync.HTTPStatusUnsupportedMediaType, Detail: "expected application/cbor"})
+		return
+	}
+	caller, authErr := s.authenticateRequest(r, true)
+	if authErr != nil {
+		writeCBORError(w, authErr)
+		return
+	}
+	switch caller.Role {
+	case sync.CallerNode, sync.CallerDevice, sync.CallerAdmin:
+	case sync.CallerAnonymous:
+		writeCBORError(w, sync.ErrUnauthorized)
+		return
+	default:
+		writeCBORError(w, sync.ErrForbidden)
+		return
+	}
+	if s.cfg.RateLimiter != nil {
+		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetBundle, caller.Role, caller.ID); !ok {
+			w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
+			writeCBORError(w, &sync.Error{Code: sync.CodeRateLimited, HTTPStatus: sync.HTTPStatusTooManyRequests, RetryAfter: retry})
+			return
+		}
+	}
+
+	raw, err := readLimitedBody(r.Body, sync.MaxGetBundleRequestBytes)
+	if err != nil {
+		writeCBORError(w, err)
+		return
+	}
+	req, err := sync.DecodeGetBundleRequest(raw)
+	if err != nil {
+		writeCBORError(w, err)
+		return
+	}
+	if !bytes.Equal(req.NetworkID, s.cfg.NetworkID[:]) {
+		writeCBORError(w, sync.ErrWrongNetwork)
+		return
+	}
+
+	// §4.4: node only for own node_id; device only for own device_id; admin any.
+	switch caller.Role {
+	case sync.CallerNode:
+		if req.Audience.Kind != sync.AudienceNode || hex.EncodeToString(req.Audience.ID) != caller.ID {
+			writeCBORError(w, sync.ErrForbidden)
+			return
+		}
+	case sync.CallerDevice:
+		if req.Audience.Kind != sync.AudienceDevice || hex.EncodeToString(req.Audience.ID) != caller.ID {
+			writeCBORError(w, sync.ErrForbidden)
+			return
+		}
+	}
+
+	resp, err := s.serveGetBundle(r.Context(), req)
+	if err != nil {
+		writeCBORError(w, err)
+		return
+	}
+	out, err := resp.Encode()
+	if err != nil {
+		writeCBORError(w, err)
+		return
+	}
+	if len(out) > sync.MaxGetBundleResponseBytes {
+		writeCBORError(w, &sync.Error{Code: sync.CodePayloadTooLarge, HTTPStatus: sync.HTTPStatusPayloadTooLarge, Detail: "bundle response exceeds 8 MiB"})
+		return
+	}
+	writeCBORRaw(w, sync.HTTPStatusOK, out)
+}
+
+func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest) (*sync.GetBundleResponse, error) {
+	head, hasHead := s.cfg.Store.ChainHead()
+	if !hasHead {
+		return nil, sync.ErrUnavailable
+	}
+	opsDig, err := s.cfg.Store.OpsDigest()
+	if err != nil {
+		return nil, err
+	}
+	opCount := s.cfg.Store.OpCount()
+
+	// §4.4 rule 1: stale authority check.
+	if len(req.KnownChainHead) == crypto.HashSize {
+		knownHead := chain.Hash(req.KnownChainHead)
+		if _, _, _, ok := s.cfg.Store.GetAUM(knownHead); !ok {
+			return &sync.GetBundleResponse{
+				Version:   sync.ProtocolVersion,
+				Status:    sync.BundleStale,
+				ChainHead: bytes.Clone(head[:]),
+				OpsDigest: bytes.Clone(opsDig[:]),
+			}, nil
+		}
+		if knownHead == head && len(req.KnownOpsDigest) == crypto.HashSize &&
+			!bytes.Equal(req.KnownOpsDigest, opsDig[:]) && req.KnownOpCount > opCount {
+			return &sync.GetBundleResponse{
+				Version:   sync.ProtocolVersion,
+				Status:    sync.BundleStale,
+				ChainHead: bytes.Clone(head[:]),
+				OpsDigest: bytes.Clone(opsDig[:]),
+			}, nil
+		}
+	}
+
+	snap, err := s.materializeSnapshot()
+	if err != nil {
+		return nil, err
+	}
+
+	// Verify target audience entity exists and is not revoked.
+	if err := checkAudienceStatus(snap.oplogState, req.Audience); err != nil {
+		return nil, err
+	}
+
+	// §4.4 rule 2: not modified check.
+	if len(req.KnownChainHead) == crypto.HashSize && len(req.KnownOpsDigest) == crypto.HashSize &&
+		bytes.Equal(req.KnownChainHead, head[:]) && bytes.Equal(req.KnownOpsDigest, opsDig[:]) {
+		return &sync.GetBundleResponse{
+			Version:   sync.ProtocolVersion,
+			Status:    sync.BundleNotModified,
+			ChainHead: bytes.Clone(head[:]),
+			OpsDigest: bytes.Clone(opsDig[:]),
+		}, nil
+	}
+
+	// §4.4 rule 3: monotonic Seq across authorities.
+	audKey := fmt.Sprintf("%d:%x", req.Audience.Kind, req.Audience.ID)
+	s.mu.Lock()
+	seq := max(s.lastSeq[audKey], req.KnownSeq) + 1
+	s.lastSeq[audKey] = seq
+	sec := s.secrets
+	s.mu.Unlock()
+
+	nowMs := s.cfg.Clock.Now()
+	nowHLC := hlc.New(nowMs, 0).Uint64()
+	notAfterHLC := hlc.New(nowMs+s.cfg.BundleTTL.Milliseconds(), 0).Uint64()
+
+	b, err := s.cfg.Compiler.CompileBundle(ctx, BundleRequest{
+		NetworkID: s.cfg.NetworkID,
+		Audience: bundle.Audience{
+			Kind: req.Audience.Kind,
+			ID:   bytes.Clone(req.Audience.ID),
+		},
+		Seq:        seq,
+		NowHLC:     nowHLC,
+		NotAfter:   notAfterHLC,
+		Chain:      snap.chainPath,
+		ChainHead:  head,
+		ChainState: snap.chainState,
+		OplogState: snap.oplogState,
+		RawOps:     snap.rawOps,
+		Secrets:    sec,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := b.Sign(s.cfg.IssuerKey); err != nil {
+		return nil, err
+	}
+	bRaw, err := b.Encode()
+	if err != nil {
+		return nil, err
+	}
+	return &sync.GetBundleResponse{
+		Version:   sync.ProtocolVersion,
+		Status:    sync.BundleOK,
+		ChainHead: bytes.Clone(head[:]),
+		OpsDigest: bytes.Clone(opsDig[:]),
+		Bundle:    bRaw,
+		Seq:       seq,
+	}, nil
+}
+
+func checkAudienceStatus(st *oplog.State, aud sync.Audience) error {
+	var entType uint8
+	switch aud.Kind {
+	case sync.AudienceNode:
+		entType = oplog.EntityNode
+	case sync.AudienceDevice:
+		entType = oplog.EntityDevice
+	default:
+		return sync.ErrBadValue
+	}
+	ek := oplog.EntityKey{Type: entType, ID: string(aud.ID)}
+	if st.Revoked[ek] {
+		return sync.ErrForbidden
+	}
+	fields, ok := st.Entities[ek]
+	if !ok {
+		return sync.ErrNotFound
+	}
+	if aud.Kind == sync.AudienceDevice {
+		if raw, has := fields[oplog.DeviceUser]; has {
+			var uid []byte
+			if cbor.Unmarshal(raw, &uid) == nil {
+				uKey := oplog.EntityKey{Type: oplog.EntityUser, ID: string(uid)}
+				if st.Revoked[uKey] {
+					return sync.ErrForbidden
+				}
+				uf, uok := st.Entities[uKey]
+				if !uok {
+					return sync.ErrNotFound
+				}
+				var status uint64 = 1
+				if sRaw, hasS := uf[oplog.UserStatus]; hasS {
+					_ = cbor.Unmarshal(sRaw, &status)
+				}
+				if status != 1 {
+					return sync.ErrForbidden
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.cfg.RateLimiter != nil {
+		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetSubscription, sync.CallerAnonymous, "ip:"+remoteHost(r.RemoteAddr)); !ok {
+			w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
+			http.Error(w, "rate limited", http.StatusTooManyRequests)
+			return
+		}
+	}
+
+	token := strings.TrimPrefix(r.URL.Path, sync.PathGetSubscription)
+	token = strings.TrimPrefix(token, "/")
+	if token == "" {
+		token = parseBearerToken(r.Header.Get("Authorization"))
+	}
+	if token == "" {
+		http.Error(w, "missing token", http.StatusUnauthorized)
+		return
+	}
+
+	if s.cfg.RateLimiter != nil {
+		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetSubscription, sync.CallerAnonymous, "tok:"+hash32Hex([]byte(token))); !ok {
+			w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
+			http.Error(w, "rate limited", http.StatusTooManyRequests)
+			return
+		}
+	}
+
+	format := r.URL.Query().Get("format")
+	if format == "" {
+		format = "links"
+	}
+	switch format {
+	case "links", "xray", "singbox", "clash", "awg":
+	default:
+		http.Error(w, "unknown format", http.StatusBadRequest)
+		return
+	}
+
+	snap, err := s.materializeSnapshot()
+	if err != nil {
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	s.mu.Lock()
+	sec := s.secrets
+	s.mu.Unlock()
+
+	userID, devID, matched := s.matchSubToken(snap.oplogState, sec, token)
+	if !matched {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+
+	body, ct, err := s.cfg.Compiler.CompileSubscription(r.Context(), SubscriptionRequest{
+		NetworkID:  s.cfg.NetworkID,
+		UserID:     userID,
+		DeviceID:   devID,
+		Format:     format,
+		NowHLC:     nowHLCFromMs(s.cfg.Clock.Now()),
+		OplogState: snap.oplogState,
+		Secrets:    sec,
+	})
+	if err != nil {
+		if errors.Is(err, ErrBadFormat) {
+			http.Error(w, "unknown format", http.StatusBadRequest)
+			return
+		}
+		http.Error(w, "subscription unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if len(body) > sync.MaxGetSubscriptionResponseBytes {
+		http.Error(w, "subscription too large", http.StatusServiceUnavailable)
+		return
+	}
+
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("Vary", "Authorization")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}
+
+func (s *Server) authenticateRequest(r *http.Request, allowBearer bool) (sync.Caller, error) {
+	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+		leaf := r.TLS.PeerCertificates[0]
+		edPub, ok := leaf.PublicKey.(ed25519.PublicKey)
+		if !ok || len(edPub) != ed25519.PublicKeySize {
+			return sync.Caller{}, sync.ErrUnauthorized
+		}
+		kid := chain.KeyIDOf(chain.KeyTypeEd25519, edPub)
+
+		if head, hasHead := s.cfg.Store.ChainHead(); hasHead {
+			if cs, ok := s.cfg.Store.ChainState(head); ok {
+				if _, rev := cs.Revoked(kid); rev {
+					return sync.Caller{}, sync.ErrForbidden
+				}
+				if _, active := cs.Key(kid); active {
+					return sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(kid[:])}, nil
+				}
+			}
+		}
+
+		snap, err := s.materializeSnapshot()
+		if err == nil && snap.oplogState != nil {
+			if derivedID, dErr := creds.NodeID(edPub); dErr == nil {
+				if snap.oplogState.Revoked[oplog.EntityKey{Type: oplog.EntityNode, ID: string(derivedID)}] {
+					return sync.Caller{}, sync.ErrForbidden
+				}
+			}
+			for ek, fields := range snap.oplogState.Entities {
+				if ek.Type != oplog.EntityNode {
+					continue
+				}
+				rawSK, has := fields[oplog.NodeSignKey]
+				if !has {
+					continue
+				}
+				var pk []byte
+				if cbor.Unmarshal(rawSK, &pk) == nil && bytes.Equal(pk, edPub) {
+					role := sync.CallerNode
+					if rawRoles, hasR := fields[oplog.NodeRoles]; hasR {
+						var roles []string
+						if cbor.Unmarshal(rawRoles, &roles) == nil {
+							for _, rn := range roles {
+								if rn == config.RoleAuthority {
+									role = sync.CallerPeerAuthority
+									break
+								}
+							}
+						}
+					}
+					return sync.Caller{Role: role, ID: hex.EncodeToString([]byte(ek.ID))}, nil
+				}
+			}
+		}
+		return sync.Caller{Role: sync.CallerAnonymous, ID: "ip:" + remoteHost(r.RemoteAddr)}, sync.ErrUnauthorized
+	}
+
+	if allowBearer {
+		if tok := parseBearerToken(r.Header.Get("Authorization")); tok != "" {
+			snap, err := s.materializeSnapshot()
+			if err != nil {
+				return sync.Caller{}, sync.ErrUnavailable
+			}
+			s.mu.Lock()
+			sec := s.secrets
+			s.mu.Unlock()
+			devID, status, ok := s.matchBundleToken(snap.oplogState, sec, tok)
+			if status == tokenRevoked {
+				return sync.Caller{}, sync.ErrForbidden
+			}
+			if !ok {
+				return sync.Caller{}, sync.ErrUnauthorized
+			}
+			return sync.Caller{Role: sync.CallerDevice, ID: hex.EncodeToString(devID)}, nil
+		}
+	}
+
+	return sync.Caller{Role: sync.CallerAnonymous, ID: "ip:" + remoteHost(r.RemoteAddr)}, nil
+}
+
+type tokenStatus int
+
+const (
+	tokenUnknown tokenStatus = iota
+	tokenValid
+	tokenRevoked
+)
+
+func (s *Server) activeSubSecrets(sec SecretsSnapshot) [][]byte {
+	var list [][]byte
+	if sec.HasSubSecret {
+		list = append(list, sec.SubSecret[:])
+	}
+	if sec.PrevSubSecret != nil && sec.SecretGen >= 1 {
+		nowSec := uint64(max(0, s.cfg.Clock.Now()/1000))
+		if nowSec < sec.GRotatedAtUnix+sec.GGraceSec {
+			list = append(list, sec.PrevSubSecret[:])
+		}
+	}
+	return list
+}
+
+func (s *Server) matchBundleToken(st *oplog.State, sec SecretsSnapshot, tok string) ([]byte, tokenStatus, bool) {
+	secrets := s.activeSubSecrets(sec)
+	if len(secrets) == 0 {
+		return nil, tokenUnknown, false
+	}
+	for ek, fields := range st.Entities {
+		if ek.Type != oplog.EntityDevice {
+			continue
+		}
+		var userID []byte
+		if raw, has := fields[oplog.DeviceUser]; has {
+			_ = cbor.Unmarshal(raw, &userID)
+		}
+		if len(userID) != creds.UserIDSize {
+			continue
+		}
+		devID := []byte(ek.ID)
+		for _, ss := range secrets {
+			_, candidate, err := sync.BundleToken(ss, userID, devID)
+			if err != nil {
+				continue
+			}
+			if len(candidate) == len(tok) && subtle.ConstantTimeCompare([]byte(candidate), []byte(tok)) == 1 {
+				uKey := oplog.EntityKey{Type: oplog.EntityUser, ID: string(userID)}
+				if st.Revoked[ek] || st.Revoked[uKey] {
+					return nil, tokenRevoked, false
+				}
+				uf, uok := st.Entities[uKey]
+				if !uok {
+					return nil, tokenUnknown, false
+				}
+				var status uint64 = 1
+				if rawS, hasS := uf[oplog.UserStatus]; hasS {
+					_ = cbor.Unmarshal(rawS, &status)
+				}
+				if status != 1 {
+					return nil, tokenRevoked, false
+				}
+				return devID, tokenValid, true
+			}
+		}
+	}
+	return nil, tokenUnknown, false
+}
+
+func (s *Server) matchSubToken(st *oplog.State, sec SecretsSnapshot, tok string) (userID, devID []byte, ok bool) {
+	secrets := s.activeSubSecrets(sec)
+	if len(secrets) == 0 {
+		return nil, nil, false
+	}
+	// Check active users (user-level subscription, device_id = b"").
+	for ek, fields := range st.Entities {
+		if ek.Type != oplog.EntityUser {
+			continue
+		}
+		var status uint64 = 1
+		if rawS, hasS := fields[oplog.UserStatus]; hasS {
+			_ = cbor.Unmarshal(rawS, &status)
+		}
+		if status != 1 {
+			continue
+		}
+		uid := []byte(ek.ID)
+		if len(uid) != creds.UserIDSize {
+			continue
+		}
+		for _, ss := range secrets {
+			_, candidate, err := sync.SubToken(ss, uid, nil)
+			if err == nil && len(candidate) == len(tok) && subtle.ConstantTimeCompare([]byte(candidate), []byte(tok)) == 1 {
+				return uid, nil, true
+			}
+		}
+	}
+	// Check active devices of active users.
+	for ek, fields := range st.Entities {
+		if ek.Type != oplog.EntityDevice {
+			continue
+		}
+		var uid []byte
+		if raw, has := fields[oplog.DeviceUser]; has {
+			_ = cbor.Unmarshal(raw, &uid)
+		}
+		if len(uid) != creds.UserIDSize {
+			continue
+		}
+		uFields, uok := st.Entities[oplog.EntityKey{Type: oplog.EntityUser, ID: string(uid)}]
+		if !uok {
+			continue
+		}
+		var status uint64 = 1
+		if rawS, hasS := uFields[oplog.UserStatus]; hasS {
+			_ = cbor.Unmarshal(rawS, &status)
+		}
+		if status != 1 {
+			continue
+		}
+		did := []byte(ek.ID)
+		for _, ss := range secrets {
+			_, candidate, err := sync.SubToken(ss, uid, did)
+			if err == nil && len(candidate) == len(tok) && subtle.ConstantTimeCompare([]byte(candidate), []byte(tok)) == 1 {
+				return uid, did, true
+			}
+		}
+	}
+	return nil, nil, false
+}
+
+type materializedSnapshot struct {
+	chainPath  [][]byte
+	chainState *chain.State
+	oplogState *oplog.State
+	rawOps     [][]byte
+}
+
+func (s *Server) materializeSnapshot() (materializedSnapshot, error) {
+	head, hasHead := s.cfg.Store.ChainHead()
+	if !hasHead {
+		return materializedSnapshot{}, sync.ErrUnavailable
+	}
+	opsDig, err := s.cfg.Store.OpsDigest()
+	if err != nil {
+		return materializedSnapshot{}, err
+	}
+
+	s.cacheMu.Lock()
+	if s.cachedOplogState != nil && s.cachedHead == head && s.cachedOpsDig == opsDig {
+		snap := materializedSnapshot{
+			chainPath:  s.cachedChainPath,
+			chainState: s.cachedChainState,
+			oplogState: s.cachedOplogState,
+			rawOps:     s.cachedRawOps,
+		}
+		s.cacheMu.Unlock()
+		return snap, nil
+	}
+	s.cacheMu.Unlock()
+
+	// Walk linear chain path Genesis..head.
+	var rev [][]byte
+	cur := head
+	for {
+		raw, prev, hasPrev, ok := s.cfg.Store.GetAUM(cur)
+		if !ok {
+			return materializedSnapshot{}, sync.ErrUnavailable
+		}
+		rev = append(rev, raw)
+		if !hasPrev {
+			break
+		}
+		cur = prev
+	}
+	chainPath := make([][]byte, len(rev))
+	c := chain.New()
+	for i := range rev {
+		raw := rev[len(rev)-1-i]
+		chainPath[i] = raw
+		if _, err := c.Add(raw); err != nil {
+			return materializedSnapshot{}, err
+		}
+	}
+	// Also include any non-winning AUMs so signer_status/fork checks match store.
+	if entries, err := s.cfg.Store.ChainEntries(); err == nil {
+		added := map[chain.Hash]bool{}
+		for _, raw := range chainPath {
+			if a, err := chain.Decode(raw); err == nil {
+				if h, err := a.Hash(); err == nil {
+					added[h] = true
+				}
+			}
+		}
+		for len(added) < len(entries) {
+			progressed := false
+			for _, e := range entries {
+				ah := chain.Hash(e.AUMHash)
+				if added[ah] {
+					continue
+				}
+				raw, prev, hasPrev, ok := s.cfg.Store.GetAUM(ah)
+				if !ok || (hasPrev && !added[prev]) {
+					continue
+				}
+				if _, err := c.Add(raw); err == nil {
+					added[ah] = true
+					progressed = true
+				}
+			}
+			if !progressed {
+				break
+			}
+		}
+	}
+
+	set := oplog.NewSet()
+	hashes := s.cfg.Store.OpHashes()
+	rawOps := make([][]byte, 0, len(hashes))
+	for _, h := range hashes {
+		copies, ok := s.cfg.Store.GetOps(h)
+		if !ok || len(copies) == 0 {
+			continue
+		}
+		rawOps = append(rawOps, copies[0])
+		for _, cp := range copies {
+			_, _ = set.Add(cp)
+		}
+	}
+	nowHLC := hlc.New(s.cfg.Clock.Now(), 0)
+	ost := oplog.NewEvaluator(c, set, nowHLC).State()
+	cst, _ := c.State(head)
+
+	s.cacheMu.Lock()
+	s.cachedHead = head
+	s.cachedOpsDig = opsDig
+	s.cachedChainPath = chainPath
+	s.cachedChainState = cst
+	s.cachedOplogState = ost
+	s.cachedRawOps = rawOps
+	s.cacheMu.Unlock()
+
+	return materializedSnapshot{
+		chainPath:  chainPath,
+		chainState: cst,
+		oplogState: ost,
+		rawOps:     rawOps,
+	}, nil
+}
+
+func deriveBundleToken(subSecret, userID, deviceID []byte) ([]byte, string, error) {
+	return sync.BundleToken(subSecret, userID, deviceID)
+}
+
+func isCBORContentType(ct string) bool {
+	if ct == "" {
+		return false
+	}
+	mt, _, err := mime.ParseMediaType(ct)
+	return err == nil && mt == "application/cbor"
+}
+
+func parseBearerToken(authHdr string) string {
+	const prefix = "Bearer "
+	if len(authHdr) <= len(prefix) || !strings.EqualFold(authHdr[:len(prefix)], prefix) {
+		return ""
+	}
+	return strings.TrimSpace(authHdr[len(prefix):])
+}
+
+func readLimitedBody(r io.Reader, maxBytes int) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, int64(maxBytes)+1))
+	if err != nil {
+		return nil, &sync.Error{Code: sync.CodeBadCBOR, HTTPStatus: sync.HTTPStatusBadRequest, Detail: "read body failed"}
+	}
+	if len(b) > maxBytes {
+		return nil, sync.ErrPayloadTooLarge
+	}
+	return b, nil
+}
+
+func remoteHost(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		return remoteAddr
+	}
+	return host
+}
+
+func writeCBORRaw(w http.ResponseWriter, status int, body []byte) {
+	w.Header().Set("Content-Type", "application/cbor")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+func writeCBORError(w http.ResponseWriter, err error) {
+	status := sync.HTTPStatusOf(err)
+	code := sync.Code(err)
+	var detail string
+	if c := cbor.ErrorCode(err); c != "" && code == c {
+		code = sync.CodeBadCBOR
+		detail = c
+	} else {
+		var se *sync.Error
+		if errors.As(err, &se) {
+			detail = se.Detail
+		}
+	}
+	if code == "" {
+		code = sync.CodeUnavailable
+	}
+	er := &sync.ErrorResponse{
+		Version: sync.ProtocolVersion,
+		Code:    code,
+		Detail:  detail,
+	}
+	b, encErr := er.Encode()
+	if encErr != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	writeCBORRaw(w, status, b)
+}
