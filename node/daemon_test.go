@@ -766,3 +766,185 @@ func TestNodeDropsExpiredKeyGenerationOffline(t *testing.T) {
 		t.Fatalf("creds after grace expiry = %d, want 1", got)
 	}
 }
+
+func TestDefaultCompilerOfflineGraceExpiry(t *testing.T) {
+	t.Parallel()
+	clk := &testClock{}
+
+	root := makeSeedKey(t, 0x31)
+	issuer := makeSeedKey(t, 0x32)
+	admin := makeSeedKey(t, 0x33)
+	authSign := makeSeedKey(t, 0x34)
+	nodeSign := makeSeedKey(t, 0x35)
+	var boxSK crypto.BoxPrivateKey
+	copy(boxSK[:], bytes.Repeat([]byte{0x36}, 32))
+	boxPK := boxSK.Public()
+
+	nodePub := nodeSign.Public()
+	nodeIDBytes, _ := creds.NodeID(nodePub[:])
+	var nodeID [32]byte
+	copy(nodeID[:], nodeIDBytes)
+
+	authPub := authSign.Public()
+	authIDBytes, _ := creds.NodeID(authPub[:])
+	var authID [32]byte
+	copy(authID[:], authIDBytes)
+
+	mkDef := func(k crypto.PrivateKey, role uint8, weight uint16, scopes ...string) *chain.KeyDef {
+		pub := k.Public()
+		return &chain.KeyDef{Type: chain.KeyTypeEd25519, Public: pub[:], Role: role, Weight: weight, Scopes: scopes}
+	}
+	gen := &chain.AUM{Version: 1, Kind: chain.KindGenesis, Key: mkDef(root, chain.RoleRoot, 100, chain.ScopeChain), Params: &chain.Params{NetworkName: "exp-compile", ChainThreshold: 100}, Created: 1000}
+	_ = gen.Sign(root)
+	genRaw, _ := gen.Encode()
+	netID, _ := gen.Hash()
+
+	addIss := &chain.AUM{Version: 1, Kind: chain.KindAddKey, Prev: netID[:], Key: mkDef(issuer, chain.RoleService, 0, "awg:lease", "bundle:issue"), Created: 1001}
+	_ = addIss.Sign(root)
+	addIssRaw, _ := addIss.Encode()
+	h1, _ := addIss.Hash()
+
+	addAdm := &chain.AUM{Version: 1, Kind: chain.KindAddKey, Prev: h1[:], Key: mkDef(admin, chain.RoleAdmin, 10, "nodes:write", "users:write"), Created: 1002}
+	_ = addAdm.Sign(root)
+	addAdmRaw, _ := addAdm.Encode()
+	head, _ := addAdm.Hash()
+
+	st := sync.NewMemStore()
+	_, _, _ = st.AddAUM(genRaw)
+	_, _, _ = st.AddAUM(addIssRaw)
+	_, _, _ = st.AddAUM(addAdmRaw)
+
+	admPub := admin.Public()
+	admKID := chain.KeyIDOf(chain.KeyTypeEd25519, admPub[:])
+	var prevOp []byte
+	addOp := func(seq uint64, entType uint8, entID []byte, fields map[uint64]any) {
+		f := make(map[uint64]cbor.RawMessage, len(fields))
+		for k, v := range fields {
+			b, _ := cbor.Marshal(v)
+			f[k] = b
+		}
+		op := &oplog.Op{
+			Version: 1, Network: netID[:], Author: oplog.SignerID{Key: admKID[:], Incarnation: 1}, Seq: seq,
+			PrevByAuthor: prevOp,
+			TrustHead:    head[:], Time: hlc.New(clk.Now()+int64(seq), 0).Uint64(), //nolint:gosec // small test seq
+			Body: oplog.OpBody{Entity: oplog.EntityRef{Type: entType, ID: entID}, Action: oplog.ActionPut, Fields: f},
+		}
+		_ = op.Sign(admin)
+		raw, _ := op.Encode()
+		h, _ := op.Hash()
+		prevOp = h[:]
+		res, err := st.IngestOp(netID, raw)
+		if err != nil || res.RejectReason != "" {
+			t.Fatalf("IngestOp: res=%+v err=%v", res, err)
+		}
+	}
+
+	userID := bytes.Repeat([]byte{0x46}, 16)
+	devID := []byte("dev-compile-exp")
+	var devBoxPK crypto.BoxPublicKey
+	copy(devBoxPK[:], bytes.Repeat([]byte{0x47}, 32))
+	_, realityPK, _ := crypto.GenerateBoxKey(rand.Reader)
+
+	addOp(1, oplog.EntityNetwork, netID[:], map[uint64]any{
+		oplog.NetworkName:          "exp-compile",
+		oplog.NetworkOverlayPrefix: "100.64.0.0/16",
+	})
+	addOp(2, oplog.EntityTransportProfile, []byte("reality-p"), map[uint64]any{
+		oplog.ProfileProtocol: "vless",
+		oplog.ProfileParams:   map[string]any{"security": "reality", "sni": "www.example.com", "short_id": []byte{0x01, 0x02}},
+	})
+	addOp(3, oplog.EntityNode, nodeID[:], map[uint64]any{
+		oplog.NodeSignKey: nodePub[:],
+		oplog.NodeBoxKey:  boxPK[:],
+		oplog.NodeRoles:   []string{"entry", "exit"},
+		oplog.NodeEndpoints: []map[uint64]any{{
+			1: []byte("ep1"),
+			2: []byte{192, 0, 2, 10},
+			3: uint64(443),
+			4: []byte("reality-p"),
+			5: []byte("default"),
+		}},
+		oplog.NodeReality: map[uint64]any{
+			1: realityPK[:],
+			2: [][]byte{{0x01, 0x02}},
+		},
+	})
+	addOp(4, oplog.EntityUser, userID, map[uint64]any{oplog.UserStatus: uint64(1), oplog.UserCredGen: uint64(0)})
+	addOp(5, oplog.EntityDevice, devID, map[uint64]any{oplog.DeviceUser: userID, oplog.DeviceBoxKey: devBoxPK[:], oplog.DeviceKind: uint64(3), oplog.DeviceSlot: uint64(0), oplog.DeviceSlotGen: uint64(0)})
+
+	master := bytes.Repeat([]byte{0x89}, 32)
+	prevCredSec, _ := creds.CredSecret(master, netID[:], 1)
+	curCredSec, _ := creds.CredSecret(master, netID[:], 2)
+	pseudoSec, _ := creds.PseudoSecret(master, netID[:])
+	var prevArr [32]byte
+	copy(prevArr[:], prevCredSec)
+
+	nowSec := uint64(max(int64(0), clk.Now()/1000)) //nolint:gosec // non-negative Unix seconds
+	var sec authority.SecretsSnapshot
+	sec.SecretGen = 2
+	sec.GRotatedAtUnix = nowSec
+	sec.GGraceSec = 10
+	sec.PrevCredSecret = &prevArr
+	sec.HasCredSecret = true
+	sec.HasPseudoSecret = true
+	copy(sec.CredSecret[:], curCredSec)
+	copy(sec.PseudoSecret[:], pseudoSec)
+
+	authSrv, err := authority.NewServer(authority.ServerConfig{
+		NetworkID:   netID,
+		AuthorityID: authID,
+		SignKey:     authSign,
+		IssuerKey:   issuer,
+		ListenAddr:  "127.0.0.1:0",
+		Store:       st,
+		Clock:       clk,
+		Rand:        testRand{},
+		Secrets:     sec,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := authSrv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	me := &mockEngine{}
+	nd, err := srvnode.NewDaemon(srvnode.Config{
+		NetworkID:   netID,
+		NodeID:      nodeID,
+		SignKey:     nodeSign,
+		BoxKey:      boxSK,
+		Authorities: []config.AuthorityPeer{{URL: "https://" + authSrv.Addr(), SignKey: hex.EncodeToString(authPub[:])}},
+		Engine:      me,
+		Compiler:    &srvnode.DefaultCompiler{},
+		Clock:       clk,
+		Rand:        testRand{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nd.Close() }()
+
+	if err := nd.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce: %v", err)
+	}
+	if len(me.applied) == 0 || len(me.applied[0].Inbounds) == 0 || len(me.applied[0].Inbounds[0].Users) == 0 {
+		t.Fatalf("unexpected applied state: %+v", me.applied)
+	}
+	if got := len(me.applied[0].Inbounds[0].Users[0].Creds); got != 2 {
+		t.Fatalf("creds during grace = %d, want 2", got)
+	}
+
+	_ = authSrv.Close()
+	clk.offset.Store(20_000) // +20s > GGrace(10s)
+	_ = nd.SyncOnce(ctx)
+
+	if len(me.applied) != 2 {
+		t.Fatalf("expected offline recompute after grace expiry, applied count = %d", len(me.applied))
+	}
+	if got := len(me.applied[1].Inbounds[0].Users[0].Creds); got != 1 {
+		t.Fatalf("creds after grace expiry = %d, want 1", got)
+	}
+}

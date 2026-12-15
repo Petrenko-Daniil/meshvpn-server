@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"meshvpn.local/core/bundle"
 	"meshvpn.local/core/env"
 	"meshvpn.local/core/sync"
 	"meshvpn.local/engine/meshbox"
@@ -232,7 +233,7 @@ func runDaemon(ctx context.Context, cfg *config.Config, stderr io.Writer) error 
 			OverlayAddr:  ovPtr,
 			ProbeSink:    cfg.Node.ProbeSink,
 			Engine:       eng,
-			Compiler:     &srvnode.StubCompiler{},
+			Compiler:     &srvnode.DefaultCompiler{ProbeSink: probeSinkFromConfig(cfg.Node.ProbeSink)},
 			Clock:        clk,
 			Rand:         rnd,
 			Logger:       log.With("role", "node"),
@@ -260,6 +261,22 @@ func runDaemon(ctx context.Context, cfg *config.Config, stderr io.Writer) error 
 
 	<-ctx.Done()
 	return nil
+}
+
+func probeSinkFromConfig(cfg config.ProbeSinkConfig) *bundle.ProbeSink {
+	if !cfg.Enabled || cfg.Port == 0 {
+		return nil
+	}
+	ps := &bundle.ProbeSink{
+		Port:  cfg.Port,
+		Paths: cfg.Paths,
+	}
+	if len(cfg.Addrs) > 0 {
+		if a, err := netip.ParseAddr(cfg.Addrs[0]); err == nil && a.IsLoopback() {
+			ps.Address = a.AsSlice()
+		}
+	}
+	return ps
 }
 
 func secretsFromConfig(gen uint64, cfg *config.AuthoritySecrets) (authority.SecretsSnapshot, error) {
