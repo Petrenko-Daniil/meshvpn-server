@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"io"
 	"net/http"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -646,5 +647,69 @@ func TestAuthorityAuthzAndStaleBundle(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusUnsupportedMediaType {
 		t.Fatalf("wrong content-type status = %d, want 415", resp.StatusCode)
+	}
+}
+
+func TestAuthoritySubmitOpRetryAfterHeader(t *testing.T) {
+	t.Parallel()
+	tn := newTestNet(t)
+	clk := &realClock{}
+	st := loadStore(t, tn, true)
+
+	limits := sync.DefaultRateLimits()
+	limits.SubmitOpAdmin = sync.RateLimitRule{RatePerMin: 1, Burst: 1}
+	rl := sync.NewRateLimiter(clk, limits)
+
+	srv, err := NewServer(ServerConfig{
+		NetworkID:   tn.netID,
+		AuthorityID: tn.auth1ID,
+		SignKey:     tn.auth1Sign,
+		IssuerKey:   tn.issuer1,
+		ListenAddr:  "127.0.0.1:0",
+		Store:       st,
+		Clock:       clk,
+		Rand:        realRand{},
+		RateLimiter: rl,
+		Secrets:     tn.secrets,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := srv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	authPub := tn.auth1Sign.Public()
+	adminClient := mTLSClient(t, tn.admin, ed25519.PublicKey(authPub[:]))
+
+	req := &sync.SubmitOpRequest{Version: 1, NetworkID: tn.netID[:], Op: tn.initialOps[0]}
+	raw, _ := req.Encode()
+	url := "https://" + srv.Addr() + sync.PathSubmitOp
+
+	// First request consumes burst.
+	resp1, err := adminClient.Post(url, "application/cbor", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("first SubmitOp status = %d, want 200", resp1.StatusCode)
+	}
+
+	// Second request hits rate limiter and must surface Retry-After > 1 (60s for 1 req/min).
+	resp2, err := adminClient.Post(url, "application/cbor", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != sync.HTTPStatusTooManyRequests {
+		t.Fatalf("second SubmitOp status = %d, want 429", resp2.StatusCode)
+	}
+	ra, err := strconv.Atoi(resp2.Header.Get("Retry-After"))
+	if err != nil || ra <= 1 {
+		t.Fatalf("Retry-After header = %q (err=%v), want > 1", resp2.Header.Get("Retry-After"), err)
 	}
 }

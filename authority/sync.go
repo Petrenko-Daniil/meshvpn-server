@@ -171,11 +171,11 @@ func (t *httpPeerTransport) verifyPeerServer(cs tls.ConnectionState) error {
 		return nil
 	}
 	// Fall back to verifying against active authority Node.sign_key in oplog state.
-	snap, err := t.server.materializeSnapshot()
-	if err != nil || snap.oplogState == nil {
+	ost, err := t.server.oplogState()
+	if err != nil || ost == nil {
 		return errors.New("authority: no state to verify peer cert")
 	}
-	for ek, fields := range snap.oplogState.Entities {
+	for ek, fields := range ost.Entities {
 		if ek.Type != oplog.EntityNode {
 			continue
 		}

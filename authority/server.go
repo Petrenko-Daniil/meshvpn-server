@@ -71,14 +71,6 @@ type Server struct {
 	secrets SecretsSnapshot
 	lastSeq map[string]uint64 // audienceKey -> monotonic Seq
 
-	cacheMu          gosync.Mutex
-	cachedHead       chain.Hash
-	cachedOpsDig     crypto.Hash
-	cachedOplogState *oplog.State
-	cachedChainState *chain.State
-	cachedChainPath  [][]byte
-	cachedRawOps     [][]byte
-
 	ln        net.Listener
 	httpSrv   *http.Server
 	pubLn     net.Listener
@@ -330,21 +322,15 @@ func (s *Server) handleNotFound(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleSubmitOp(w http.ResponseWriter, r *http.Request) {
-	s.handleCBORPost(w, r, sync.MaxSubmitOpRequestBytes, func(caller sync.Caller, body []byte) (int, []byte) {
-		return s.auth.HandleSubmitOpRaw(caller, body)
-	})
+	s.handleCBORPost(w, r, sync.MaxSubmitOpRequestBytes, s.auth.HandleSubmitOpRawResult)
 }
 
 func (s *Server) handleSyncDigest(w http.ResponseWriter, r *http.Request) {
-	s.handleCBORPost(w, r, sync.MaxSyncDigestRequestBytes, func(caller sync.Caller, body []byte) (int, []byte) {
-		return s.auth.HandleSyncDigestRaw(caller, body)
-	})
+	s.handleCBORPost(w, r, sync.MaxSyncDigestRequestBytes, s.auth.HandleSyncDigestRawResult)
 }
 
 func (s *Server) handleSyncOps(w http.ResponseWriter, r *http.Request) {
-	s.handleCBORPost(w, r, sync.MaxSyncOpsRequestBytes, func(caller sync.Caller, body []byte) (int, []byte) {
-		return s.auth.HandleSyncOpsRaw(caller, body)
-	})
+	s.handleCBORPost(w, r, sync.MaxSyncOpsRequestBytes, s.auth.HandleSyncOpsRawResult)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -353,11 +339,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	caller, _ := s.authenticateRequest(r, false)
-	status, body := s.auth.HandleHealthRaw(caller)
-	writeCBORRaw(w, status, body)
+	res := s.auth.HandleHealthRawResult(caller)
+	setRetryAfter(w, res.Status, res.RetryAfter)
+	writeCBORRaw(w, res.Status, res.Body)
 }
 
-func (s *Server) handleCBORPost(w http.ResponseWriter, r *http.Request, maxBytes int, fn func(sync.Caller, []byte) (int, []byte)) {
+func (s *Server) handleCBORPost(w http.ResponseWriter, r *http.Request, maxBytes int, fn func(sync.Caller, []byte) sync.RawResult) {
 	if r.Method != http.MethodPost {
 		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed, Detail: "method must be POST"})
 		return
@@ -376,11 +363,17 @@ func (s *Server) handleCBORPost(w http.ResponseWriter, r *http.Request, maxBytes
 		writeCBORError(w, err)
 		return
 	}
-	status, respBody := fn(caller, body)
-	if status == sync.HTTPStatusTooManyRequests {
+	res := fn(caller, body)
+	setRetryAfter(w, res.Status, res.RetryAfter)
+	writeCBORRaw(w, res.Status, res.Body)
+}
+
+func setRetryAfter(w http.ResponseWriter, status, retryAfter int) {
+	if retryAfter > 0 {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", retryAfter))
+	} else if status == sync.HTTPStatusTooManyRequests {
 		w.Header().Set("Retry-After", "1")
 	}
-	writeCBORRaw(w, status, respBody)
 }
 
 func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
@@ -493,13 +486,13 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 		}
 	}
 
-	snap, err := s.materializeSnapshot()
+	ost, err := s.oplogState()
 	if err != nil {
 		return nil, err
 	}
 
 	// Verify target audience entity exists and is not revoked.
-	if err := checkAudienceStatus(snap.oplogState, req.Audience); err != nil {
+	if err := checkAudienceStatus(ost, req.Audience); err != nil {
 		return nil, err
 	}
 
@@ -512,6 +505,16 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 			ChainHead: bytes.Clone(head[:]),
 			OpsDigest: bytes.Clone(opsDig[:]),
 		}, nil
+	}
+
+	chainPath, err := s.cfg.Store.ChainPath(head)
+	if err != nil {
+		return nil, err
+	}
+	chainState, _ := s.cfg.Store.ChainState(head)
+	var rawOps [][]byte
+	if req.Audience.Kind == sync.AudienceNode {
+		rawOps = s.rawOps()
 	}
 
 	// §4.4 rule 3: monotonic Seq across authorities.
@@ -535,11 +538,11 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 		Seq:        seq,
 		NowHLC:     nowHLC,
 		NotAfter:   notAfterHLC,
-		Chain:      snap.chainPath,
+		Chain:      chainPath,
 		ChainHead:  head,
-		ChainState: snap.chainState,
-		OplogState: snap.oplogState,
-		RawOps:     snap.rawOps,
+		ChainState: chainState,
+		OplogState: ost,
+		RawOps:     rawOps,
 		Secrets:    sec,
 	})
 	if err != nil {
@@ -647,7 +650,7 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	snap, err := s.materializeSnapshot()
+	ost, err := s.oplogState()
 	if err != nil {
 		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 		return
@@ -657,7 +660,7 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 	sec := s.secrets
 	s.mu.Unlock()
 
-	userID, devID, matched := s.matchSubToken(snap.oplogState, sec, token)
+	userID, devID, matched := s.matchSubToken(ost, sec, token)
 	if !matched {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
@@ -669,7 +672,7 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 		DeviceID:   devID,
 		Format:     format,
 		NowHLC:     nowHLCFromMs(s.cfg.Clock.Now()),
-		OplogState: snap.oplogState,
+		OplogState: ost,
 		Secrets:    sec,
 	})
 	if err != nil {
@@ -712,14 +715,13 @@ func (s *Server) authenticateRequest(r *http.Request, allowBearer bool) (sync.Ca
 			}
 		}
 
-		snap, err := s.materializeSnapshot()
-		if err == nil && snap.oplogState != nil {
+		if ost, err := s.oplogState(); err == nil && ost != nil {
 			if derivedID, dErr := creds.NodeID(edPub); dErr == nil {
-				if snap.oplogState.Revoked[oplog.EntityKey{Type: oplog.EntityNode, ID: string(derivedID)}] {
+				if ost.Revoked[oplog.EntityKey{Type: oplog.EntityNode, ID: string(derivedID)}] {
 					return sync.Caller{}, sync.ErrForbidden
 				}
 			}
-			for ek, fields := range snap.oplogState.Entities {
+			for ek, fields := range ost.Entities {
 				if ek.Type != oplog.EntityNode {
 					continue
 				}
@@ -750,14 +752,14 @@ func (s *Server) authenticateRequest(r *http.Request, allowBearer bool) (sync.Ca
 
 	if allowBearer {
 		if tok := parseBearerToken(r.Header.Get("Authorization")); tok != "" {
-			snap, err := s.materializeSnapshot()
+			ost, err := s.oplogState()
 			if err != nil {
 				return sync.Caller{}, sync.ErrUnavailable
 			}
 			s.mu.Lock()
 			sec := s.secrets
 			s.mu.Unlock()
-			devID, status, ok := s.matchBundleToken(snap.oplogState, sec, tok)
+			devID, status, ok := s.matchBundleToken(ost, sec, tok)
 			if status == tokenRevoked {
 				return sync.Caller{}, sync.ErrForbidden
 			}
@@ -900,92 +902,15 @@ func (s *Server) matchSubToken(st *oplog.State, sec SecretsSnapshot, tok string)
 	return nil, nil, false
 }
 
-type materializedSnapshot struct {
-	chainPath  [][]byte
-	chainState *chain.State
-	oplogState *oplog.State
-	rawOps     [][]byte
+func (s *Server) oplogState() (*oplog.State, error) {
+	st, err := s.cfg.Store.OplogState(hlc.New(s.cfg.Clock.Now(), 0))
+	if err != nil {
+		return nil, sync.ErrUnavailable
+	}
+	return st, nil
 }
 
-func (s *Server) materializeSnapshot() (materializedSnapshot, error) {
-	head, hasHead := s.cfg.Store.ChainHead()
-	if !hasHead {
-		return materializedSnapshot{}, sync.ErrUnavailable
-	}
-	opsDig, err := s.cfg.Store.OpsDigest()
-	if err != nil {
-		return materializedSnapshot{}, err
-	}
-
-	s.cacheMu.Lock()
-	if s.cachedOplogState != nil && s.cachedHead == head && s.cachedOpsDig == opsDig {
-		snap := materializedSnapshot{
-			chainPath:  s.cachedChainPath,
-			chainState: s.cachedChainState,
-			oplogState: s.cachedOplogState,
-			rawOps:     s.cachedRawOps,
-		}
-		s.cacheMu.Unlock()
-		return snap, nil
-	}
-	s.cacheMu.Unlock()
-
-	// Walk linear chain path Genesis..head.
-	var rev [][]byte
-	cur := head
-	for {
-		raw, prev, hasPrev, ok := s.cfg.Store.GetAUM(cur)
-		if !ok {
-			return materializedSnapshot{}, sync.ErrUnavailable
-		}
-		rev = append(rev, raw)
-		if !hasPrev {
-			break
-		}
-		cur = prev
-	}
-	chainPath := make([][]byte, len(rev))
-	c := chain.New()
-	for i := range rev {
-		raw := rev[len(rev)-1-i]
-		chainPath[i] = raw
-		if _, err := c.Add(raw); err != nil {
-			return materializedSnapshot{}, err
-		}
-	}
-	// Also include any non-winning AUMs so signer_status/fork checks match store.
-	if entries, err := s.cfg.Store.ChainEntries(); err == nil {
-		added := map[chain.Hash]bool{}
-		for _, raw := range chainPath {
-			if a, err := chain.Decode(raw); err == nil {
-				if h, err := a.Hash(); err == nil {
-					added[h] = true
-				}
-			}
-		}
-		for len(added) < len(entries) {
-			progressed := false
-			for _, e := range entries {
-				ah := chain.Hash(e.AUMHash)
-				if added[ah] {
-					continue
-				}
-				raw, prev, hasPrev, ok := s.cfg.Store.GetAUM(ah)
-				if !ok || (hasPrev && !added[prev]) {
-					continue
-				}
-				if _, err := c.Add(raw); err == nil {
-					added[ah] = true
-					progressed = true
-				}
-			}
-			if !progressed {
-				break
-			}
-		}
-	}
-
-	set := oplog.NewSet()
+func (s *Server) rawOps() [][]byte {
 	hashes := s.cfg.Store.OpHashes()
 	rawOps := make([][]byte, 0, len(hashes))
 	for _, h := range hashes {
@@ -994,29 +919,8 @@ func (s *Server) materializeSnapshot() (materializedSnapshot, error) {
 			continue
 		}
 		rawOps = append(rawOps, copies[0])
-		for _, cp := range copies {
-			_, _ = set.Add(cp)
-		}
 	}
-	nowHLC := hlc.New(s.cfg.Clock.Now(), 0)
-	ost := oplog.NewEvaluator(c, set, nowHLC).State()
-	cst, _ := c.State(head)
-
-	s.cacheMu.Lock()
-	s.cachedHead = head
-	s.cachedOpsDig = opsDig
-	s.cachedChainPath = chainPath
-	s.cachedChainState = cst
-	s.cachedOplogState = ost
-	s.cachedRawOps = rawOps
-	s.cacheMu.Unlock()
-
-	return materializedSnapshot{
-		chainPath:  chainPath,
-		chainState: cst,
-		oplogState: ost,
-		rawOps:     rawOps,
-	}, nil
+	return rawOps
 }
 
 func deriveBundleToken(subSecret, userID, deviceID []byte) ([]byte, string, error) {
