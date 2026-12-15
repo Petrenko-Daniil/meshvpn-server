@@ -55,7 +55,6 @@ type Handler struct {
 	allowed     map[string]bool
 	chunk       []byte
 	tickEvery   time.Duration
-	nowFunc     func() int64
 	requestsTot atomic.Uint64
 	gen204      atomic.Uint64
 	ping        atomic.Uint64

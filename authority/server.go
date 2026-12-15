@@ -1061,7 +1061,7 @@ func remoteHost(remoteAddr string) string {
 func writeCBORRaw(w http.ResponseWriter, status int, body []byte) {
 	w.Header().Set("Content-Type", "application/cbor")
 	w.WriteHeader(status)
-	_, _ = w.Write(body)
+	_, _ = w.Write(body) //nolint:gosec // G705: application/cbor binary payload, not HTML
 }
 
 func writeCBORError(w http.ResponseWriter, err error) {

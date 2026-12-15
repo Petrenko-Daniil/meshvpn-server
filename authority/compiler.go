@@ -17,17 +17,17 @@ import (
 // SecretsSnapshot carries the authority's current secret generation material
 // used to derive K_N[g], uid_N, bundle_token, and sub_token.
 type SecretsSnapshot struct {
-	SecretGen        uint64
-	GRotatedAtUnix   uint64
-	GGraceSec        uint64
-	CredSecret       [32]byte
-	PrevCredSecret   *[32]byte
-	PseudoSecret     [32]byte
-	SubSecret        [32]byte
-	PrevSubSecret    *[32]byte
-	HasCredSecret    bool
-	HasPseudoSecret  bool
-	HasSubSecret     bool
+	SecretGen       uint64
+	GRotatedAtUnix  uint64
+	GGraceSec       uint64
+	CredSecret      [32]byte
+	PrevCredSecret  *[32]byte
+	PseudoSecret    [32]byte
+	SubSecret       [32]byte
+	PrevSubSecret   *[32]byte
+	HasCredSecret   bool
+	HasPseudoSecret bool
+	HasSubSecret    bool
 }
 
 // BundleRequest carries the verified chain/oplog inputs passed to Compiler.CompileBundle.

@@ -44,31 +44,36 @@ func (realRand) Uint64() uint64 {
 	return uint64(b[0]) | uint64(b[1])<<8 | uint64(b[2])<<16 | uint64(b[3])<<24 |
 		uint64(b[4])<<32 | uint64(b[5])<<40 | uint64(b[6])<<48 | uint64(b[7])<<56
 }
-func (r realRand) IntN(n int) int             { return int(r.Uint64() % uint64(n)) }
-func (realRand) Read(p []byte) (int, error)   { return rand.Read(p) }
+func (r realRand) IntN(n int) int {
+	if n <= 0 {
+		panic("IntN: non-positive n")
+	}
+	return int(r.Uint64() % uint64(n)) //nolint:gosec // n > 0 checked above
+}
+func (realRand) Read(p []byte) (int, error) { return rand.Read(p) }
 
 type testNet struct {
-	netID        chain.Hash
-	head         chain.Hash
-	root         crypto.PrivateKey
-	admin        crypto.PrivateKey
-	issuer1      crypto.PrivateKey
-	issuer2      crypto.PrivateKey
-	auth1Sign    crypto.PrivateKey
-	auth1ID      [32]byte
-	auth2Sign    crypto.PrivateKey
-	auth2ID      [32]byte
-	nodeSign     crypto.PrivateKey
-	nodeBoxSK    crypto.BoxPrivateKey
-	nodeBoxPK    crypto.BoxPublicKey
-	nodeID       [32]byte
-	userID       []byte
-	deviceID     []byte
-	deviceBoxSK  crypto.BoxPrivateKey
-	deviceBoxPK  crypto.BoxPublicKey
-	secrets      SecretsSnapshot
-	aums         [][]byte
-	initialOps   [][]byte
+	netID       chain.Hash
+	head        chain.Hash
+	root        crypto.PrivateKey
+	admin       crypto.PrivateKey
+	issuer1     crypto.PrivateKey
+	issuer2     crypto.PrivateKey
+	auth1Sign   crypto.PrivateKey
+	auth1ID     [32]byte
+	auth2Sign   crypto.PrivateKey
+	auth2ID     [32]byte
+	nodeSign    crypto.PrivateKey
+	nodeBoxSK   crypto.BoxPrivateKey
+	nodeBoxPK   crypto.BoxPublicKey
+	nodeID      [32]byte
+	userID      []byte
+	deviceID    []byte
+	deviceBoxSK crypto.BoxPrivateKey
+	deviceBoxPK crypto.BoxPublicKey
+	secrets     SecretsSnapshot
+	aums        [][]byte
+	initialOps  [][]byte
 }
 
 func makeKey(t *testing.T, seedByte byte) crypto.PrivateKey {
@@ -207,7 +212,7 @@ func newTestNet(t *testing.T) *testNet {
 			Seq:          seq,
 			PrevByAuthor: prev,
 			TrustHead:    head[:],
-			Time:         hlc.New(nowMs+int64(seq), 0).Uint64(),
+			Time:         hlc.New(nowMs+int64(seq), 0).Uint64(), //nolint:gosec // small test seq
 			Body: oplog.OpBody{
 				Entity: oplog.EntityRef{Type: entType, ID: entID},
 				Action: oplog.ActionPut,

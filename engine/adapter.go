@@ -119,7 +119,7 @@ func (a *Adapter) Apply(ctx context.Context, desired node.DesiredNode) error {
 
 	if err := a.applyPlanLocked(builtIn, builtOverlay); err != nil {
 		if rbErr := a.rollbackLocked(); rbErr != nil {
-			return fmt.Errorf("%w: apply (%v); rollback (%v)", node.ErrApplyPartial, err, rbErr)
+			return fmt.Errorf("%w: apply (%w); rollback (%w)", node.ErrApplyPartial, err, rbErr)
 		}
 		return err
 	}
@@ -272,12 +272,10 @@ func (a *Adapter) killRemovedSessionsLocked(builtIn []builtInbound, newOverlay *
 		for _, credsMap := range users {
 			for meshboxKey, oldCred := range credsMap {
 				stillAllowed := false
-				if newUsers != nil {
-					for _, newCreds := range newUsers {
-						if newCred, ok := newCreds[meshboxKey]; ok && oldCred.Equal(newCred) {
-							stillAllowed = true
-							break
-						}
+				for _, newCreds := range newUsers {
+					if newCred, ok := newCreds[meshboxKey]; ok && oldCred.Equal(newCred) {
+						stillAllowed = true
+						break
 					}
 				}
 				if !stillAllowed {

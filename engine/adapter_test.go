@@ -23,7 +23,7 @@ func freeTCPPort(t *testing.T) uint16 {
 	}
 	p := ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
-	return uint16(p)
+	return uint16(p) //nolint:gosec // port from net.TCPAddr
 }
 
 func freeUDPPort(t *testing.T) uint16 {
@@ -34,7 +34,7 @@ func freeUDPPort(t *testing.T) uint16 {
 	}
 	p := pc.LocalAddr().(*net.UDPAddr).Port
 	_ = pc.Close()
-	return uint16(p)
+	return uint16(p) //nolint:gosec // port from net.UDPAddr
 }
 
 func testKeySet(t *testing.T) *keys.KeySet {
@@ -176,7 +176,7 @@ func (f *faultBackend) ReplaceUsers(tag string, users []meshbox.User) error {
 	return nil
 }
 func (f *faultBackend) ReplaceAWGPeers(string, []meshbox.AWGPeer) error { return nil }
-func (f *faultBackend) Sessions() map[string][]meshbox.SessionInfo    { return f.sessions }
+func (f *faultBackend) Sessions() map[string][]meshbox.SessionInfo      { return f.sessions }
 func (f *faultBackend) KillSessions(k string) int {
 	f.killed = append(f.killed, k)
 	return 1

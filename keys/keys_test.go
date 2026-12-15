@@ -2,7 +2,6 @@ package keys
 
 import (
 	"crypto/rand"
-	"crypto/tls"
 	"os"
 	"path/filepath"
 	"testing"
@@ -59,13 +58,12 @@ func TestInitAndLoadKeysPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Ed25519LeafCert: %v", err)
 	}
-	if len(cert.Certificate) != 1 {
-		t.Fatalf("expected 1 leaf cert, got %d", len(cert.Certificate))
+	if len(cert.Certificate) != 1 || cert.PrivateKey == nil {
+		t.Fatalf("expected 1 leaf cert with key, got %d", len(cert.Certificate))
 	}
-	_ = tls.Certificate(cert)
 
 	// Insecure permission check on LoadKeys.
-	if err := os.Chmod(filepath.Join(dir, fileSignKey), 0o644); err != nil {
+	if err := os.Chmod(filepath.Join(dir, fileSignKey), 0o644); err != nil { //nolint:gosec // intentionally testing insecure permission rejection
 		t.Fatal(err)
 	}
 	if _, err := LoadKeys(dir); err == nil {

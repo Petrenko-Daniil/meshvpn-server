@@ -192,12 +192,12 @@ func buildNodeSlots(nodeID []byte, st *oplog.State, sec SecretsSnapshot) (*bundl
 			return nil, err
 		}
 		ns := bundle.NodeSlot{
-			UID:       uid,
-			Slot:      slot,
-			CredGen:   u.credGen,
-			CGrace:    u.credGrace,
-			SlotGen:   slotGen,
-			CdGrace:   slotGrace,
+			UID:     uid,
+			Slot:    slot,
+			CredGen: u.credGen,
+			CGrace:  u.credGrace,
+			SlotGen: slotGen,
+			CdGrace: slotGrace,
 		}
 		// Attach any matching AwgLease from state.
 		for _, sg := range awgLeaseGens(slotGen, slotGrace) {
