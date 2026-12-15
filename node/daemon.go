@@ -1,0 +1,562 @@
+// Package node implements the meshd node role: polling authorities for
+// NetworkBundles over TLS 1.3 mTLS, verifying them with core/bundle, compiling
+// DesiredNode via an injected Compiler, managing K_N[g] lifetimes, running the
+// probe sink, and converging meshbox via core/node.ServerEngine.
+package node
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/netip"
+	"strings"
+	gosync "sync"
+	"time"
+
+	"meshvpn.local/core/bundle"
+	"meshvpn.local/core/chain"
+	"meshvpn.local/core/creds"
+	"meshvpn.local/core/crypto"
+	"meshvpn.local/core/env"
+	"meshvpn.local/core/hlc"
+	corenode "meshvpn.local/core/node"
+	"meshvpn.local/core/sync"
+	"meshvpn.local/server/config"
+	"meshvpn.local/server/keys"
+	"meshvpn.local/server/probesink"
+)
+
+// CompileResult is the output of Compiler.CompileNode.
+type CompileResult struct {
+	Desired        corenode.DesiredNode
+	NextChangeUnix int64 // earliest Unix seconds when installed_set changes; 0 if none
+}
+
+// Compiler abstracts core/compile so server/node can build DesiredNode from a
+// verified NetworkBundle and decrypted K_N[g] keys.
+type Compiler interface {
+	CompileNode(ctx context.Context, verified *bundle.Verified, nodeKeys map[uint64][bundle.NodeKeySize]byte, nowUnixSec int64) (CompileResult, error)
+}
+
+// Config configures a node Daemon.
+type Config struct {
+	NetworkID    chain.Hash
+	NodeID       [32]byte
+	SignKey      crypto.PrivateKey
+	BoxKey       crypto.BoxPrivateKey
+	Authorities  []config.AuthorityPeer
+	PollInterval time.Duration
+	PollJitter   time.Duration
+	OverlayAddr  *netip.Addr
+	ProbeSink    config.ProbeSinkConfig
+	Engine       corenode.ServerEngine
+	Compiler     Compiler
+	Clock        env.Clock
+	Rand         env.Rand
+	Logger       *slog.Logger
+}
+
+// Daemon runs the node control-plane reconciliation loop against authorities
+// and converges the local ServerEngine.
+type Daemon struct {
+	cfg      Config
+	log      *slog.Logger
+	probeSrv *probesink.Server
+
+	mu             gosync.Mutex
+	closed         bool
+	local          *bundle.Local
+	knownOpsDigest []byte
+	knownOpCount   uint64
+	lastVerified   *bundle.Verified
+	activeKeys     map[uint64][bundle.NodeKeySize]byte
+	lastGood       corenode.DesiredNode
+	hasLastGood    bool
+	nextChangeUnix int64
+}
+
+// NewDaemon constructs a node Daemon.
+func NewDaemon(cfg Config) (*Daemon, error) {
+	if cfg.Engine == nil {
+		return nil, errors.New("node: nil ServerEngine")
+	}
+	if cfg.Compiler == nil {
+		return nil, errors.New("node: nil Compiler")
+	}
+	if cfg.Clock == nil {
+		return nil, errors.New("node: nil Clock")
+	}
+	if cfg.Rand == nil {
+		return nil, errors.New("node: nil Rand")
+	}
+	if len(cfg.Authorities) == 0 {
+		return nil, errors.New("node: at least one authority is required")
+	}
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = config.DefaultPollInterval
+	}
+	if cfg.PollJitter < 0 {
+		cfg.PollJitter = 0
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+
+	var ps *probesink.Server
+	if cfg.ProbeSink.Enabled && cfg.ProbeSink.ListenAddr != "" {
+		ps = probesink.NewServer(probesink.NewHandler(cfg.ProbeSink.Paths))
+	}
+	return &Daemon{
+		cfg:        cfg,
+		log:        cfg.Logger,
+		probeSrv:   ps,
+		activeKeys: make(map[uint64][bundle.NodeKeySize]byte),
+	}, nil
+}
+
+// ProbeStats returns aggregate probe-sink counters (zero if probe sink not enabled).
+func (d *Daemon) ProbeStats() probesink.StatsSnapshot {
+	if d.probeSrv == nil {
+		return probesink.StatsSnapshot{}
+	}
+	return d.probeSrv.Handler().Stats()
+}
+
+// LastApplied returns a clone of the last successfully applied DesiredNode.
+func (d *Daemon) LastApplied() (corenode.DesiredNode, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.hasLastGood {
+		return corenode.DesiredNode{}, false
+	}
+	return d.lastGood.Clone(), true
+}
+
+// StartProbeSink starts the probe-sink HTTP listener if configured.
+func (d *Daemon) StartProbeSink() error {
+	if d.probeSrv == nil {
+		return nil
+	}
+	return d.probeSrv.Start(d.cfg.ProbeSink.ListenAddr, d.cfg.OverlayAddr)
+}
+
+// Run starts the probe sink (if configured) and runs the periodic bundle
+// fetch, verification, key-expiry, and engine apply loop until ctx is canceled.
+func (d *Daemon) Run(ctx context.Context) error {
+	if err := d.StartProbeSink(); err != nil {
+		return err
+	}
+	defer func() {
+		if d.probeSrv != nil {
+			_ = d.probeSrv.Close()
+		}
+	}()
+
+	if err := d.SyncOnce(ctx); err != nil {
+		d.log.Warn("initial node sync failed", "err", err)
+	}
+
+	for {
+		delay := d.nextWakeDelay()
+		tickCh := make(chan struct{}, 1)
+		timer := d.cfg.Clock.AfterFunc(delay.Milliseconds(), func() {
+			select {
+			case tickCh <- struct{}{}:
+			default:
+			}
+		})
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-tickCh:
+			if err := d.SyncOnce(ctx); err != nil {
+				d.log.Warn("node sync failed", "err", err)
+			}
+		}
+	}
+}
+
+func (d *Daemon) nextWakeDelay() time.Duration {
+	delay := d.cfg.PollInterval
+	if d.cfg.PollJitter > 0 {
+		span := max(int(d.cfg.PollJitter.Milliseconds())*2, 1)
+		offsetMs := int64(d.cfg.Rand.IntN(span)) - d.cfg.PollJitter.Milliseconds()
+		delay += time.Duration(offsetMs) * time.Millisecond
+		if delay < 10*time.Millisecond {
+			delay = 10 * time.Millisecond
+		}
+	}
+
+	d.mu.Lock()
+	nextUnix := d.nextChangeUnix
+	d.mu.Unlock()
+	if nextUnix > 0 {
+		nowMs := d.cfg.Clock.Now()
+		untilMs := nextUnix*1000 - nowMs
+		if untilMs < 10 {
+			untilMs = 10
+		}
+		if time.Duration(untilMs)*time.Millisecond < delay {
+			delay = time.Duration(untilMs) * time.Millisecond
+		}
+	}
+	return delay
+}
+
+// SyncOnce executes one poll/reconcile pass against authorities and applies any
+// updated bundle or expired key/window transition to the engine.
+func (d *Daemon) SyncOnce(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	d.mu.Lock()
+	closed := d.closed
+	var localCopy *bundle.Local
+	if d.local != nil {
+		cp := *d.local
+		cp.Chain = append([]bundle.Hash(nil), d.local.Chain...)
+		localCopy = &cp
+	}
+	knownOpsDig := bytes.Clone(d.knownOpsDigest)
+	knownOpCount := d.knownOpCount
+	d.mu.Unlock()
+
+	if closed {
+		return corenode.ErrEngineClosed
+	}
+
+	req := &sync.GetBundleRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: bytes.Clone(d.cfg.NetworkID[:]),
+		Audience:  sync.Audience{Kind: sync.AudienceNode, ID: bytes.Clone(d.cfg.NodeID[:])},
+	}
+	if localCopy != nil {
+		req.KnownSeq = localCopy.Seq
+		req.KnownBundleHash = bytes.Clone(localCopy.BundleHash[:])
+		if n := len(localCopy.Chain); n > 0 {
+			h := localCopy.Chain[n-1]
+			req.KnownChainHead = bytes.Clone(h[:])
+		}
+		req.KnownOpsDigest = knownOpsDig
+		req.KnownOpCount = knownOpCount
+	}
+
+	var lastErr error
+	for _, peer := range d.cfg.Authorities {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		resp, err := d.fetchBundle(ctx, peer, req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		switch resp.Status {
+		case sync.BundleStale:
+			lastErr = fmt.Errorf("node: authority %s reported stale", peer.URL)
+			continue
+		case sync.BundleNotModified:
+			return d.recomputeIfDue(ctx)
+		case sync.BundleOK:
+			if err := d.processBundle(ctx, resp); err != nil {
+				lastErr = err
+				continue
+			}
+			return nil
+		default:
+			lastErr = fmt.Errorf("node: unexpected GetBundle status %d", resp.Status)
+		}
+	}
+	// Even if all authorities are unreachable, enforce local K_N[g-1] and window expiry.
+	if err := d.recomputeIfDue(ctx); err != nil {
+		return err
+	}
+	return lastErr
+}
+
+func (d *Daemon) processBundle(ctx context.Context, resp *sync.GetBundleResponse) error {
+	nowMs := d.cfg.Clock.Now()
+	nowHLC := hlc.New(nowMs, 0).Uint64()
+	nowSec := max(int64(0), nowMs/1000)
+
+	d.mu.Lock()
+	var localCopy *bundle.Local
+	if d.local != nil {
+		cp := *d.local
+		cp.Chain = append([]bundle.Hash(nil), d.local.Chain...)
+		localCopy = &cp
+	}
+	d.mu.Unlock()
+
+	rec := bundle.Recipient{
+		NetworkID: d.cfg.NetworkID[:],
+		Kind:      bundle.AudienceNode,
+		ID:        d.cfg.NodeID[:],
+		BoxKey:    d.cfg.BoxKey[:],
+	}
+	ver, err := bundle.Verify(resp.Bundle, rec, localCopy, nowHLC)
+	if err != nil {
+		return fmt.Errorf("node: verify bundle: %w", err)
+	}
+	if ver.Result == bundle.ResultDuplicate {
+		return d.recomputeIfDue(ctx)
+	}
+
+	d.mu.Lock()
+	d.updateKeysLocked(ver, nowSec)
+	keysSnap := d.cloneKeysLocked()
+	d.mu.Unlock()
+
+	res, err := d.cfg.Compiler.CompileNode(ctx, ver, keysSnap, nowSec)
+	zeroKeyMap(keysSnap)
+	if err != nil {
+		return fmt.Errorf("node: compile desired: %w", err)
+	}
+	res.Desired.Canonicalize()
+	if err := res.Desired.Validate(); err != nil {
+		return fmt.Errorf("node: compiled DesiredNode invalid: %w", err)
+	}
+
+	if err := d.applyWithRollback(ctx, res.Desired); err != nil {
+		return err
+	}
+
+	d.mu.Lock()
+	d.local = &bundle.Local{
+		Seq:        ver.Bundle.Seq,
+		BundleHash: ver.BundleHash,
+		Chain:      append([]bundle.Hash(nil), ver.ChainPath...),
+	}
+	d.knownOpsDigest = bytes.Clone(resp.OpsDigest)
+	d.lastVerified = ver
+	d.nextChangeUnix = computeNextChangeUnix(ver.Bundle.NodeSlots, res.NextChangeUnix, nowSec)
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *Daemon) recomputeIfDue(ctx context.Context) error {
+	nowSec := max(int64(0), d.cfg.Clock.Now()/1000)
+
+	d.mu.Lock()
+	ver := d.lastVerified
+	nextUnix := d.nextChangeUnix
+	if ver == nil || nextUnix == 0 || nowSec < nextUnix {
+		d.mu.Unlock()
+		return nil
+	}
+	d.pruneExpiredKeysLocked(ver.Bundle.NodeSlots, nowSec)
+	keysSnap := d.cloneKeysLocked()
+	d.mu.Unlock()
+
+	res, err := d.cfg.Compiler.CompileNode(ctx, ver, keysSnap, nowSec)
+	zeroKeyMap(keysSnap)
+	if err != nil {
+		return fmt.Errorf("node: recompute desired: %w", err)
+	}
+	res.Desired.Canonicalize()
+	if err := res.Desired.Validate(); err != nil {
+		return fmt.Errorf("node: recomputed DesiredNode invalid: %w", err)
+	}
+	if err := d.applyWithRollback(ctx, res.Desired); err != nil {
+		return err
+	}
+
+	d.mu.Lock()
+	d.nextChangeUnix = computeNextChangeUnix(ver.Bundle.NodeSlots, res.NextChangeUnix, nowSec)
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *Daemon) applyWithRollback(ctx context.Context, desired corenode.DesiredNode) error {
+	err := d.cfg.Engine.Apply(ctx, desired)
+	if err == nil {
+		d.mu.Lock()
+		d.lastGood = desired.Clone()
+		d.hasLastGood = true
+		d.mu.Unlock()
+		return nil
+	}
+	if errors.Is(err, corenode.ErrApplyPartial) {
+		d.mu.Lock()
+		hasPrev := d.hasLastGood
+		var prev corenode.DesiredNode
+		if hasPrev {
+			prev = d.lastGood.Clone()
+		}
+		d.mu.Unlock()
+		if hasPrev {
+			if rbErr := d.cfg.Engine.Apply(ctx, prev); rbErr != nil {
+				return fmt.Errorf("%w: rollback to last good failed: %w", err, rbErr)
+			}
+			d.log.Warn("node rolled back engine to last good state after ErrApplyPartial")
+		}
+	}
+	return err
+}
+
+func (d *Daemon) updateKeysLocked(ver *bundle.Verified, nowSec int64) {
+	// Retain only K_N generations present in the newest bundle's NodeKeys (§4.1.1).
+	present := make(map[uint64][bundle.NodeKeySize]byte, len(ver.NodeKeys))
+	for _, nk := range ver.NodeKeys {
+		present[nk.Generation] = nk.Key
+	}
+	for g, k := range d.activeKeys {
+		if _, ok := present[g]; !ok {
+			keys.Zeroize(k[:])
+			delete(d.activeKeys, g)
+		}
+	}
+	for g, k := range present {
+		d.activeKeys[g] = k
+	}
+	d.pruneExpiredKeysLocked(ver.Bundle.NodeSlots, nowSec)
+}
+
+func (d *Daemon) pruneExpiredKeysLocked(ns *bundle.NodeSlots, nowSec int64) {
+	if ns == nil || ns.SecretGen == 0 {
+		return
+	}
+	if nowSec >= 0 && uint64(nowSec) >= ns.GRotatedAt+ns.GGrace { //nolint:gosec // non-negative Unix seconds
+		if k, ok := d.activeKeys[ns.SecretGen-1]; ok {
+			keys.Zeroize(k[:])
+			delete(d.activeKeys, ns.SecretGen-1)
+		}
+	}
+}
+
+func (d *Daemon) cloneKeysLocked() map[uint64][bundle.NodeKeySize]byte {
+	out := make(map[uint64][bundle.NodeKeySize]byte, len(d.activeKeys))
+	for g, k := range d.activeKeys {
+		out[g] = k
+	}
+	return out
+}
+
+func zeroKeyMap(m map[uint64][bundle.NodeKeySize]byte) {
+	for g, k := range m {
+		keys.Zeroize(k[:])
+		delete(m, g)
+	}
+}
+
+func computeNextChangeUnix(ns *bundle.NodeSlots, compilerNext, nowSec int64) int64 {
+	best := compilerNext
+	if ns != nil && ns.SecretGen >= 1 && ns.GGrace > 0 {
+		exp := int64(ns.GRotatedAt + ns.GGrace) //nolint:gosec // Unix seconds fit int64
+		if exp > nowSec && (best == 0 || exp < best) {
+			best = exp
+		}
+	}
+	return best
+}
+
+func (d *Daemon) fetchBundle(ctx context.Context, peer config.AuthorityPeer, req *sync.GetBundleRequest) (*sync.GetBundleResponse, error) {
+	raw, err := req.Encode()
+	if err != nil {
+		return nil, err
+	}
+	cert, err := keys.Ed25519LeafCert(d.cfg.SignKey, d.cfg.Rand, time.UnixMilli(d.cfg.Clock.Now()))
+	if err != nil {
+		return nil, err
+	}
+	tr := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			Certificates:       []tls.Certificate{cert},
+			InsecureSkipVerify: true, //nolint:gosec // verified in VerifyConnection via Ed25519 SPKI
+			VerifyConnection: func(cs tls.ConnectionState) error {
+				return verifyAuthorityConn(cs, peer)
+			},
+		},
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 30 * time.Second}
+
+	endpoint := strings.TrimRight(peer.URL, "/") + sync.PathGetBundle
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/cbor")
+	httpReq.Header.Set("Accept", "application/cbor")
+
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, sync.MaxGetBundleResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > sync.MaxGetBundleResponseBytes {
+		return nil, sync.ErrPayloadTooLarge
+	}
+	if resp.StatusCode != http.StatusOK {
+		if er, derr := sync.DecodeErrorResponse(body); derr == nil {
+			return nil, &sync.Error{Code: er.Code, Detail: er.Detail, HTTPStatus: resp.StatusCode}
+		}
+		return nil, fmt.Errorf("node: authority HTTP %d", resp.StatusCode)
+	}
+	return sync.DecodeGetBundleResponse(body)
+}
+
+func verifyAuthorityConn(cs tls.ConnectionState, peer config.AuthorityPeer) error {
+	if cs.Version != tls.VersionTLS13 || len(cs.PeerCertificates) == 0 {
+		return errors.New("node: authority must use TLS 1.3 with leaf certificate")
+	}
+	edPub, ok := cs.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
+	if !ok || len(edPub) != ed25519.PublicKeySize {
+		return errors.New("node: authority cert is not Ed25519")
+	}
+	if peer.SignKey != "" {
+		want, err := hex.DecodeString(peer.SignKey)
+		if err != nil || !bytes.Equal(want, edPub) {
+			return errors.New("node: authority sign_key mismatch")
+		}
+		return nil
+	}
+	if peer.NodeID != "" {
+		nid, err := creds.NodeID(edPub)
+		if err != nil {
+			return err
+		}
+		if hex.EncodeToString(nid) != peer.NodeID {
+			return errors.New("node: authority node_id mismatch")
+		}
+		return nil
+	}
+	return nil
+}
+
+// Close zeroizes held node keys, stops the probe sink, and closes the engine.
+func (d *Daemon) Close() error {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil
+	}
+	d.closed = true
+	zeroKeyMap(d.activeKeys)
+	keys.Zeroize(d.cfg.BoxKey[:])
+	d.mu.Unlock()
+
+	var err error
+	if d.probeSrv != nil {
+		err = d.probeSrv.Close()
+	}
+	if eErr := d.cfg.Engine.Close(); err == nil {
+		err = eErr
+	}
+	return err
+}
