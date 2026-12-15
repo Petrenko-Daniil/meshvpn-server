@@ -1,0 +1,482 @@
+// Package config parses and validates the meshd daemon configuration.
+package config
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/netip"
+	"net/url"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"meshvpn.local/core/chain"
+	"meshvpn.local/core/node"
+)
+
+// Role names supported by meshd.
+const (
+	RoleNode      = "node"
+	RoleAuthority = "authority"
+)
+
+// Default timings from spec/proto/authority/README.md §4.4, §6.1, §7.1.
+const (
+	DefaultSyncInterval   = 10 * time.Second
+	DefaultRequestTimeout = 15 * time.Second
+	DefaultSyncOpsTimeout = 30 * time.Second
+	DefaultBundleTTL      = 24 * time.Hour
+	DefaultPollInterval   = 30 * time.Second
+	DefaultPollJitter     = 5 * time.Second
+)
+
+// Duration wraps time.Duration for JSON marshaling/unmarshaling as a Go duration
+// string (e.g. "10s") or integer milliseconds.
+type Duration time.Duration
+
+// Duration returns the underlying time.Duration.
+func (d Duration) Duration() time.Duration { return time.Duration(d) }
+
+// MarshalJSON implements json.Marshaler.
+func (d Duration) MarshalJSON() ([]byte, error) {
+	return json.Marshal(time.Duration(d).String())
+}
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (d *Duration) UnmarshalJSON(b []byte) error {
+	if len(b) == 0 {
+		return errors.New("empty duration")
+	}
+	if b[0] == '"' {
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+		if s == "" {
+			*d = 0
+			return nil
+		}
+		parsed, err := time.ParseDuration(s)
+		if err != nil {
+			return err
+		}
+		*d = Duration(parsed)
+		return nil
+	}
+	var ms int64
+	if err := json.Unmarshal(b, &ms); err != nil {
+		return err
+	}
+	*d = Duration(time.Duration(ms) * time.Millisecond)
+	return nil
+}
+
+// Config configures a meshd process.
+type Config struct {
+	Roles     []string         `json:"roles"`
+	NetworkID string           `json:"network_id"`
+	KeyDir    string           `json:"key_dir"`
+	DataDir   string           `json:"data_dir,omitempty"`
+	LogLevel  string           `json:"log_level,omitempty"`
+	Authority *AuthorityConfig `json:"authority,omitempty"`
+	Node      *NodeConfig      `json:"node,omitempty"`
+}
+
+// AuthorityConfig configures the authority role.
+type AuthorityConfig struct {
+	ListenAddr          string            `json:"listen_addr"`
+	PublicSubListenAddr string            `json:"public_sub_listen_addr,omitempty"`
+	TLSCertPath         string            `json:"tls_cert_path,omitempty"`
+	TLSKeyPath          string            `json:"tls_key_path,omitempty"`
+	Peers               []AuthorityPeer   `json:"peers,omitempty"`
+	SyncInterval        Duration          `json:"sync_interval,omitempty"`
+	RequestTimeout      Duration          `json:"request_timeout,omitempty"`
+	SyncOpsTimeout      Duration          `json:"sync_ops_timeout,omitempty"`
+	BundleTTL           Duration          `json:"bundle_ttl,omitempty"`
+	SecretGen           uint64            `json:"secret_gen,omitempty"`
+	Secrets             *AuthoritySecrets `json:"secrets,omitempty"`
+}
+
+// AuthoritySecrets holds authority secret keys (hex-encoded 32-byte values)
+// or paths to files containing them. Redacted in logs/strings.
+type AuthoritySecrets struct {
+	CredSecretHex     string `json:"cred_secret_hex,omitempty"`
+	PseudoSecretHex   string `json:"pseudo_secret_hex,omitempty"`
+	SubSecretHex      string `json:"sub_secret_hex,omitempty"`
+	PrevSubSecretHex  string `json:"prev_sub_secret_hex,omitempty"`
+	GRotatedAtUnixSec uint64 `json:"g_rotated_at_unix,omitempty"`
+	GGraceSec         uint64 `json:"g_grace_sec,omitempty"`
+}
+
+// String redacts all secret material.
+func (s AuthoritySecrets) String() string { return "AuthoritySecrets{[redacted]}" }
+
+// GoString redacts all secret material.
+func (s AuthoritySecrets) GoString() string { return s.String() }
+
+// LogValue redacts all secret material for slog.
+func (s AuthoritySecrets) LogValue() slog.Value {
+	return slog.StringValue("[redacted]")
+}
+
+// AuthorityPeer identifies a peer or upstream authority endpoint.
+type AuthorityPeer struct {
+	NodeID  string `json:"node_id,omitempty"`
+	URL     string `json:"url"`
+	SignKey string `json:"sign_key,omitempty"`
+}
+
+// NodeConfig configures the node role.
+type NodeConfig struct {
+	IsEntry      bool            `json:"is_entry,omitempty"`
+	OverlayAddr  string          `json:"overlay_addr,omitempty"`
+	Authorities  []AuthorityPeer `json:"authorities"`
+	PollInterval Duration        `json:"poll_interval,omitempty"`
+	PollJitter   Duration        `json:"poll_jitter,omitempty"`
+	LogLevel     string          `json:"log_level,omitempty"`
+	ProbeSink    ProbeSinkConfig `json:"probe_sink,omitempty"`
+}
+
+// ProbeSinkConfig configures the node's probe-sink HTTP endpoint.
+type ProbeSinkConfig struct {
+	Enabled    bool     `json:"enabled"`
+	ListenAddr string   `json:"listen_addr,omitempty"`
+	Port       uint16   `json:"port,omitempty"`
+	Addrs      []string `json:"addrs,omitempty"`
+	Paths      []string `json:"paths,omitempty"`
+}
+
+// Load reads, parses, applies defaults, and validates a JSON config file.
+func Load(path string) (*Config, error) {
+	raw, err := os.ReadFile(path) //nolint:gosec // operator-supplied config path
+	if err != nil {
+		return nil, fmt.Errorf("config: read %s: %w", path, err)
+	}
+	return Parse(raw)
+}
+
+// Parse unmarshals JSON config bytes, applies defaults, and validates.
+func Parse(raw []byte) (*Config, error) {
+	var cfg Config
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		return nil, fmt.Errorf("config: parse json: %w", err)
+	}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+// ApplyDefaults fills unset optional defaults without overwriting explicit values.
+func (c *Config) ApplyDefaults() {
+	if c.LogLevel == "" {
+		c.LogLevel = "info"
+	}
+	if c.Authority != nil {
+		if c.Authority.SyncInterval == 0 {
+			c.Authority.SyncInterval = Duration(DefaultSyncInterval)
+		}
+		if c.Authority.RequestTimeout == 0 {
+			c.Authority.RequestTimeout = Duration(DefaultRequestTimeout)
+		}
+		if c.Authority.SyncOpsTimeout == 0 {
+			c.Authority.SyncOpsTimeout = Duration(DefaultSyncOpsTimeout)
+		}
+		if c.Authority.BundleTTL == 0 {
+			c.Authority.BundleTTL = Duration(DefaultBundleTTL)
+		}
+	}
+	if c.Node != nil {
+		if c.Node.PollInterval == 0 {
+			c.Node.PollInterval = Duration(DefaultPollInterval)
+		}
+		if c.Node.PollJitter == 0 {
+			c.Node.PollJitter = Duration(DefaultPollJitter)
+			if c.Node.PollInterval.Duration() < DefaultPollJitter {
+				c.Node.PollJitter = c.Node.PollInterval / 2
+			}
+		}
+		if c.Node.LogLevel == "" {
+			c.Node.LogLevel = "warn"
+		}
+	}
+}
+
+// HasRole reports whether role is enabled in c.Roles.
+func (c *Config) HasRole(role string) bool {
+	return slices.Contains(c.Roles, role)
+}
+
+// NetworkIDHash decodes c.NetworkID into a 32-byte chain.Hash.
+func (c *Config) NetworkIDHash() (chain.Hash, error) {
+	return parseHash32(c.NetworkID)
+}
+
+// Validate checks every structural, role, placement, and cryptographic format
+// invariant on c.
+func (c *Config) Validate() error {
+	if len(c.Roles) == 0 {
+		return errors.New("config: roles must include at least one of \"node\" or \"authority\"")
+	}
+	seenRoles := make(map[string]struct{}, len(c.Roles))
+	for _, r := range c.Roles {
+		switch r {
+		case RoleNode, RoleAuthority:
+		default:
+			return fmt.Errorf("config: unknown role %q", r)
+		}
+		if _, dup := seenRoles[r]; dup {
+			return fmt.Errorf("config: duplicate role %q", r)
+		}
+		seenRoles[r] = struct{}{}
+	}
+	if _, err := parseHash32(c.NetworkID); err != nil {
+		return fmt.Errorf("config: network_id: %w", err)
+	}
+	if strings.TrimSpace(c.KeyDir) == "" {
+		return errors.New("config: key_dir is required")
+	}
+	switch strings.ToLower(c.LogLevel) {
+	case "debug", "info", "warn", "error":
+	default:
+		return fmt.Errorf("config: unknown log_level %q", c.LogLevel)
+	}
+
+	if c.HasRole(RoleAuthority) {
+		if c.Authority == nil {
+			return errors.New("config: authority section is required when role \"authority\" is enabled")
+		}
+		if err := c.Authority.validate(); err != nil {
+			return err
+		}
+	}
+	if c.HasRole(RoleNode) {
+		if c.Node == nil {
+			return errors.New("config: node section is required when role \"node\" is enabled")
+		}
+		if err := c.Node.validate(); err != nil {
+			return err
+		}
+	}
+
+	// ADR-0031 §2.5: an authority co-located on a public entry node MUST bind
+	// its control-plane listener only to loopback or the node's overlay address,
+	// and MUST NOT expose a public subscription listener.
+	if c.HasRole(RoleAuthority) && c.HasRole(RoleNode) && c.Node.IsEntry {
+		host, _, err := net.SplitHostPort(c.Authority.ListenAddr)
+		if err != nil {
+			return fmt.Errorf("config: authority.listen_addr: %w", err)
+		}
+		if !isLoopbackOrOverlay(host, c.Node.OverlayAddr) {
+			return fmt.Errorf("config: authority on an entry node must bind listen_addr to loopback or overlay_addr, got %q", host)
+		}
+		if c.Authority.PublicSubListenAddr != "" {
+			return errors.New("config: authority on an entry node must not configure public_sub_listen_addr (ADR-0031 §2.5)")
+		}
+	}
+	return nil
+}
+
+func (a *AuthorityConfig) validate() error {
+	if _, _, err := validateHostPort(a.ListenAddr); err != nil {
+		return fmt.Errorf("config: authority.listen_addr: %w", err)
+	}
+	if a.PublicSubListenAddr != "" {
+		if _, _, err := validateHostPort(a.PublicSubListenAddr); err != nil {
+			return fmt.Errorf("config: authority.public_sub_listen_addr: %w", err)
+		}
+		if a.PublicSubListenAddr == a.ListenAddr {
+			return errors.New("config: authority.public_sub_listen_addr must differ from listen_addr")
+		}
+	}
+	if (a.TLSCertPath != "") != (a.TLSKeyPath != "") {
+		return errors.New("config: authority.tls_cert_path and tls_key_path must both be set or both empty")
+	}
+	if a.SyncInterval.Duration() <= 0 {
+		return errors.New("config: authority.sync_interval must be > 0")
+	}
+	if a.RequestTimeout.Duration() <= 0 {
+		return errors.New("config: authority.request_timeout must be > 0")
+	}
+	if a.SyncOpsTimeout.Duration() <= 0 {
+		return errors.New("config: authority.sync_ops_timeout must be > 0")
+	}
+	if a.BundleTTL.Duration() <= 0 {
+		return errors.New("config: authority.bundle_ttl must be > 0")
+	}
+	if a.SecretGen > 1<<63-1 {
+		return errors.New("config: authority.secret_gen exceeds 2^63-1")
+	}
+	if a.Secrets != nil {
+		if err := a.Secrets.validate(); err != nil {
+			return err
+		}
+	}
+	for i, p := range a.Peers {
+		if err := p.validate(); err != nil {
+			return fmt.Errorf("config: authority.peers[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
+func (s *AuthoritySecrets) validate() error {
+	for name, val := range map[string]string{
+		"cred_secret_hex":     s.CredSecretHex,
+		"pseudo_secret_hex":   s.PseudoSecretHex,
+		"sub_secret_hex":      s.SubSecretHex,
+		"prev_sub_secret_hex": s.PrevSubSecretHex,
+	} {
+		if val == "" {
+			continue
+		}
+		if _, err := parseHash32(val); err != nil {
+			return fmt.Errorf("config: authority.secrets.%s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func (n *NodeConfig) validate() error {
+	if n.OverlayAddr != "" {
+		addr, err := netip.ParseAddr(n.OverlayAddr)
+		if err != nil || addr.Is4In6() || addr.Zone() != "" {
+			return fmt.Errorf("config: node.overlay_addr %q is invalid", n.OverlayAddr)
+		}
+	}
+	if len(n.Authorities) == 0 {
+		return errors.New("config: node.authorities must list at least one authority")
+	}
+	for i, a := range n.Authorities {
+		if err := a.validate(); err != nil {
+			return fmt.Errorf("config: node.authorities[%d]: %w", i, err)
+		}
+	}
+	if n.PollInterval.Duration() <= 0 {
+		return errors.New("config: node.poll_interval must be > 0")
+	}
+	if n.PollJitter.Duration() < 0 || n.PollJitter.Duration() > n.PollInterval.Duration() {
+		return errors.New("config: node.poll_jitter must be in [0, poll_interval]")
+	}
+	switch strings.ToLower(n.LogLevel) {
+	case "trace", "debug", "info", "warn", "error", "fatal", "panic":
+	default:
+		return fmt.Errorf("config: node.log_level %q is invalid", n.LogLevel)
+	}
+	return n.ProbeSink.validate(n.OverlayAddr)
+}
+
+func (p *ProbeSinkConfig) validate(overlayAddr string) error {
+	if !p.Enabled {
+		if p.ListenAddr != "" || p.Port != 0 || len(p.Addrs) != 0 || len(p.Paths) != 0 {
+			return errors.New("config: disabled probe_sink must have no settings")
+		}
+		return nil
+	}
+	if p.ListenAddr != "" {
+		host, port, err := validateHostPort(p.ListenAddr)
+		if err != nil {
+			return fmt.Errorf("config: node.probe_sink.listen_addr: %w", err)
+		}
+		if !isLoopbackOrOverlay(host, overlayAddr) {
+			return fmt.Errorf("config: probe_sink.listen_addr %q must be loopback or overlay_addr", host)
+		}
+		if p.Port != 0 && p.Port != port {
+			return fmt.Errorf("config: probe_sink.port (%d) does not match listen_addr port (%d)", p.Port, port)
+		}
+	} else if p.Port == 0 {
+		return errors.New("config: node.probe_sink.port or listen_addr must be set when enabled")
+	}
+	for _, a := range p.Addrs {
+		addr, err := netip.ParseAddr(a)
+		if err != nil || addr.Is4In6() || addr.Zone() != "" {
+			return fmt.Errorf("config: probe_sink.addrs: invalid IP %q", a)
+		}
+		if !addr.IsLoopback() && a != overlayAddr {
+			return fmt.Errorf("config: probe_sink.addrs: %q must be loopback or overlay_addr", a)
+		}
+	}
+	allowed := node.DefaultProbePaths()
+	for _, path := range p.Paths {
+		if !slices.Contains(allowed, path) {
+			return fmt.Errorf("config: probe_sink.paths: unknown path %q", path)
+		}
+	}
+	return nil
+}
+
+func (p *AuthorityPeer) validate() error {
+	if p.NodeID != "" {
+		if _, err := parseHash32(p.NodeID); err != nil {
+			return fmt.Errorf("node_id: %w", err)
+		}
+	}
+	if p.SignKey != "" {
+		if _, err := parseHash32(p.SignKey); err != nil {
+			return fmt.Errorf("sign_key: %w", err)
+		}
+	}
+	u, err := url.Parse(p.URL)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return fmt.Errorf("url %q must be a valid https:// URL", p.URL)
+	}
+	return nil
+}
+
+func parseHash32(s string) (chain.Hash, error) {
+	var h chain.Hash
+	if len(s) != 64 {
+		return h, errors.New("must be 64 lowercase hex characters")
+	}
+	for i := range s {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return h, errors.New("must be lowercase hex")
+		}
+	}
+	if _, err := hex.Decode(h[:], []byte(s)); err != nil {
+		return h, err
+	}
+	return h, nil
+}
+
+func validateHostPort(hp string) (string, uint16, error) {
+	host, portStr, err := net.SplitHostPort(hp)
+	if err != nil {
+		return "", 0, err
+	}
+	p, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || p == 0 {
+		return "", 0, fmt.Errorf("invalid port %q", portStr)
+	}
+	return host, uint16(p), nil
+}
+
+func isLoopbackOrOverlay(host, overlayAddr string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	if addr.IsLoopback() {
+		return true
+	}
+	if overlayAddr != "" {
+		ov, err := netip.ParseAddr(overlayAddr)
+		if err == nil && addr == ov {
+			return true
+		}
+	}
+	return false
+}
