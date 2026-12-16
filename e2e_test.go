@@ -235,8 +235,7 @@ func TestEndToEndMeshctlAuthorityNodeMeshbox(t *testing.T) {
 		"--id", "reality-e2e",
 		"--protocol", "vless",
 		"--param", "security=reality",
-		"--param", "sni=www.example.com",
-		"--param", "short_id=hex:0102")
+		"--param", "sni=www.example.com")
 	var profResp struct {
 		Status string `json:"status"`
 	}

@@ -123,7 +123,7 @@ This runs:
 7. `meshctl authority secrets export --out ./authority-secrets.json` (derives `cred_secret`, `pseudo_secret`, and `sub_secret` into a `0600` JSON file without printing secrets)
 8. `meshctl bundle export` (when `--device-box-key` is supplied; manual devices use `meshctl sub export`)
 
-*(Before running `bootstrap-admin.sh`, also add your transport profiles with `meshctl --offline profile add`, e.g. `--id reality --protocol vless --param security=reality --param sni=www.example.com --param short_id=hex:0102`, so exported bundles/subscriptions include them.)*
+*(Before running `bootstrap-admin.sh`, also add your transport profiles with `meshctl --offline profile add`, e.g. `--id reality --protocol vless --param security=reality --param sni=www.example.com`, so exported bundles/subscriptions include them. `profile add` accepts only the parameter keys of `spec/bundle/README.md` §4.2.2 for the protocol; values that belong to the node are set with `meshctl node add` instead: Reality short ids with `--reality-short-id`, and AmneziaWG obfuscation (`jc`, `jmin`, `jmax`, `s1`, `s2`, `h1`..`h4`) with `--awg-obfs key=value`, because `meshd` reads them from the node record only.)*
 
 ---
 
