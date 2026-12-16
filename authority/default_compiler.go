@@ -23,6 +23,20 @@ import (
 // core/compile and core/bundle from materialized authority state.
 type DefaultCompiler struct {
 	Rand io.Reader
+	// Overlay supplies the entry→exit chains issued as two-hop candidate
+	// paths in device views (compile.ChainPaths); nil issues none.
+	Overlay *compile.Overlay
+}
+
+// viewInput is defaultViewInput plus the chain paths of st.
+func (c *DefaultCompiler) viewInput(st *compile.State, variant bundle.Variant) (compile.ViewInput, error) {
+	in := defaultViewInput(variant)
+	paths, err := compile.ChainPaths(st, c.Overlay)
+	if err != nil {
+		return in, fmt.Errorf("authority: chain paths: %w", err)
+	}
+	in.Paths = paths
+	return in, nil
 }
 
 // CompileBundle builds an unsigned NetworkBundle for a node or device audience.
@@ -176,7 +190,11 @@ func (c *DefaultCompiler) compileDeviceBundle(req BundleRequest) (*bundle.Networ
 		return nil, fmt.Errorf("authority: compile state: %w", err)
 	}
 	nowUnixSec := hlc.FromUint64(req.NowHLC).Physical() / 1000
-	view, dc, err := compile.DeviceBundle(st, issuerSecretsFromSnapshot(req.Secrets), devID, defaultViewInput(bundle.VariantLogical), nowUnixSec)
+	vin, err := c.viewInput(st, bundle.VariantLogical)
+	if err != nil {
+		return nil, err
+	}
+	view, dc, err := compile.DeviceBundle(st, issuerSecretsFromSnapshot(req.Secrets), devID, vin, nowUnixSec)
 	if err != nil {
 		return nil, fmt.Errorf("authority: compile device bundle: %w", err)
 	}
@@ -234,7 +252,11 @@ func (c *DefaultCompiler) CompileSubscription(_ context.Context, req Subscriptio
 		}
 	}
 	nowUnixSec := hlc.FromUint64(req.NowHLC).Physical() / 1000
-	view, dc, err := compile.DeviceBundle(st, issuerSecretsFromSnapshot(req.Secrets), devID, defaultViewInput(bundle.VariantLogical), nowUnixSec)
+	vin, err := c.viewInput(st, bundle.VariantLogical)
+	if err != nil {
+		return nil, "", err
+	}
+	view, dc, err := compile.DeviceBundle(st, issuerSecretsFromSnapshot(req.Secrets), devID, vin, nowUnixSec)
 	if err != nil {
 		return nil, "", fmt.Errorf("authority: compile subscription bundle: %w", err)
 	}
