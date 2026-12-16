@@ -20,12 +20,12 @@ import (
 	"testing"
 	"time"
 
-	"meshvpn.local/core/extsub/importer"
+	"meshvpn.local/core/extsub/parse"
 )
 
 // Share links are assembled from scheme + sep + body so static fixtures do not
 // look like real share links to the secret scanner (same convention as
-// core/extsub/importer tests).
+// core/extsub/parse tests).
 const sep = "://"
 
 const (
@@ -140,8 +140,8 @@ func TestFetchTLSServerAndMetadata(t *testing.T) {
 	if slices.Contains(snap.Warnings, WarningInsecureTransport) {
 		t.Errorf("Warnings unexpectedly contains %s: %v", WarningInsecureTransport, snap.Warnings)
 	}
-	if snap.Format != importer.FormatBase64URIList {
-		t.Errorf("Format = %q, want %q", snap.Format, importer.FormatBase64URIList)
+	if snap.Format != parse.FormatBase64URIList {
+		t.Errorf("Format = %q, want %q", snap.Format, parse.FormatBase64URIList)
 	}
 	if len(snap.Endpoints) != 2 {
 		t.Fatalf("len(Endpoints) = %d, want 2", len(snap.Endpoints))
@@ -753,14 +753,14 @@ func TestUserAgentPresets(t *testing.T) {
 	cases := []struct {
 		spec       string
 		wantUA     string
-		wantFormat importer.Format
+		wantFormat parse.Format
 	}{
-		{"", DefaultUserAgent, importer.FormatURIList},
-		{PresetV2RayN, UserAgentV2RayN, importer.FormatURIList},
-		{PresetThrone, UserAgentThrone, importer.FormatURIList},
-		{PresetSingBox, UserAgentSingBox, importer.FormatSingBox},
-		{PresetClashVerge, UserAgentClashVerge, importer.FormatURIList},
-		{"CustomClient/9.9", "CustomClient/9.9", importer.FormatURIList},
+		{"", DefaultUserAgent, parse.FormatURIList},
+		{PresetV2RayN, UserAgentV2RayN, parse.FormatURIList},
+		{PresetThrone, UserAgentThrone, parse.FormatURIList},
+		{PresetSingBox, UserAgentSingBox, parse.FormatSingBoxJSON},
+		{PresetClashVerge, UserAgentClashVerge, parse.FormatURIList},
+		{"CustomClient/9.9", "CustomClient/9.9", parse.FormatURIList},
 	}
 
 	for _, tc := range cases {

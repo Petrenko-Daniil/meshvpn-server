@@ -13,13 +13,13 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
 	"time"
 
-	"meshvpn.local/core/extsub/importer"
+	"meshvpn.local/core/extsub"
+	"meshvpn.local/core/extsub/parse"
 )
 
 // RawResponse is the HTTP layer result of [Raw]: a bounded, decoded body
@@ -194,7 +194,7 @@ func Raw(ctx context.Context, rawURL string, opts Options) (RawResponse, error) 
 
 // Fetch downloads a subscription from rawURL under opts, enforces SSRF,
 // redirect, timeout, and size limits, parses provider metadata headers, and
-// parses the response body through core/extsub/importer.Parse.
+// parses the response body through core/extsub/parse.Parse.
 //
 // If conditional headers (IfNoneMatch / IfModifiedSince) are set and the
 // server responds with 304 Not Modified, Fetch returns a partial Snapshot
@@ -220,29 +220,23 @@ func Fetch(ctx context.Context, rawURL string, opts Options) (Snapshot, error) {
 	}
 	meta := raw.Metadata
 
-	parseOpts := buildImporterOptions(opts, meta.ContentType, opts.maxRawBytes(), opts.maxDecodedBytes(), raw.WasCompressed)
-	parsed, err := importer.Parse(raw.Body, parseOpts)
+	parsed, err := parse.Parse(raw.Body, buildParseOptions(opts, opts.maxDecodedBytes()))
 	if err != nil {
 		logFetchError(opts.Logger, rawURL, err)
 		return Snapshot{}, wrapRedacted("parse", rawURL, err)
 	}
-
-	hasInsecureTLS := false
-	for _, ep := range parsed.Endpoints {
-		if ep.Security.Insecure {
-			hasInsecureTLS = true
-			break
-		}
-	}
+	endpoints := parse.ExternalEndpoints(parsed)
+	hasInsecureTLS := parsed.Warnings&parse.WarnInsecureTLS != 0
 
 	snap := Snapshot{
 		Format:            parsed.Format,
-		Endpoints:         parsed.Endpoints,
-		Rejected:          parsed.Rejected,
+		Endpoints:         endpoints,
+		Rejected:          parsed.Errors,
+		Unsupported:       len(parsed.Unsupported),
 		Truncated:         parsed.Truncated,
 		Metadata:          meta,
 		FetchedAt:         raw.FetchedAt,
-		ContentHash:       computeContentHash(parsed.Format, parsed.Endpoints),
+		ContentHash:       computeContentHash(parsed.Format, endpoints),
 		RawHash:           raw.RawHash,
 		InsecureTransport: raw.InsecureTransport,
 		Warnings:          buildWarnings(raw.InsecureTransport, parsed.Truncated > 0, hasInsecureTLS, meta.UserInfo.Malformed),
@@ -362,35 +356,18 @@ func decodeContentEncoding(encoding string, raw []byte, maxDecoded int) ([]byte,
 	}
 }
 
-func buildImporterOptions(
-	opts Options,
-	contentType string,
-	maxRaw int,
-	maxDecoded int,
-	wasCompressed bool,
-) importer.Options {
-	imp := opts.ImporterOptions
-	if imp.ContentType == "" {
-		imp.ContentType = contentType
+func buildParseOptions(opts Options, maxDecoded int) parse.Options {
+	po := opts.ParseOptions
+	if po.Limits.MaxBodyBytes <= 0 {
+		po.Limits.MaxBodyBytes = maxDecoded
 	}
-	if wasCompressed {
-		// Wire size was already capped at maxRaw and gunzipped size at maxDecoded.
-		if imp.MaxRawBytes <= 0 || imp.MaxRawBytes < maxDecoded {
-			imp.MaxRawBytes = maxDecoded
-		}
-	} else if imp.MaxRawBytes <= 0 {
-		imp.MaxRawBytes = maxRaw
-	}
-	if imp.MaxDecodedBytes <= 0 {
-		imp.MaxDecodedBytes = maxDecoded
+	if po.Limits.MaxDecodedBytes <= 0 {
+		po.Limits.MaxDecodedBytes = maxDecoded
 	}
 	if len(opts.ForbiddenPrefixes) > 0 {
-		merged := make([]netip.Prefix, 0, len(imp.ForbiddenPrefixes)+len(opts.ForbiddenPrefixes))
-		merged = append(merged, imp.ForbiddenPrefixes...)
-		merged = append(merged, opts.ForbiddenPrefixes...)
-		imp.ForbiddenPrefixes = merged
+		po.ForbiddenPrefixes = append(slices.Clip(po.ForbiddenPrefixes), opts.ForbiddenPrefixes...)
 	}
-	return imp
+	return po
 }
 
 func buildWarnings(insecureTransport, truncated, insecureTLS, malformedUserInfo bool) []string {
@@ -421,95 +398,58 @@ func logFetchError(logger *slog.Logger, rawURL string, err error) {
 }
 
 // computeContentHash computes a deterministic SHA-256 digest over the
-// normalized endpoint slice (already deduplicated and sorted by Ref ascending
-// by importer.Parse) plus format, using length-prefixed encoding.
+// snapshot endpoints (sorted by Ref, one per Ref) plus format, using
+// length-prefixed encoding.
 //
 // Because it hashes normalized endpoints rather than raw response bytes,
 // inconsequential server-side differences (reordered lines, timestamp comments,
 // whitespace, base64 padding) do not cause spurious change notifications, while
 // any endpoint addition, removal, rename, or parameter change alters the hash.
-func computeContentHash(format importer.Format, endpoints []importer.Endpoint) [32]byte {
+func computeContentHash(format parse.Format, endpoints []extsub.ExternalEndpoint) [32]byte {
 	h := sha256.New()
-	writeLPString(h, "meshvpn-extsub-snapshot-v1")
+	writeLPString(h, "meshvpn-extsub-snapshot-v2")
 	writeLPString(h, string(format))
 	writeUint64(h, uint64(len(endpoints)))
-
 	for _, ep := range endpoints {
-		writeLPBytes(h, ep.Ref[:])
-		writeLPString(h, ep.Name)
-		writeLPString(h, string(ep.Protocol))
-		writeLPString(h, ep.Server)
+		writeLPBytes(h, ep.Ref)
+		writeLPString(h, ep.Label)
+		writeLPString(h, ep.Protocol)
+		writeLPString(h, ep.Host)
 		writeUint64(h, uint64(ep.Port))
-
-		// Credentials
-		writeLPString(h, ep.Credentials.UUID)
-		writeLPString(h, ep.Credentials.Password)
-		writeLPString(h, ep.Credentials.Username)
-		writeLPString(h, ep.Credentials.Method)
-		writeLPString(h, ep.Credentials.PrivateKey)
-		writeLPString(h, ep.Credentials.PublicKey)
-		writeLPString(h, ep.Credentials.PresharedKey)
-
-		// Transport
-		writeLPString(h, ep.Transport.Type)
-		writeLPString(h, ep.Transport.Host)
-		writeLPString(h, ep.Transport.Path)
-		writeLPString(h, ep.Transport.ServiceName)
-		writeLPString(h, ep.Transport.Mode)
-		writeLPString(h, ep.Transport.HeaderType)
-		writeLPStringMap(h, ep.Transport.Headers)
-		writeLPString(h, ep.Transport.Flow)
-		writeLPString(h, ep.Transport.Encryption)
-		writeLPString(h, ep.Transport.Obfs)
-		writeLPString(h, ep.Transport.ObfsPass)
-		writeLPString(h, ep.Transport.Ports)
-		writeUint64(h, uint64(ep.Transport.UpMbps))
-		writeUint64(h, uint64(ep.Transport.DownMbps))
-		writeLPString(h, ep.Transport.Congestion)
-		writeLPString(h, ep.Transport.UDPRelay)
-		writeBool(h, ep.Transport.ZeroRTT)
-
-		// Security
-		writeLPString(h, ep.Security.Type)
-		writeLPString(h, ep.Security.SNI)
-		writeLPStringSlice(h, ep.Security.ALPN)
-		writeLPString(h, ep.Security.Fingerprint)
-		writeLPString(h, ep.Security.PublicKey)
-		writeLPString(h, ep.Security.ShortID)
-		writeLPString(h, ep.Security.SpiderX)
-		writeLPString(h, ep.Security.PinSHA256)
-		writeLPStringSlice(h, ep.Security.SPKISHA256)
-		writeBool(h, ep.Security.Insecure)
-
-		// WireGuard / AWG
-		writeBool(h, ep.WireGuard != nil)
-		if ep.WireGuard != nil {
-			wg := ep.WireGuard
-			writeUint64(h, uint64(len(wg.Addresses)))
-			for _, p := range wg.Addresses {
-				writeLPString(h, p.String())
-			}
-			writeUint64(h, uint64(wg.MTU))
-			writeBool(h, wg.HasReserved)
-			writeLPBytes(h, wg.Reserved[:])
-			writeUint64(h, uint64(wg.PersistentKeepalive))
-			writeBool(h, wg.HasAWG)
-			writeUint64(h, uint64(wg.Jc))
-			writeUint64(h, uint64(wg.Jmin))
-			writeUint64(h, uint64(wg.Jmax))
-			writeUint64(h, uint64(wg.S1))
-			writeUint64(h, uint64(wg.S2))
-			writeUint64(h, uint64(wg.H1))
-			writeUint64(h, uint64(wg.H2))
-			writeUint64(h, uint64(wg.H3))
-			writeUint64(h, uint64(wg.H4))
-			writeLPStringMap(h, wg.RawAWGParams)
-		}
+		writeScalarMap(h, ep.Transport)
+		writeScalarMap(h, ep.Creds)
 	}
-
 	var out [32]byte
 	h.Sum(out[:0])
 	return out
+}
+
+func writeScalarMap(w io.Writer, m map[string]extsub.Scalar) {
+	writeUint64(w, uint64(len(m)))
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		writeLPString(w, k)
+		switch v := m[k].Value().(type) {
+		case string:
+			_, _ = w.Write([]byte{'s'})
+			writeLPString(w, v)
+		case []byte:
+			_, _ = w.Write([]byte{'b'})
+			writeLPBytes(w, v)
+		case uint64:
+			_, _ = w.Write([]byte{'u'})
+			writeUint64(w, v)
+		case bool:
+			_, _ = w.Write([]byte{'t'})
+			writeBool(w, v)
+		default:
+			_, _ = w.Write([]byte{'n'})
+		}
+	}
 }
 
 func writeUint64(w io.Writer, v uint64) {
@@ -534,27 +474,4 @@ func writeLPBytes(w io.Writer, b []byte) {
 func writeLPString(w io.Writer, s string) {
 	writeUint64(w, uint64(len(s)))
 	_, _ = io.WriteString(w, s)
-}
-
-func writeLPStringSlice(w io.Writer, ss []string) {
-	writeUint64(w, uint64(len(ss)))
-	for _, s := range ss {
-		writeLPString(w, s)
-	}
-}
-
-func writeLPStringMap(w io.Writer, m map[string]string) {
-	writeUint64(w, uint64(len(m)))
-	if len(m) == 0 {
-		return
-	}
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
-		writeLPString(w, k)
-		writeLPString(w, m[k])
-	}
 }
