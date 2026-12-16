@@ -219,7 +219,7 @@ To also push from VPS 1 to VPS 2, re-run `install.sh` on VPS 1 adding `--authori
 
 ## 6. Uninstall
 
-To cleanly remove only the binary, config, keys, systemd unit, user, and firewall rules created by `install.sh`:
+To cleanly remove only the binary, config, keys, systemd unit, user, and firewall rules created by `install.sh`. In the one-pass (pending) install, `install.sh` also records `/etc/meshd/network_id` and `/etc/meshd/authority-secrets.json` in its manifest when they did not exist yet, so uninstall removes them too; files that existed before the first install (for example a `--secrets-file` you supplied) are left in place:
 
 ```sh
 sudo ./install.sh uninstall --dry-run
