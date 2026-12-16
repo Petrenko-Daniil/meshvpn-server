@@ -284,7 +284,11 @@ func runDaemonWithPoll(ctx context.Context, cfg *config.Config, stderr io.Writer
 		if err != nil {
 			return err
 		}
+		extBind4, extBind6, extProbe := cfg.Node.ExtOptions()
 		eng, err := srvengine.NewAdapterWithOptions(mbSrv, ks, srvengine.Options{
+			ExtBind4:           extBind4,
+			ExtBind6:           extBind6,
+			ExtProbeTarget:     extProbe,
 			LogLevel:           cfg.Node.LogLevel,
 			ProbeSinkTarget:    probeSinkTarget(cfg.Node.ProbeSink),
 			AllowPrivateEgress: cfg.Node.AllowPrivateEgress,
