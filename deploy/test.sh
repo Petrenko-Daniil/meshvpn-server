@@ -621,7 +621,22 @@ case "\$cmd" in
     printf '{"user_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}\n'
     ;;
   device)
-    printf '{"device_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}\n'
+    if [[ "\${1:-}" == "invite" ]]; then
+      out_file=""
+      while [[ \$# -gt 0 ]]; do
+        case "\$1" in
+          --out) out_file="\$2"; shift 2 ;;
+          *) shift ;;
+        esac
+      done
+      if [[ -n "\$out_file" ]]; then
+        printf '{"version":1}\n' >"\$out_file"
+        chmod 0600 "\$out_file"
+      fi
+      printf 'meshvpn-invite:eyJ2ZXJzaW9uIjoxfQ\n'
+    else
+      printf '{"device_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}\n'
+    fi
     ;;
   bundle)
     if [[ "\${BUNDLE_MODE:-ok}" == "unimpl" ]]; then
@@ -677,9 +692,14 @@ EOF
     --device-box-key cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc \
     --secrets-out "${env_dir}/authority-secrets.json" \
     --network-id-out "${env_dir}/network_id" \
-    --bundle-out "${env_dir}/out.bundle")"
+    --bundle-out "${env_dir}/out.bundle" \
+    --invite-out "${env_dir}/invite.json" \
+    --client-authority-url https://192.0.2.10:8443)"
 
   assert_file_exists "${env_dir}/out.bundle" "bundle exported"
+  assert_file_exists "${env_dir}/invite.json" "first-device invite written"
+  assert_contains "$out" "invite:         meshvpn-invite:eyJ2ZXJzaW9uIjoxfQ" "prints the first-device invite"
+  assert_contains "$out" "meshvpn enroll" "prints the enroll next step"
   assert_file_exists "${env_dir}/authority-secrets.json" "authority secrets exported"
   assert_file_exists "${env_dir}/network_id" "network_id file written"
   assert_contains "$out" "NEVER copy to the server" "warns owner.key stays on laptop"
@@ -696,6 +716,7 @@ EOF
   assert_contains "$ctl_log" "user add" "runs user add"
   assert_contains "$ctl_log" "device add" "runs device add"
   assert_contains "$ctl_log" "bundle export" "runs bundle export"
+  assert_contains "$ctl_log" "--authority https://192.0.2.10:8443|signkey=2222222222222222222222222222222222222222222222222222222222222222 device invite --device bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb --out ${env_dir}/invite.json" "runs device invite with the client authority URL"
 
   # Online run invokes sync push and manual device skips bundle export cleanly.
   local out_online
@@ -710,6 +731,7 @@ EOF
     --network-id-out "${env_dir}/network_id2" \
     --bundle-out "${env_dir}/out2.bundle")"
   assert_contains "$out_online" "sub export" "manual device points to sub export"
+  assert_not_contains "$out_online" "meshvpn-invite:" "manual device gets no invite"
   ctl_log="$(cat "${env_dir}/logs/meshctl.log")"
   assert_contains "$ctl_log" "sync push" "online bootstrap runs sync push"
 }

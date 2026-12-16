@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Admin-laptop bootstrap script for MeshVPN (ADR-0027, ADR-0031).
-# Runs: meshctl init -> authority add -> (key add issuer) -> node add -> user add -> device add -> bundle export.
+# Runs: meshctl init -> authority add -> (key add issuer) -> node add -> user add -> device add
+#       -> device invite + bundle export (device with a box_key).
 # Keeps owner.key strictly on the admin laptop; never copies root or master secrets to the server.
 set -euo pipefail
 umask 077
@@ -39,6 +40,8 @@ DEVICE_LABEL="laptop"
 DEVICE_KIND="linux"
 DEVICE_BOX_KEY=""
 BUNDLE_OUT="./first-device.bundle"
+INVITE_OUT="./first-device.invite.json"
+CLIENT_AUTHORITY_URL=""
 SECRETS_OUT="./authority-secrets.json"
 NETWORK_ID_OUT="./network_id"
 
@@ -81,6 +84,11 @@ Options:
   --device-kind KIND       Initial device kind: android|windows|linux|openwrt (default: linux)
   --device-box-key HEX     Initial device X25519 box_key (64 hex chars; uses --manual if omitted)
   --bundle-out PATH        Output path for exported device bundle (default: ./first-device.bundle)
+  --invite-out PATH        Output path for the first device's enrollment invite JSON, mode 0600
+                           (default: ./first-device.invite.json; needs --device-box-key)
+  --client-authority-url URL
+                           Authority URL as the client device reaches it, for the invite
+                           (default: --authority-url; set it when --authority-url is an SSH tunnel)
   --secrets-out PATH       Output path for 0600 authority secrets JSON (default: ./authority-secrets.json)
   --network-id-out PATH    Output path for 64-hex network_id file (default: ./network_id)
   --dry-run                Print every meshctl command without executing
@@ -136,6 +144,8 @@ parse_args() {
       --device-kind) DEVICE_KIND="$2"; shift 2 ;;
       --device-box-key) DEVICE_BOX_KEY="${2,,}"; shift 2 ;;
       --bundle-out) BUNDLE_OUT="$2"; shift 2 ;;
+      --invite-out) INVITE_OUT="$2"; shift 2 ;;
+      --client-authority-url) CLIENT_AUTHORITY_URL="$2"; shift 2 ;;
       --secrets-out) SECRETS_OUT="$2"; shift 2 ;;
       --network-id-out) NETWORK_ID_OUT="$2"; shift 2 ;;
       -h|--help) usage; exit 0 ;;
@@ -178,6 +188,9 @@ main() {
 
   [[ -n "$AUTHORITY_URL" ]] || die "--authority-url is required"
   [[ "$AUTHORITY_URL" == https://* ]] || die "--authority-url must start with https://"
+  if [[ -n "$CLIENT_AUTHORITY_URL" ]]; then
+    [[ "$CLIENT_AUTHORITY_URL" == https://* ]] || die "--client-authority-url must start with https://"
+  fi
   is_hex64 "$SIGN_KEY" || die "--sign-key must be 64 lowercase hex characters"
   is_hex64 "$BOX_KEY" || die "--box-key must be 64 lowercase hex characters"
   if [[ -n "$NODE_ID" ]]; then
@@ -344,7 +357,30 @@ main() {
     fi
   fi
 
-  # 7. Export device bundle when device has a box_key (non-manual), and push if online.
+  # 7. Device invite (enrollment over the authority) and offline bundle when the
+  # device has a box_key (non-manual), and push if online.
+  local invite_uri=""
+  if [[ -n "$DEVICE_BOX_KEY" ]]; then
+    local -a invite_args=()
+    if [[ -n "$CLIENT_AUTHORITY_URL" ]]; then
+      local client_auth="${CLIENT_AUTHORITY_URL}|signkey=${SIGN_KEY}"
+      if [[ -n "$NODE_ID" ]]; then
+        client_auth+="|nodeid=${NODE_ID}"
+      fi
+      invite_args+=("--authority" "$client_auth")
+    fi
+    invite_args+=("device" "invite" "--device" "$device_id")
+    if [[ -n "$INVITE_OUT" ]]; then
+      invite_args+=("--out" "$INVITE_OUT")
+    fi
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      run_meshctl "${invite_args[@]}"
+      invite_uri="<INVITE_URI>"
+    else
+      invite_uri="$(run_meshctl "${invite_args[@]}")" || die "meshctl device invite failed"
+    fi
+  fi
+
   local bundle_exported=0
   if [[ -n "$DEVICE_BOX_KEY" ]]; then
     local -a bundle_args=("bundle" "export" "--audience" "device" "--id" "$device_id" "--out" "$BUNDLE_OUT")
@@ -383,6 +419,13 @@ main() {
   log "node_id:        ${registered_node_id}"
   log "user_id:        ${user_id}"
   log "device_id:      ${device_id}"
+  if [[ -n "$invite_uri" ]]; then
+    if [[ -n "$INVITE_OUT" ]]; then
+      log "invite_file:    ${INVITE_OUT} (mode 0600)"
+    fi
+    log "invite:         ${invite_uri}"
+    log "                (carries the device's bundle_token: hand it only to the device owner)"
+  fi
   if [[ "$bundle_exported" -eq 1 ]]; then
     log "bundle_file:    ${BUNDLE_OUT}"
   elif [[ -z "$DEVICE_BOX_KEY" ]]; then
@@ -404,8 +447,12 @@ main() {
   else
     log "  1. Verify authority health: ${MESHCTL_BIN} --state-dir ${resolved_dir} status"
   fi
+  if [[ -n "$invite_uri" ]]; then
+    log "  - On the client device (after 'meshvpn keygen' produced the --device-box-key used here):"
+    log "    meshvpn enroll '<invite above>'   (or: meshvpn enroll ${INVITE_OUT:-<invite file>})"
+  fi
   if [[ "$bundle_exported" -eq 1 ]]; then
-    log "  - Import ${BUNDLE_OUT} on your client device: meshvpn up --bundle ${BUNDLE_OUT}"
+    log "  - Or import ${BUNDLE_OUT} on your client device offline: meshvpn up --bundle ${BUNDLE_OUT}"
   fi
 }
 
