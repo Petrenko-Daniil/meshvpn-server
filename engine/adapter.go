@@ -42,6 +42,11 @@ var _ node.ServerEngine = (*Adapter)(nil)
 type Adapter struct {
 	srv      meshboxBackend
 	resolver keys.KeyResolver
+	opts     Options
+	// newBackend creates and starts a box from a base config (rebuilds).
+	newBackend func(raw json.RawMessage) (meshboxBackend, error)
+	// planKey is the routing plan of the running box (boxPlan.key).
+	planKey string
 
 	mu         sync.Mutex
 	closed     bool
@@ -51,22 +56,44 @@ type Adapter struct {
 	activeCredKeys map[string]map[string]map[string]node.Credential
 }
 
+// Options configures an Adapter.
+type Options struct {
+	// LogLevel is the sing-box log level of rebuilt boxes. Default "warn".
+	LogLevel string
+	// ProbeSinkTarget is the local probe-sink listener (meshd's
+	// probesink.Server). When set, connections to DesiredNode.ProbeSink are
+	// redirected to it; when zero the probe sink is not served by the box.
+	ProbeSinkTarget netip.AddrPort
+}
+
 // NewAdapter constructs a ServerEngine adapter around a started (or startable)
-// *meshbox.Server and starts it if not already started.
+// *meshbox.Server and starts it if not already started. srv must use the
+// default base config (ServerConfig.RawConfig empty): the adapter replaces
+// it with a rebuilt box when DesiredNode needs routing (Outbounds, overlay,
+// probe sink).
 func NewAdapter(srv *meshbox.Server, resolver keys.KeyResolver) (*Adapter, error) {
+	return NewAdapterWithOptions(srv, resolver, Options{})
+}
+
+// NewAdapterWithOptions is NewAdapter with Options.
+func NewAdapterWithOptions(srv *meshbox.Server, resolver keys.KeyResolver, opts Options) (*Adapter, error) {
 	if srv == nil {
 		return nil, errors.New("server/engine: nil meshbox.Server")
 	}
 	if err := srv.Start(); err != nil {
 		return nil, fmt.Errorf("server/engine: start meshbox: %w", err)
 	}
-	return newAdapterWithBackend(srv, resolver), nil
+	a := newAdapterWithBackend(srv, resolver)
+	a.opts = opts
+	return a, nil
 }
 
 func newAdapterWithBackend(b meshboxBackend, resolver keys.KeyResolver) *Adapter {
 	return &Adapter{
 		srv:            b,
 		resolver:       resolver,
+		newBackend:     defaultBackend,
+		planKey:        boxPlan{}.key(),
 		activeCredKeys: make(map[string]map[string]map[string]node.Credential),
 	}
 }
@@ -98,10 +125,9 @@ func (a *Adapter) Apply(ctx context.Context, desired node.DesiredNode) error {
 		return nil
 	}
 
-	for _, out := range desired.Outbounds {
-		if out.Kind == node.OutboundOverlay {
-			return fmt.Errorf("server/engine: outbound %q (kind=%s) not supported by meshbox.Server dynamic outbound API", out.Tag, out.Kind)
-		}
+	plan, err := planFor(desired, a.opts.ProbeSinkTarget)
+	if err != nil {
+		return err
 	}
 
 	builtIn, err := a.buildInbounds(desired.Inbounds)
@@ -117,15 +143,26 @@ func (a *Adapter) Apply(ctx context.Context, desired node.DesiredNode) error {
 		builtOverlay = &ov
 	}
 
-	if err := a.applyPlanLocked(builtIn, builtOverlay); err != nil {
-		if rbErr := a.rollbackLocked(); rbErr != nil {
-			return fmt.Errorf("%w: apply (%w); rollback (%w)", node.ErrApplyPartial, err, rbErr)
+	if plan.key() != a.planKey {
+		// Routing changed: meshbox cannot change outbounds or route rules
+		// live (meshbox issue #2), so the box is rebuilt and every session
+		// ends.
+		if err := a.rebuildLocked(plan, builtIn, builtOverlay); err != nil {
+			if rbErr := a.rebuildLastGoodLocked(); rbErr != nil {
+				return fmt.Errorf("%w: rebuild (%w); rollback (%w)", node.ErrApplyPartial, err, rbErr)
+			}
+			return err
 		}
-		return err
+	} else {
+		if err := a.applyPlanLocked(builtIn, builtOverlay); err != nil {
+			if rbErr := a.rollbackLocked(); rbErr != nil {
+				return fmt.Errorf("%w: apply (%w); rollback (%w)", node.ErrApplyPartial, err, rbErr)
+			}
+			return err
+		}
+		// Terminate sessions for credentials/slots/inbounds that left desired.
+		a.killRemovedSessionsLocked(builtIn, desired.Overlay)
 	}
-
-	// Terminate sessions for credentials/slots/inbounds that left desired.
-	a.killRemovedSessionsLocked(builtIn, desired.Overlay)
 
 	a.lastGood = desired.Clone()
 	a.hasApplied = true
@@ -205,9 +242,100 @@ func (a *Adapter) applyOverlayLocked(builtOverlay *meshbox.AWGInbound) error {
 		}
 		return nil
 	}
-	if err := a.srv.UpsertInbound(*builtOverlay); err != nil {
+	if err := a.upsertOverlayLocked(*builtOverlay); err != nil {
 		return fmt.Errorf("server/engine: upsert overlay %q: %w", builtOverlay.Name, err)
 	}
+	return nil
+}
+
+// rebuildLocked replaces the running box with a new one whose base config
+// carries plan, then installs the overlay (first: the overlay outbounds
+// resolve their detour on first use) and all inbounds.
+func (a *Adapter) rebuildLocked(plan boxPlan, builtIn []builtInbound, builtOverlay *meshbox.AWGInbound) error {
+	var gw uint16
+	if plan.Gateway {
+		p, err := pickLoopbackTCPPort()
+		if err != nil {
+			return fmt.Errorf("server/engine: gateway port: %w", err)
+		}
+		gw = p
+	}
+	raw, err := plan.rawConfig(a.opts.LogLevel, gw)
+	if err != nil {
+		return err
+	}
+	// The listeners of the new box take the same ports: close the old box
+	// first (new-before-old binding is impossible here).
+	_ = a.srv.Close()
+	a.activeCredKeys = make(map[string]map[string]map[string]node.Credential)
+	srv, err := a.newBackend(raw)
+	if err != nil {
+		a.planKey = ""
+		return fmt.Errorf("server/engine: rebuild meshbox: %w", err)
+	}
+	a.srv = srv
+	a.planKey = plan.key()
+	if plan.OverlayTag != "" {
+		if err := a.removePlaceholderLocked(plan.OverlayTag); err != nil {
+			return err
+		}
+	}
+	if builtOverlay != nil {
+		if err := a.upsertOverlayLocked(*builtOverlay); err != nil {
+			return fmt.Errorf("server/engine: upsert overlay %q: %w", builtOverlay.Name, err)
+		}
+	}
+	for _, b := range builtIn {
+		if err := a.srv.UpsertInbound(b.spec); err != nil {
+			return fmt.Errorf("server/engine: upsert inbound %q: %w", b.desired.Tag, err)
+		}
+	}
+	return nil
+}
+
+// removePlaceholderLocked removes the placeholder overlay endpoint of a
+// rebuilt box (boxPlan.rawConfig).
+func (a *Adapter) removePlaceholderLocked(tag string) error {
+	mb, ok := a.srv.(interface{ Box() *meshbox.Box })
+	if !ok {
+		return nil // test backends have no box
+	}
+	rm, ok := mb.Box().Endpoint().(interface{ Remove(string) error })
+	if !ok {
+		return errors.New("server/engine: meshbox endpoint manager cannot remove endpoints")
+	}
+	if err := rm.Remove(tag); err != nil {
+		return fmt.Errorf("server/engine: remove placeholder overlay: %w", err)
+	}
+	return nil
+}
+
+// rebuildLastGoodLocked restores lastGood in a rebuilt box after a failed
+// rebuild. Without a previous Apply there is nothing to restore.
+func (a *Adapter) rebuildLastGoodLocked() error {
+	if !a.hasApplied {
+		return nil
+	}
+	plan, err := planFor(a.lastGood, a.opts.ProbeSinkTarget)
+	if err != nil {
+		return err
+	}
+	builtIn, err := a.buildInbounds(a.lastGood.Inbounds)
+	if err != nil {
+		return err
+	}
+	var builtOv *meshbox.AWGInbound
+	if a.lastGood.Overlay != nil {
+		ov, err := a.buildOverlay(*a.lastGood.Overlay)
+		if err != nil {
+			return err
+		}
+		builtOv = &ov
+	}
+	if err := a.rebuildLocked(plan, builtIn, builtOv); err != nil {
+		return err
+	}
+	a.rebuildActiveCredKeysLocked(builtIn)
 	return nil
 }
 
@@ -237,7 +365,7 @@ func (a *Adapter) rollbackLocked() error {
 		}
 	}
 	if builtOv != nil {
-		if err := a.srv.UpsertInbound(*builtOv); err != nil {
+		if err := a.upsertOverlayLocked(*builtOv); err != nil {
 			return err
 		}
 	}
@@ -395,9 +523,6 @@ func (a *Adapter) Close() error {
 func (a *Adapter) buildInbounds(inbounds []node.Inbound) ([]builtInbound, error) {
 	out := make([]builtInbound, 0, len(inbounds))
 	for _, in := range inbounds {
-		if in.Outbound != "" && in.Outbound != "direct" {
-			return nil, fmt.Errorf("server/engine: inbound %q outbound %q is not supported without dynamic outbound routing", in.Tag, in.Outbound)
-		}
 		b, err := a.buildInbound(in)
 		if err != nil {
 			return nil, err
@@ -589,7 +714,7 @@ func (a *Adapter) buildOverlay(o node.Overlay) (meshbox.AWGInbound, error) {
 		}
 		var ka string
 		if p.KeepaliveSec > 0 {
-			ka = strconv.FormatUint(uint64(p.KeepaliveSec), 10) + "s"
+			ka = strconv.FormatUint(uint64(p.KeepaliveSec), 10) // AWGRange: plain seconds
 		}
 		peers = append(peers, meshbox.AWGPeer{
 			UserKey:             overlayPeerKey(p.NodeID),
@@ -609,6 +734,29 @@ func (a *Adapter) buildOverlay(o node.Overlay) (meshbox.AWGInbound, error) {
 		Peers:      peers,
 		AWG:        toMeshboxAWGObfs(o.Obfs),
 	}, nil
+}
+
+// upsertOverlayLocked creates the overlay endpoint. meshbox's UpsertInbound
+// renders a peer endpoint "ip:port" into the peer address field without a
+// port (meshbox bug, see issue #7 notes), while ReplaceAWGPeers parses it
+// correctly: the endpoint is created without peer endpoints and the peers
+// are then replaced in place.
+func (a *Adapter) upsertOverlayLocked(ov meshbox.AWGInbound) error {
+	bare := ov
+	bare.Peers = make([]meshbox.AWGPeer, len(ov.Peers))
+	withEndpoint := false
+	for i, p := range ov.Peers {
+		withEndpoint = withEndpoint || p.Endpoint != ""
+		p.Endpoint = ""
+		bare.Peers[i] = p
+	}
+	if err := a.srv.UpsertInbound(bare); err != nil {
+		return err
+	}
+	if withEndpoint {
+		return a.srv.ReplaceAWGPeers(ov.Tag, ov.Peers)
+	}
+	return nil
 }
 
 func overlayPeerKey(nodeID string) string { return "peer:" + nodeID }

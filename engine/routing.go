@@ -1,0 +1,294 @@
+package engine
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"slices"
+
+	"meshvpn.local/core/node"
+	"meshvpn.local/engine/meshbox"
+)
+
+// Routing of the entry→exit hop (contract C8 Overlay/Outbounds, issue #7).
+//
+// meshbox has no API to add outbounds or route rules to a running box
+// (meshbox issue #2), so everything that is routing — outbounds, route
+// rules and the exit's overlay gateway inbound — goes into the box's base
+// config. When it changes, the adapter rebuilds the box (see rebuildLocked):
+// listeners are rebound and every live session ends. Peers, users and
+// credentials still change in place.
+//
+// Data path of a chained connection:
+//
+//	client ─(public inbound on the entry)─▶ entry route rule
+//	  ─▶ socks5 outbound to <exit overlay addr>:OverlayGatewayPort,
+//	     detour = the overlay AWG endpoint (no nested TLS: the inner hop is
+//	     plain SOCKS5 inside the WireGuard tunnel)
+//	  ─▶ exit overlay endpoint (gVisor) rewrites its own address to loopback
+//	  ─▶ exit route rule: direct to the loopback gateway SOCKS5 inbound
+//	  ─▶ exit final direct egress.
+//
+// The probe sink is served the same way: connections to the sink's
+// addresses and port (or, from the overlay, to loopback and that port) are
+// redirected to ProbeSinkTarget, the local listener meshd runs.
+
+// OverlayGatewayPort is the TCP port on its overlay address at which an
+// exit (Overlay.Gateway) accepts the entry→exit hop. It exists only inside
+// the overlay netstack and binds no host socket.
+const OverlayGatewayPort = 1080
+
+const (
+	gatewayInboundTag = "__gateway"
+	directOutboundTag = "direct"
+)
+
+// boxPlan is the routing part of a box config. Two plans with equal keys
+// give equivalent boxes.
+type boxPlan struct {
+	Outbounds []map[string]any `json:"outbounds"`
+	Rules     []map[string]any `json:"rules"`
+	// Gateway asks for the loopback SOCKS5 gateway inbound.
+	Gateway bool `json:"gateway,omitempty"`
+	// Overlay is the overlay listener identity: the detour of the overlay
+	// outbounds resolves to the endpoint object once, so replacing the
+	// endpoint needs a new box.
+	Overlay string `json:"overlay,omitempty"`
+	// OverlayTag and OverlayAddrs describe the placeholder endpoint (see
+	// rawConfig).
+	OverlayTag   string   `json:"overlay_tag,omitempty"`
+	OverlayAddrs []string `json:"overlay_addrs,omitempty"`
+}
+
+// placeholderKey returns a throwaway WireGuard private key for the
+// placeholder overlay endpoint; the placeholder never has peers.
+func placeholderKey() (string, error) {
+	var k [32]byte
+	if _, err := rand.Read(k[:]); err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(k[:]), nil
+}
+
+func (p boxPlan) key() string {
+	b, _ := json.Marshal(p)
+	return string(b)
+}
+
+// empty reports whether the plan equals a default meshbox server config
+// (direct outbound, final direct): the box the caller of NewAdapter made.
+func (p boxPlan) empty() bool {
+	return len(p.Outbounds) == 0 && len(p.Rules) == 0 && !p.Gateway && p.Overlay == ""
+}
+
+// planFor derives the routing plan of desired. desired must be valid.
+func planFor(desired node.DesiredNode, sink netip.AddrPort) (boxPlan, error) {
+	var p boxPlan
+	ov := desired.Overlay
+	ovTag := ""
+	var ovNets []string
+	if ov != nil {
+		ovTag = overlayTagPrefix + ov.Interface
+		p.OverlayTag = ovTag
+		for _, a := range []netip.Prefix{ov.Addr4, ov.Addr6} {
+			if a.IsValid() {
+				ovNets = append(ovNets, a.Masked().String())
+				p.OverlayAddrs = append(p.OverlayAddrs, a.String())
+			}
+		}
+		for _, r := range ov.Routes {
+			ovNets = append(ovNets, r.Dst.String())
+		}
+		id, _ := json.Marshal([]any{ov.Interface, ov.ListenPort, ov.PrivateKey, ov.Addr4, ov.Addr6, ov.MTU, ov.Obfs})
+		p.Overlay = string(id)
+	}
+
+	// Outbounds.
+	outTag := map[string]string{}
+	for _, o := range desired.Outbounds {
+		switch o.Kind {
+		case node.OutboundDirect:
+			outTag[o.Tag] = directOutboundTag
+		case node.OutboundOverlay:
+			addr, err := peerOverlayAddr(ov, o.Peer)
+			if err != nil {
+				return boxPlan{}, fmt.Errorf("server/engine: outbound %q: %w", o.Tag, err)
+			}
+			outTag[o.Tag] = o.Tag
+			p.Outbounds = append(p.Outbounds, map[string]any{
+				"type": "socks", "tag": o.Tag, "version": "5",
+				"server": addr.String(), "server_port": OverlayGatewayPort,
+				"detour":       ovTag,
+				"udp_over_tcp": map[string]any{"enabled": true, "version": 2},
+			})
+		default:
+			return boxPlan{}, fmt.Errorf("server/engine: outbound %q: unknown kind %q", o.Tag, o.Kind)
+		}
+	}
+
+	// 1. Probe sink: redirect to the local sink listener.
+	if ps := desired.ProbeSink; ps.Enabled && sink.IsValid() {
+		var cidrs []string
+		for _, a := range ps.Addrs {
+			cidrs = append(cidrs, netip.PrefixFrom(a, a.BitLen()).String())
+		}
+		if ov != nil {
+			// The overlay endpoint rewrites its own address to loopback.
+			cidrs = append(cidrs, "127.0.0.1/32", "::1/128")
+		}
+		slices.Sort(cidrs)
+		cidrs = slices.Compact(cidrs)
+		p.Rules = append(p.Rules, map[string]any{
+			"ip_cidr": cidrs, "port": []uint16{ps.Port},
+			"action": "route", "outbound": directOutboundTag,
+			"override_address": sink.Addr().String(), "override_port": sink.Port(),
+		})
+	}
+	// 2. Connections arriving from the overlay: only the gateway (exit role)
+	// and the probe sink above; nothing else of the node is reachable.
+	if ov != nil {
+		if ov.Gateway {
+			p.Gateway = true
+			p.Rules = append(p.Rules, map[string]any{
+				"inbound": []string{ovTag}, "port": []uint16{OverlayGatewayPort},
+				"action": "route", "outbound": directOutboundTag,
+				"override_address": "127.0.0.1",
+				// override_port is filled in at box build time.
+			})
+		}
+		p.Rules = append(p.Rules, map[string]any{"inbound": []string{ovTag}, "action": "reject"})
+		if ov.Gateway {
+			// The gateway never forwards into the overlay.
+			p.Rules = append(p.Rules, map[string]any{
+				"inbound": []string{gatewayInboundTag}, "ip_cidr": ovNets, "action": "reject",
+			})
+		}
+	}
+	// 3. Per-inbound egress.
+	byOut := map[string][]string{}
+	var order []string
+	for _, in := range desired.Inbounds {
+		if in.Outbound == "" {
+			continue
+		}
+		t, ok := outTag[in.Outbound]
+		if !ok {
+			return boxPlan{}, fmt.Errorf("server/engine: inbound %q: unknown outbound %q", in.Tag, in.Outbound)
+		}
+		if t == directOutboundTag {
+			continue // the final rule
+		}
+		if _, seen := byOut[t]; !seen {
+			order = append(order, t)
+		}
+		byOut[t] = append(byOut[t], in.Tag)
+	}
+	slices.Sort(order)
+	for _, t := range order {
+		p.Rules = append(p.Rules, map[string]any{"inbound": byOut[t], "action": "route", "outbound": t})
+	}
+	// 4. Open-proxy guard: other connections never reach overlay addresses
+	// from the host network.
+	if len(ovNets) > 0 {
+		p.Rules = append(p.Rules, map[string]any{"ip_cidr": ovNets, "action": "reject"})
+	}
+	return p, nil
+}
+
+func peerOverlayAddr(ov *node.Overlay, peer string) (netip.Addr, error) {
+	if ov == nil {
+		return netip.Addr{}, errors.New("no overlay")
+	}
+	for _, pr := range ov.Peers {
+		if pr.NodeID != peer {
+			continue
+		}
+		var best netip.Addr
+		for _, a := range pr.AllowedAddrs {
+			if !best.IsValid() || (a.Addr().Is4() && !best.Is4()) {
+				best = a.Addr()
+			}
+		}
+		if best.IsValid() {
+			return best, nil
+		}
+	}
+	return netip.Addr{}, fmt.Errorf("overlay peer %s has no overlay address", peer)
+}
+
+// rawConfig renders the base sing-box config of plan with the gateway
+// inbound on 127.0.0.1:gwPort.
+func (p boxPlan) rawConfig(logLevel string, gwPort uint16) (json.RawMessage, error) {
+	if logLevel == "" {
+		logLevel = "warn"
+	}
+	outbounds := []any{map[string]any{"type": "direct", "tag": directOutboundTag}}
+	for _, o := range p.Outbounds {
+		outbounds = append(outbounds, o)
+	}
+	rules := make([]any, 0, len(p.Rules))
+	for _, r := range p.Rules {
+		if r["override_address"] == "127.0.0.1" && r["override_port"] == nil {
+			c := make(map[string]any, len(r)+1)
+			for k, v := range r {
+				c[k] = v
+			}
+			c["override_port"] = gwPort
+			r = c
+		}
+		rules = append(rules, r)
+	}
+	cfg := map[string]any{
+		"log":       map[string]any{"level": logLevel},
+		"outbounds": outbounds,
+		"route":     map[string]any{"rules": rules, "final": directOutboundTag},
+	}
+	if p.OverlayTag != "" {
+		key, err := placeholderKey()
+		if err != nil {
+			return nil, err
+		}
+		// sing-box checks outbound dependencies (the overlay outbounds'
+		// detour) when the box is created, but meshbox creates endpoints only
+		// after start (UpsertInbound). A placeholder endpoint with the
+		// overlay tag satisfies the check; the adapter removes it and
+		// upserts the real overlay before any inbound exists, and the
+		// detour resolves on first dial.
+		cfg["endpoints"] = []any{map[string]any{
+			"type": "wireguard", "tag": p.OverlayTag, "system": false,
+			"address": p.OverlayAddrs, "private_key": key, "peers": []any{},
+		}}
+	}
+	if p.Gateway {
+		cfg["inbounds"] = []any{map[string]any{
+			"type": "socks", "tag": gatewayInboundTag, "listen": "127.0.0.1", "listen_port": gwPort,
+		}}
+	}
+	return json.Marshal(cfg)
+}
+
+func pickLoopbackTCPPort() (uint16, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = l.Close() }()
+	return uint16(l.Addr().(*net.TCPAddr).Port), nil //nolint:gosec // port from net.TCPAddr
+}
+
+// defaultBackend creates and starts a meshbox server from raw.
+func defaultBackend(raw json.RawMessage) (meshboxBackend, error) {
+	srv, err := meshbox.NewServer(meshbox.ServerConfig{RawConfig: raw})
+	if err != nil {
+		return nil, err
+	}
+	if err := srv.Start(); err != nil {
+		_ = srv.Close()
+		return nil, err
+	}
+	return srv, nil
+}
