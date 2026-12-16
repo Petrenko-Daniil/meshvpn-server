@@ -52,6 +52,7 @@ func usage(w io.Writer) int {
 
 usage:
   meshd init-keys --dir DIR [--authority] [--force] [--json]
+  meshd renew-hy2-cert --dir DIR [--force] [--json]
   meshd run --config FILE
   meshd version
 `, runtime.GOOS, runtime.GOARCH)
@@ -72,6 +73,12 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 	case "init-keys":
 		if err := cmdInitKeys(args[1:], stdout, stderr); err != nil {
 			_, _ = fmt.Fprintf(stderr, "meshd init-keys: %v\n", err)
+			return 1
+		}
+		return 0
+	case "renew-hy2-cert":
+		if err := cmdRenewHy2Cert(args[1:], stdout, stderr); err != nil {
+			_, _ = fmt.Fprintf(stderr, "meshd renew-hy2-cert: %v\n", err)
 			return 1
 		}
 		return 0
@@ -121,6 +128,36 @@ func cmdInitKeys(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+// cmdRenewHy2Cert re-issues hy2.crt with the Hy2ServerName subjectAltName
+// for key directories created before it was added (issue #21). The key and
+// SPKI pin are kept; the printed hy2_cert_sha256 must be put into the node
+// record.
+func cmdRenewHy2Cert(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("renew-hy2-cert", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", "", "key directory")
+	force := fs.Bool("force", false, "re-issue even if the certificate already has SANs")
+	jsonOut := fs.Bool("json", false, "print the result as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*dir) == "" || fs.NArg() != 0 {
+		return errors.New("need --dir DIR")
+	}
+	info, err := keys.RenewHy2Cert(*dir, rand.Reader, time.Now(), *force)
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(info)
+	}
+	_, _ = fmt.Fprintf(stdout, "renewed=%t\nhy2_cert_sha256=%s\nhy2_public_key=%s\nhy2_spki_sha256=%s\n",
+		info.Renewed, info.Hy2CertSHA256, info.Hy2PublicKey, info.Hy2SPKISHA256)
+	return nil
+}
+
 func cmdRun(args []string, stderr io.Writer) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -151,6 +188,10 @@ func runDaemonWithPoll(ctx context.Context, cfg *config.Config, stderr io.Writer
 		return err
 	}
 	defer ks.Close()
+	if !ks.Hy2CertHasSANs {
+		log.Warn("hy2.crt has no subjectAltName; Hysteria2 clients that verify the server name reject it; run meshd renew-hy2-cert and update the node's hy2 cert SHA-256",
+			"server_name", keys.Hy2ServerName)
+	}
 
 	if cfg.HasRole(config.RoleAuthority) && ks.IssuerKey == nil {
 		return errors.New("authority role requires issuer.key (run meshd init-keys --authority)")

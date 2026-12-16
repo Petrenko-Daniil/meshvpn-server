@@ -127,6 +127,16 @@ The device invite is printed as a `meshvpn-invite:` URI and written to `./first-
 
 *(Before running `bootstrap-admin.sh`, also add your transport profiles with `meshctl --offline profile add`, e.g. `--id reality --protocol vless --param security=reality --param sni=www.example.com`, so exported bundles/subscriptions include them. `profile add` accepts only the parameter keys of `spec/bundle/README.md` §4.2.2 for the protocol; values that belong to the node are set with `meshctl node add` instead: Reality short ids with `--reality-short-id`, and AmneziaWG obfuscation (`jc`, `jmin`, `jmax`, `s1`, `s2`, `h1`..`h4`) with `--awg-obfs key=value`, because `meshd` reads them from the node record only.)*
 
+**Hysteria2 server name.** The node's self-signed `hy2.crt` carries the fixed name `meshvpn-hy2` as its Common Name and its only DNS subjectAltName. Give every Hysteria2 profile `--param sni=meshvpn-hy2`: clients verify the server name in addition to the `pinSHA256` / SPKI pin, and a different (or empty) `sni` makes them reject the certificate.
+
+**Key directories created before SANs were added (issue #21).** Older `hy2.crt` files carry only a Common Name, which current clients reject (`x509: certificate relies on legacy Common Name field, use SANs instead`); `meshd run` logs a warning for them. Re-issue the certificate from the existing key:
+
+```sh
+sudo -u meshd meshd renew-hy2-cert --dir /var/lib/meshd/keys
+```
+
+It does nothing (`renewed=false`) when the certificate already has the SAN. `hy2_public_key` and `hy2_spki_sha256` stay the same, but `hy2_cert_sha256` changes: re-publish the node record with `meshctl node add` (same flags, new `--hy2-cert-sha256`) and restart `meshd`, or clients that pin the leaf certificate (`pinSHA256` in `hysteria2://` links) reject the node.
+
 ---
 
 ## 4. Copy secrets file, start `meshd`, and push initial state
