@@ -148,6 +148,20 @@ ssh -N -L 8443:127.0.0.1:8443 admin@192.0.2.10 &
 ./bin/meshctl status
 ```
 
+### Authority rate limits
+
+The authority rate-limits every endpoint with per-caller token buckets (`spec/proto/authority/README.md` §6.2). Defaults:
+
+| Endpoint | Used by | Limit (per caller) |
+|---|---|---|
+| `SubmitOp` | `meshctl` ops (`node add`, `user add`, ...) | 60/min, burst 20 per admin key (300/min, burst 50 per peer authority) |
+| `SyncDigest` / `SyncOps` | `meshctl sync push`, peer authorities, nodes | 120/min, burst 30 |
+| `GetBundle` | `meshvpn enroll`, `meshvpn bundle update`, nodes | 30/min, burst 5 per device or node |
+| `GetSubscription` | third-party clients (`/v1/sub/...`) | 30/min, burst 5 per token and per source IP |
+| `Health` | `meshctl status` | 60/min, burst 15 |
+
+A caller over its limit gets `HTTP 429 Too Many Requests` (`rate_limited`) with a `Retry-After` header in seconds. Fast retry loops are what hit it: re-running `meshvpn bundle update` or `meshvpn enroll` more than a few times in a row, scripting `meshctl status` in a tight loop, or a third-party client refreshing its subscription every few seconds. Back off instead of retrying at once: wait at least `Retry-After`, then double the pause on each further `429`. Retrying before `Retry-After` has passed only produces more `429`s. A `429` says nothing about the health of the authority; `meshctl status` from another admin key or a minute later shows it.
+
 ---
 
 ## 5. Add a second authority or node (VPS 2)
