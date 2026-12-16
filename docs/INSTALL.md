@@ -121,9 +121,11 @@ This runs:
 5. `meshctl user add`
 6. `meshctl device add`
 7. `meshctl authority secrets export --out ./authority-secrets.json` (derives `cred_secret`, `pseudo_secret`, and `sub_secret` into a `0600` JSON file without printing secrets)
-8. `meshctl bundle export` (when `--device-box-key` is supplied; manual devices use `meshctl sub export`)
+8. `meshctl device invite` and `meshctl bundle export` (when `--device-box-key` is supplied; manual devices use `meshctl sub export`)
 
-*(Before running `bootstrap-admin.sh`, also add your transport profiles with `meshctl --offline profile add`, e.g. `--id reality --protocol vless --param security=reality --param sni=www.example.com --param short_id=hex:0102`, so exported bundles/subscriptions include them.)*
+The device invite is printed as a `meshvpn-invite:` URI and written to `./first-device.invite.json` (mode `0600`, `--invite-out`). On the client device, whose `meshvpn keygen` public key you passed as `--device-box-key`, run `meshvpn enroll '<invite>'` once the authority is running and the initial state is pushed (section 4). The invite carries the device's `bundle_token`, a bearer secret: hand it only to the device owner. It pins the authority by `--authority-url`; when that URL is an SSH tunnel (`https://127.0.0.1:8443`), pass the address the client reaches with `--client-authority-url https://192.0.2.10:8443`. For later devices: `meshctl device invite --device <device_id> [--out FILE]`.
+
+*(Before running `bootstrap-admin.sh`, also add your transport profiles with `meshctl --offline profile add`, e.g. `--id reality --protocol vless --param security=reality --param sni=www.example.com`, so exported bundles/subscriptions include them. `profile add` accepts only the parameter keys of `spec/bundle/README.md` §4.2.2 for the protocol; values that belong to the node are set with `meshctl node add` instead: Reality short ids with `--reality-short-id`, and AmneziaWG obfuscation (`jc`, `jmin`, `jmax`, `s1`, `s2`, `h1`..`h4`) with `--awg-obfs key=value`, because `meshd` reads them from the node record only.)*
 
 ---
 
@@ -145,6 +147,20 @@ ssh -N -L 8443:127.0.0.1:8443 admin@192.0.2.10 &
 ./bin/meshctl sync push
 ./bin/meshctl status
 ```
+
+### Authority rate limits
+
+The authority rate-limits every endpoint with per-caller token buckets (`spec/proto/authority/README.md` §6.2). Defaults:
+
+| Endpoint | Used by | Limit (per caller) |
+|---|---|---|
+| `SubmitOp` | `meshctl` ops (`node add`, `user add`, ...) | 60/min, burst 20 per admin key (300/min, burst 50 per peer authority) |
+| `SyncDigest` / `SyncOps` | `meshctl sync push`, peer authorities, nodes | 120/min, burst 30 |
+| `GetBundle` | `meshvpn enroll`, `meshvpn bundle update`, nodes | 30/min, burst 5 per device or node |
+| `GetSubscription` | third-party clients (`/v1/sub/...`) | 30/min, burst 5 per token and per source IP |
+| `Health` | `meshctl status` | 60/min, burst 15 |
+
+A caller over its limit gets `HTTP 429 Too Many Requests` (`rate_limited`) with a `Retry-After` header in seconds. Fast retry loops are what hit it: re-running `meshvpn bundle update` or `meshvpn enroll` more than a few times in a row, scripting `meshctl status` in a tight loop, or a third-party client refreshing its subscription every few seconds. Back off instead of retrying at once: wait at least `Retry-After`, then double the pause on each further `429`. Retrying before `Retry-After` has passed only produces more `429`s. A `429` says nothing about the health of the authority; `meshctl status` from another admin key or a minute later shows it.
 
 ---
 
@@ -219,7 +235,7 @@ To also push from VPS 1 to VPS 2, re-run `install.sh` on VPS 1 adding `--authori
 
 ## 6. Uninstall
 
-To cleanly remove only the binary, config, keys, systemd unit, user, and firewall rules created by `install.sh`:
+To cleanly remove only the binary, config, keys, systemd unit, user, and firewall rules created by `install.sh`. In the one-pass (pending) install, `install.sh` also records `/etc/meshd/network_id` and `/etc/meshd/authority-secrets.json` in its manifest when they did not exist yet, so uninstall removes them too; files that existed before the first install (for example a `--secrets-file` you supplied) are left in place:
 
 ```sh
 sudo ./install.sh uninstall --dry-run

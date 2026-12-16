@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -235,8 +237,7 @@ func TestEndToEndMeshctlAuthorityNodeMeshbox(t *testing.T) {
 		"--id", "reality-e2e",
 		"--protocol", "vless",
 		"--param", "security=reality",
-		"--param", "sni=www.example.com",
-		"--param", "short_id=hex:0102")
+		"--param", "sni=www.example.com")
 	var profResp struct {
 		Status string `json:"status"`
 	}
@@ -352,11 +353,44 @@ func TestEndToEndMeshctlAuthorityNodeMeshbox(t *testing.T) {
 		t.Fatalf("meshbox Users(%s) = (%+v, %v), want 1 active user", epTag, mbUsers, err)
 	}
 
-	// 7. Fetch device bundle from authority via bundle_token, verify it, and check UUID matches meshbox.
-	_, bTok, err := sync.BundleToken(sec.SubSecret[:], userIDBytes, devIDBytes)
+	// 7. Fetch device bundle from authority with the bundle_token of the
+	// `meshctl device invite` invite, verify it, and check UUID matches meshbox.
+	_, wantTok, err := sync.BundleToken(sec.SubSecret[:], userIDBytes, devIDBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
+	inviteOut := runMeshctl(t, nowMs, "--state-dir", stateDir, "--json", "device", "invite", "--device", devResp.DeviceID)
+	var inviteResp struct {
+		URI string `json:"uri"`
+	}
+	if err := json.Unmarshal([]byte(inviteOut), &inviteResp); err != nil {
+		t.Fatalf("device invite output %q: %v", inviteOut, err)
+	}
+	inviteJSON, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(inviteResp.URI, "meshvpn-invite:"))
+	if err != nil || !strings.HasPrefix(inviteResp.URI, "meshvpn-invite:") {
+		t.Fatalf("device invite URI %q: %v", inviteResp.URI, err)
+	}
+	var invite struct {
+		NetworkID   string `json:"network_id"`
+		DeviceID    string `json:"device_id"`
+		BundleToken string `json:"bundle_token"`
+		Authorities []struct {
+			URL    string `json:"url"`
+			PinKey string `json:"pin_key"`
+			PinID  string `json:"pin_id"`
+		} `json:"authorities"`
+	}
+	if err := json.Unmarshal(inviteJSON, &invite); err != nil {
+		t.Fatal(err)
+	}
+	if invite.BundleToken != wantTok || invite.NetworkID != w.Config.NetworkID || invite.DeviceID != devResp.DeviceID {
+		t.Fatal("device invite carries the wrong bundle_token or ids")
+	}
+	if len(invite.Authorities) != 1 || invite.Authorities[0].URL != authURL ||
+		invite.Authorities[0].PinKey != authPub.SignKey || invite.Authorities[0].PinID != authPub.NodeID {
+		t.Fatalf("device invite authorities = %+v, want %s pinned to the authority keys", invite.Authorities, authURL)
+	}
+	bTok := invite.BundleToken
 	authSignPK := authKS.SignKey.Public()
 	authSignPub := ed25519.PublicKey(authSignPK[:])
 	devClient := pinnedTLSClient(authSignPub)

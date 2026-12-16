@@ -506,6 +506,67 @@ test_one_pass_pending_install() {
   assert_not_contains "$sys_log" "systemctl start meshd.service" "does not start before secrets and network_id exist"
 }
 
+test_pending_files_uninstall() {
+  local env_dir
+  env_dir="$(make_env pending_uninstall)"
+  write_stubs "$env_dir"
+
+  PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --role authority,node \
+    --entry \
+    --authority-listen 127.0.0.1:8443 \
+    --firewall nft >/dev/null
+
+  local manifest
+  manifest="$(cat "${env_dir}/root/var/lib/meshd/.install-manifest")"
+  assert_contains "$manifest" "network_id_file=/etc/meshd/network_id" "manifest tracks pending network_id"
+  assert_contains "$manifest" "secrets_file=/etc/meshd/authority-secrets.json" "manifest tracks pending authority-secrets.json"
+
+  # The admin copies the bootstrap outputs in; a re-run keeps them tracked.
+  printf '%s\n' "$NET_ID" >"${env_dir}/root/etc/meshd/network_id"
+  printf '{"version":1}\n' >"${env_dir}/root/etc/meshd/authority-secrets.json"
+  PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --role authority,node \
+    --entry \
+    --authority-listen 127.0.0.1:8443 \
+    --firewall nft >/dev/null
+  manifest="$(cat "${env_dir}/root/var/lib/meshd/.install-manifest")"
+  assert_eq "1" "$(grep -c '^secrets_file=' <<<"$manifest")" "re-install records secrets_file once"
+
+  local dry
+  dry="$(PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" uninstall --dry-run)"
+  assert_contains "$dry" "rm -f ${env_dir}/root/etc/meshd/authority-secrets.json" "dry-run uninstall lists authority-secrets.json"
+  assert_file_exists "${env_dir}/root/etc/meshd/authority-secrets.json" "dry-run uninstall keeps authority-secrets.json"
+
+  PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" uninstall >/dev/null
+  assert_file_missing "${env_dir}/root/etc/meshd/network_id" "uninstall removes network_id"
+  assert_file_missing "${env_dir}/root/etc/meshd/authority-secrets.json" "uninstall removes authority-secrets.json"
+  assert_file_missing "${env_dir}/root/etc/meshd" "uninstall removes the emptied config dir"
+
+  # Files that existed before the install are not install.sh's to remove.
+  local env2
+  env2="$(make_env pending_preexisting)"
+  write_stubs "$env2"
+  mkdir -p "${env2}/root/etc/meshd"
+  printf '%s\n' "$NET_ID" >"${env2}/root/etc/meshd/network_id"
+  printf '{"version":1}\n' >"${env2}/root/etc/meshd/authority-secrets.json"
+  PATH="${env2}/bin:$PATH" MESHD_ROOT="${env2}/root" "$INSTALL_SH" \
+    --binary "${env2}/bin/meshd" \
+    --role authority,node \
+    --entry \
+    --authority-listen 127.0.0.1:8443 \
+    --firewall nft \
+    --no-start >/dev/null
+  manifest="$(cat "${env2}/root/var/lib/meshd/.install-manifest")"
+  assert_not_contains "$manifest" "secrets_file=" "pre-existing secrets file is not tracked"
+  assert_not_contains "$manifest" "network_id_file=" "pre-existing network_id is not tracked"
+  PATH="${env2}/bin:$PATH" MESHD_ROOT="${env2}/root" "$INSTALL_SH" uninstall >/dev/null
+  assert_file_exists "${env2}/root/etc/meshd/network_id" "uninstall keeps pre-existing network_id"
+  assert_file_exists "${env2}/root/etc/meshd/authority-secrets.json" "uninstall keeps pre-existing authority-secrets.json"
+}
+
 test_bootstrap_admin() {
   local env_dir
   env_dir="$(make_env bootstrap)"
@@ -560,7 +621,22 @@ case "\$cmd" in
     printf '{"user_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}\n'
     ;;
   device)
-    printf '{"device_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}\n'
+    if [[ "\${1:-}" == "invite" ]]; then
+      out_file=""
+      while [[ \$# -gt 0 ]]; do
+        case "\$1" in
+          --out) out_file="\$2"; shift 2 ;;
+          *) shift ;;
+        esac
+      done
+      if [[ -n "\$out_file" ]]; then
+        printf '{"version":1}\n' >"\$out_file"
+        chmod 0600 "\$out_file"
+      fi
+      printf 'meshvpn-invite:eyJ2ZXJzaW9uIjoxfQ\n'
+    else
+      printf '{"device_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}\n'
+    fi
     ;;
   bundle)
     if [[ "\${BUNDLE_MODE:-ok}" == "unimpl" ]]; then
@@ -616,9 +692,14 @@ EOF
     --device-box-key cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc \
     --secrets-out "${env_dir}/authority-secrets.json" \
     --network-id-out "${env_dir}/network_id" \
-    --bundle-out "${env_dir}/out.bundle")"
+    --bundle-out "${env_dir}/out.bundle" \
+    --invite-out "${env_dir}/invite.json" \
+    --client-authority-url https://192.0.2.10:8443)"
 
   assert_file_exists "${env_dir}/out.bundle" "bundle exported"
+  assert_file_exists "${env_dir}/invite.json" "first-device invite written"
+  assert_contains "$out" "invite:         meshvpn-invite:eyJ2ZXJzaW9uIjoxfQ" "prints the first-device invite"
+  assert_contains "$out" "meshvpn enroll" "prints the enroll next step"
   assert_file_exists "${env_dir}/authority-secrets.json" "authority secrets exported"
   assert_file_exists "${env_dir}/network_id" "network_id file written"
   assert_contains "$out" "NEVER copy to the server" "warns owner.key stays on laptop"
@@ -635,6 +716,7 @@ EOF
   assert_contains "$ctl_log" "user add" "runs user add"
   assert_contains "$ctl_log" "device add" "runs device add"
   assert_contains "$ctl_log" "bundle export" "runs bundle export"
+  assert_contains "$ctl_log" "--authority https://192.0.2.10:8443|signkey=2222222222222222222222222222222222222222222222222222222222222222 device invite --device bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb --out ${env_dir}/invite.json" "runs device invite with the client authority URL"
 
   # Online run invokes sync push and manual device skips bundle export cleanly.
   local out_online
@@ -649,6 +731,7 @@ EOF
     --network-id-out "${env_dir}/network_id2" \
     --bundle-out "${env_dir}/out2.bundle")"
   assert_contains "$out_online" "sub export" "manual device points to sub export"
+  assert_not_contains "$out_online" "meshvpn-invite:" "manual device gets no invite"
   ctl_log="$(cat "${env_dir}/logs/meshctl.log")"
   assert_contains "$ctl_log" "sync push" "online bootstrap runs sync push"
 }
@@ -659,6 +742,7 @@ run_test "one_pass_pending_install" test_one_pass_pending_install
 run_test "port_in_use_refusal" test_port_in_use_refusal
 run_test "unmanaged_service_refusal_and_adr0031" test_unmanaged_service_refusal_and_adr0031
 run_test "ufw_install_and_uninstall" test_ufw_install_and_uninstall
+run_test "pending_files_uninstall" test_pending_files_uninstall
 run_test "bootstrap_admin" test_bootstrap_admin
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"

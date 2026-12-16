@@ -950,6 +950,12 @@ do_install() {
     manifest_add "config_dir" "$CONFIG_DIR_REL"
   fi
 
+  # Pending-mode files (network_id, authority-secrets.json) are copied in by the
+  # admin after bootstrap-admin.sh. install.sh chose their location, so they are
+  # recorded for uninstall unless they already existed before the first install.
+  track_pending_file "network_id_file" "$NETWORK_ID_FILE_REL"
+  track_pending_file "secrets_file" "$SECRETS_FILE_REL"
+
   # 2. Install meshd binary.
   local bin_changed=0
   if install_binary; then
@@ -1103,6 +1109,19 @@ do_install() {
   fi
 }
 
+track_pending_file() {
+  local key="$1" rel="$2"
+  [[ -n "$rel" ]] || return 0
+  if manifest_has "$key" "$rel"; then
+    return 0
+  fi
+  if [[ -e "${MESHD_ROOT}${rel}" || -L "${MESHD_ROOT}${rel}" ]]; then
+    log "Keeping pre-existing ${rel} out of the install manifest (uninstall leaves it)."
+    return 0
+  fi
+  manifest_add "$key" "$rel"
+}
+
 do_uninstall() {
   if [[ -z "$MESHD_ROOT" && "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
     die "must run as root on target host (or use --dry-run / MESHD_ROOT for testing)"
@@ -1172,6 +1191,15 @@ do_uninstall() {
       run_cmd rm -f "$cfg_full"
     fi
   fi
+  local pending_key pending_rel
+  for pending_key in network_id_file secrets_file; do
+    while IFS= read -r pending_rel; do
+      [[ -z "$pending_rel" ]] && continue
+      if [[ -e "${MESHD_ROOT}${pending_rel}" || -L "${MESHD_ROOT}${pending_rel}" ]]; then
+        run_cmd rm -f "${MESHD_ROOT}${pending_rel}"
+      fi
+    done < <(manifest_get "$pending_key")
+  done
   if manifest_has_key "config_dir"; then
     local cfg_dir_rel
     cfg_dir_rel="$(manifest_get "config_dir" | head -n1)"
