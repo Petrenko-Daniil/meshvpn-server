@@ -79,6 +79,7 @@ func (c *DefaultCompiler) CompileNode(ctx context.Context, verified *bundle.Veri
 		Now:          nowUnixSec,
 		Overlay:      c.Overlay,
 		ProbeSink:    c.ProbeSink,
+		Ext:          verified.ExtOutbounds,
 	})
 	if err != nil {
 		return CompileResult{}, fmt.Errorf("node: compile desired node: %w", err)
