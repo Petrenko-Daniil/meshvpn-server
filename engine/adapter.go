@@ -44,7 +44,7 @@ type Adapter struct {
 	resolver keys.KeyResolver
 	opts     Options
 	// newBackend creates and starts a box from a base config (rebuilds).
-	newBackend func(raw json.RawMessage) (meshboxBackend, error)
+	newBackend func(raw json.RawMessage, udpGuard []netip.Prefix) (meshboxBackend, error)
 	// planKey is the routing plan of the running box (boxPlan.key).
 	planKey string
 
@@ -277,7 +277,7 @@ func (a *Adapter) rebuildLocked(plan boxPlan, builtIn []builtInbound, builtOverl
 	// first (new-before-old binding is impossible here).
 	_ = a.srv.Close()
 	a.activeCredKeys = make(map[string]map[string]map[string]node.Credential)
-	srv, err := a.newBackend(raw)
+	srv, err := a.newBackend(raw, plan.UDPGuard)
 	if err != nil {
 		a.planKey = ""
 		return fmt.Errorf("server/engine: rebuild meshbox: %w", err)

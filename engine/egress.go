@@ -13,33 +13,53 @@ import (
 // Hysteria2, AmneziaWG) or by an exit's overlay gateway must not reach the
 // node itself: loopback services (the authority API, meshd's probe-sink
 // listener, the gateway inbound), link-local addresses (cloud metadata),
-// the node's own addresses, the overlay and the AWG pools. The only
-// exception is the probe sink, whose redirect rule comes first (planFor).
+// multicast, the node's own addresses, the overlay and the AWG pools, and
+// private ranges unless Options.AllowPrivateEgress. The only exception is
+// the probe sink, whose redirect rule comes first (planFor).
 //
-// The guard is three route rules without an inbound matcher. They follow
-// the probe-sink and overlay rules, so they see only client connections:
-// those of client inbounds and of the exit's gateway inbound.
+// The guard has two parts.
 //
-//  1. route-options udp_connect (before the chained egress rules): a UDP
-//     session is pinned to the destination the rules checked. Without it
-//     the direct outbound writes every later packet of a multi-destination
-//     session (XUDP, Hysteria2, UDP over TCP) to its own destination,
-//     unchecked.
-//  2. resolve (after the chained egress rules): a domain destination is
-//     resolved here, so "localhost" or a name that resolves to a local
-//     address meets the ip_cidr rule, and the direct outbound dials exactly
-//     the checked addresses.
-//  3. reject: ip_cidr of the blocked ranges.
+// Route rules check the first destination of every connection. They name
+// no inbound and follow the probe-sink, overlay and chained egress rules,
+// so they see only client connections that egress here: those of client
+// inbounds and of the exit's gateway inbound.
 //
-// Inbounds chained to an exit are not filtered on the entry: their
-// connections egress on the exit, whose gateway inbound applies the guard
-// with the exit's own addresses. Filtering loopback or overlay
-// destinations on the entry would also break the exit's probe sink, which
-// clients address as a loopback or exit overlay address.
+//  1. resolve: a domain destination is resolved here, so "localhost" or a
+//     name that resolves to a local address meets the ip_cidr rule, and the
+//     direct outbound dials exactly the checked addresses.
+//  2. reject: ip_cidr of the blocked ranges.
+//
+// A UDP session is not pinned to that first destination: XUDP over VLESS,
+// Hysteria2 UDP and UDP over TCP carry a destination per packet, and
+// WebRTC (ICE/STUN to several peers and TURN from one socket), games and
+// other full-cone users need it. Instead udpGuard (udpguard.go), a
+// connection tracker of the box, wraps the client side of every UDP session
+// routed to the direct outbound and checks each packet the client sends:
+//
+//   - a packet to the session's first destination passes: the rules above
+//     checked it, or redirected it to the probe sink (the client's original
+//     address and port, exactly). A packet to the first destination's domain
+//     on any port passes too: the direct outbound sends it to the address
+//     that domain resolved to for the rules.
+//   - a packet to an IP address in the blocked ranges is dropped.
+//   - a packet to another domain is resolved by the box's DNS router; it is
+//     dropped when the lookup fails or any address is blocked, otherwise it
+//     goes to the first address.
+//
+// Responses are not filtered: they come only from addresses the session
+// sent to. TCP has one destination per connection and keeps the rules
+// alone.
+//
+// Inbounds chained to an exit are not filtered on the entry, by rule or per
+// packet: their connections egress on the exit, whose gateway inbound
+// applies the guard with the exit's own addresses. Filtering loopback or
+// overlay destinations on the entry would also break the exit's probe sink,
+// which clients address as a loopback or exit overlay address.
 //
 // The rules name no inbound tag and drop ranges covered by wider ones, so
 // adding or removing inbounds keeps the box (no rebuild) unless it brings a
-// listen address or AWG pool outside the blocked ranges.
+// listen address or AWG pool outside the blocked ranges. udpGuard gets the
+// same ranges; a change to them changes the rules and rebuilds the box.
 
 // alwaysBlocked are destinations no client reaches.
 var alwaysBlocked = []netip.Prefix{
@@ -119,10 +139,20 @@ func blockedDestinations(desired node.DesiredNode, opts Options, ovNets []string
 	return slices.Compact(out)
 }
 
-// egressGuardRules returns the resolve and reject guard rules (see above).
-func egressGuardRules(desired node.DesiredNode, opts Options, ovNets []string) []map[string]any {
+// egressGuardRules returns the resolve and reject guard rules (see above)
+// for the blocked ranges.
+func egressGuardRules(blocked []string) []map[string]any {
 	return []map[string]any{
 		{"action": "resolve"},
-		{"ip_cidr": blockedDestinations(desired, opts, ovNets), "action": "reject"},
+		{"ip_cidr": blocked, "action": "reject"},
 	}
+}
+
+// parsePrefixes parses the output of blockedDestinations.
+func parsePrefixes(ss []string) []netip.Prefix {
+	ps := make([]netip.Prefix, 0, len(ss))
+	for _, s := range ss {
+		ps = append(ps, netip.MustParsePrefix(s))
+	}
+	return ps
 }

@@ -92,6 +92,18 @@ func startProbeSink(t *testing.T) netip.AddrPort {
 
 func startChainClient(t *testing.T, port uint16, password string) *http.Client {
 	t.Helper()
+	socksPort := startChainClientBox(t, port, password)
+	proxy, _ := url.Parse(fmt.Sprintf("socks5://127.0.0.1:%d", socksPort))
+	return &http.Client{
+		Timeout:   4 * time.Second,
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxy), DisableKeepAlives: true},
+	}
+}
+
+// startChainClientBox starts a client box with a Hysteria2 outbound to
+// 127.0.0.1:port and returns the port of its local SOCKS5/HTTP inbound.
+func startChainClientBox(t *testing.T, port uint16, password string) uint16 {
+	t.Helper()
 	socksPort := freeTCPPort(t)
 	raw, err := json.Marshal(map[string]any{
 		"log": map[string]any{"level": "error"},
@@ -116,11 +128,7 @@ func startChainClient(t *testing.T, port uint16, password string) *http.Client {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = b.Close() })
-	proxy, _ := url.Parse(fmt.Sprintf("socks5://127.0.0.1:%d", socksPort))
-	return &http.Client{
-		Timeout:   4 * time.Second,
-		Transport: &http.Transport{Proxy: http.ProxyURL(proxy), DisableKeepAlives: true},
-	}
+	return socksPort
 }
 
 func getBody(c *http.Client, u string) (int, string, error) {

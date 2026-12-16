@@ -3,6 +3,9 @@ module meshvpn.local/server
 go 1.26.0
 
 require (
+	github.com/sagernet/sing v0.9.7-0.20261206004712-46da6330808e
+	github.com/sagernet/sing-box v1.14.9
+	github.com/sagernet/sing-tun v0.9.7-0.20261210153310-9920e8469dfc
 	meshvpn.local/core v0.0.0
 	meshvpn.local/engine v0.0.0
 	meshvpn.local/spec v0.0.0

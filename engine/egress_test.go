@@ -174,9 +174,10 @@ func TestEgressGuardRules(t *testing.T) {
 		t.Fatalf("no guard reject rule in %v", p.Rules)
 		return 0, nil
 	}
-	iOpt, ro := ruleWith(p.Rules, "route-options")
-	if ro == nil || ro["inbound"] != nil || ro["udp_connect"] != true {
-		t.Fatalf("route-options rule = %v", ro)
+	// UDP sessions are not pinned (full-cone): udpGuard checks every packet
+	// against the same ranges as the reject rule.
+	if i, ro := ruleWith(p.Rules, "route-options"); ro != nil {
+		t.Fatalf("rule %d pins or changes sessions: %v", i, ro)
 	}
 	iRes, rs := ruleWith(p.Rules, "resolve")
 	if rs == nil || rs["inbound"] != nil {
@@ -196,16 +197,18 @@ func TestEgressGuardRules(t *testing.T) {
 	if slices.Contains(cidrs, "10.66.0.0/24") || slices.Contains(cidrs, "100.64.0.0/24") {
 		t.Errorf("guard keeps covered ranges: %v", cidrs)
 	}
-	// Order: probe sink, overlay rules, udp_connect, chained egress, resolve,
-	// reject.
+	if got := fmt.Sprint(p.UDPGuard); got != fmt.Sprint(parsePrefixes(cidrs)) {
+		t.Errorf("UDP guard %s != reject rule %v", got, cidrs)
+	}
+	// Order: probe sink, overlay rules, chained egress, resolve, reject.
 	iSink := slices.IndexFunc(p.Rules, func(r map[string]any) bool { return r["override_port"] == uint16(9999) })
 	iVia := slices.IndexFunc(p.Rules, func(r map[string]any) bool { return r["outbound"] == "via" })
 	iOv := slices.IndexFunc(p.Rules, func(r map[string]any) bool {
 		in, _ := r["inbound"].([]string)
 		return slices.Equal(in, []string{"__overlay_mvo0"}) && r["action"] == "reject"
 	})
-	if iSink != 0 || iOv <= iSink || iOpt <= iOv || iVia <= iOpt || iRes <= iVia || iRej <= iRes {
-		t.Fatalf("rule order sink=%d overlay=%d opts=%d via=%d resolve=%d reject=%d", iSink, iOv, iOpt, iVia, iRes, iRej)
+	if iSink != 0 || iOv <= iSink || iVia <= iOv || iRes <= iVia || iRej <= iRes {
+		t.Fatalf("rule order sink=%d overlay=%d via=%d resolve=%d reject=%d", iSink, iOv, iVia, iRes, iRej)
 	}
 	// Another inbound inside the blocked ranges keeps the box.
 	d2 := d.Clone()
@@ -221,7 +224,7 @@ func TestEgressGuardRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := defaultBackend(raw)
+	b, err := defaultBackend(raw, p.UDPGuard)
 	if err != nil {
 		t.Fatalf("meshbox rejects the guard config: %v\n%s", err, raw)
 	}
@@ -242,7 +245,7 @@ func TestEgressGuardRules(t *testing.T) {
 
 	// No client inbounds and no gateway: no guard, the default box.
 	p, err = planFor(node.DesiredNode{NodeID: d.NodeID}, opts)
-	if err != nil || !p.empty() {
+	if err != nil || !p.empty() || p.UDPGuard != nil {
 		t.Fatalf("empty desired: plan=%v err=%v", p, err)
 	}
 }

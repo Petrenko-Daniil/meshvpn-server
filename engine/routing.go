@@ -64,6 +64,10 @@ type boxPlan struct {
 	// rawConfig).
 	OverlayTag   string   `json:"overlay_tag,omitempty"`
 	OverlayAddrs []string `json:"overlay_addrs,omitempty"`
+	// UDPGuard are the blocked ranges the per-packet UDP guard checks
+	// (egress.go); nil without the guard. The guard reject rule carries the
+	// same ranges, so the key leaves them out.
+	UDPGuard []netip.Prefix `json:"-"`
 }
 
 // placeholderKey returns a throwaway WireGuard private key for the
@@ -166,13 +170,7 @@ func planFor(desired node.DesiredNode, opts Options) (boxPlan, error) {
 		p.Rules = append(p.Rules, map[string]any{"inbound": []string{ovTag}, "action": "reject"})
 	}
 
-	// 3. Client connections (client inbounds and the exit's gateway): UDP
-	// sessions are pinned to the checked destination (egress.go).
-	guard := len(desired.Inbounds) > 0 || (ov != nil && ov.Gateway)
-	if guard {
-		p.Rules = append(p.Rules, map[string]any{"action": "route-options", "udp_connect": true})
-	}
-	// 4. Per-inbound egress.
+	// 3. Per-inbound egress.
 	byOut := map[string][]string{}
 	var order []string
 	for _, in := range desired.Inbounds {
@@ -195,11 +193,16 @@ func planFor(desired node.DesiredNode, opts Options) (boxPlan, error) {
 	for _, t := range order {
 		p.Rules = append(p.Rules, map[string]any{"inbound": byOut[t], "action": "route", "outbound": t})
 	}
-	// 5. Direct egress never reaches the node itself (issue #20, egress.go).
-	if guard {
-		p.Rules = append(p.Rules, egressGuardRules(desired, opts, ovNets)...)
+	// 4. Direct egress of client connections (client inbounds and the
+	// exit's gateway) never reaches the node itself: the rules check the
+	// first destination, udpGuard every later UDP packet (issue #20,
+	// egress.go).
+	if len(desired.Inbounds) > 0 || (ov != nil && ov.Gateway) {
+		blocked := blockedDestinations(desired, opts, ovNets)
+		p.Rules = append(p.Rules, egressGuardRules(blocked)...)
+		p.UDPGuard = parsePrefixes(blocked)
 	}
-	// 6. Open-proxy guard: other connections never reach overlay addresses
+	// 5. Open-proxy guard: other connections never reach overlay addresses
 	// from the host network.
 	if len(ovNets) > 0 {
 		p.Rules = append(p.Rules, map[string]any{"ip_cidr": ovNets, "action": "reject"})
@@ -288,11 +291,15 @@ func pickLoopbackTCPPort() (uint16, error) {
 	return uint16(l.Addr().(*net.TCPAddr).Port), nil //nolint:gosec // port from net.TCPAddr
 }
 
-// defaultBackend creates and starts a meshbox server from raw.
-func defaultBackend(raw json.RawMessage) (meshboxBackend, error) {
+// defaultBackend creates and starts a meshbox server from raw. A non-nil
+// udpGuard installs the per-packet UDP guard for those ranges (egress.go).
+func defaultBackend(raw json.RawMessage, udpGuard []netip.Prefix) (meshboxBackend, error) {
 	srv, err := meshbox.NewServer(meshbox.ServerConfig{RawConfig: raw})
 	if err != nil {
 		return nil, err
+	}
+	if udpGuard != nil {
+		installUDPGuard(srv, udpGuard)
 	}
 	if err := srv.Start(); err != nil {
 		_ = srv.Close()
