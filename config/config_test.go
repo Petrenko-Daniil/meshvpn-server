@@ -25,6 +25,8 @@ func validDualConfigJSON() string {
 			"is_entry": true,
 			"overlay_addr": "10.250.0.1",
 			"authorities": [{"url": "https://127.0.0.1:8443"}],
+			"allow_private_egress": true,
+			"local_addrs": ["198.51.100.7", "2001:db8::7"],
 			"probe_sink": {
 				"enabled": true,
 				"listen_addr": "127.0.0.1:18480",
@@ -49,6 +51,9 @@ func TestParseValidDualConfig(t *testing.T) {
 	}
 	if cfg.Node.PollInterval.Duration() != DefaultPollInterval {
 		t.Fatalf("PollInterval = %v, want %v", cfg.Node.PollInterval.Duration(), DefaultPollInterval)
+	}
+	if !cfg.Node.AllowPrivateEgress || len(cfg.Node.LocalAddrs) != 2 {
+		t.Fatalf("egress settings = %v %v", cfg.Node.AllowPrivateEgress, cfg.Node.LocalAddrs)
 	}
 }
 
@@ -121,6 +126,10 @@ func TestConfigValidationRejectsInvalid(t *testing.T) {
 		{
 			name: "disabled probe sink with settings",
 			json: `{"roles": ["node"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "node": {"authorities": [{"url": "https://127.0.0.1:8443"}], "probe_sink": {"enabled": false, "port": 18480}}}`,
+		},
+		{
+			name: "invalid local addr",
+			json: `{"roles": ["node"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "node": {"authorities": [{"url": "https://127.0.0.1:8443"}], "local_addrs": ["198.51.100.300"]}}`,
 		},
 		{
 			name: "poll jitter exceeds interval",

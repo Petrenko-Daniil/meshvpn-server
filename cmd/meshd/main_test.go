@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"meshvpn.local/core/compile"
 	"meshvpn.local/server/config"
 	"meshvpn.local/server/keys"
 )
@@ -187,4 +190,23 @@ func mustJSONString(t *testing.T, s string) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+func TestNodeLocalAddrs(t *testing.T) {
+	t.Parallel()
+	self := bytes.Repeat([]byte{1}, 32)
+	ov := &compile.Overlay{Nodes: []compile.OverlayNode{
+		{ID: self, Endpoint: netip.MustParseAddrPort("203.0.113.5:51820")},
+		{ID: bytes.Repeat([]byte{2}, 32), Endpoint: netip.MustParseAddrPort("203.0.113.6:51820")},
+	}}
+	cfg := &config.NodeConfig{LocalAddrs: []string{"198.51.100.7", "203.0.113.5"}}
+	host := []netip.Addr{netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("::ffff:192.0.2.11")}
+	got := nodeLocalAddrs(cfg, ov, self, host)
+	want := []netip.Addr{
+		netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("192.0.2.11"),
+		netip.MustParseAddr("198.51.100.7"), netip.MustParseAddr("203.0.113.5"),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("nodeLocalAddrs = %v, want %v", got, want)
+	}
 }
