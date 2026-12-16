@@ -3,7 +3,6 @@ module meshvpn.local/server
 go 1.26.0
 
 require (
-	meshvpn.local/client v0.0.0 // test only: the AWG lease end-to-end test drives the client engine
 	meshvpn.local/core v0.0.0
 	meshvpn.local/engine v0.0.0
 	meshvpn.local/spec v0.0.0
@@ -11,7 +10,6 @@ require (
 
 // Local workspace modules; replaced by real module paths when repositories are split (ADR-0013).
 replace (
-	meshvpn.local/client => ../client
 	meshvpn.local/core => ../core
 	meshvpn.local/engine => ../engine
 	meshvpn.local/spec => ../spec
