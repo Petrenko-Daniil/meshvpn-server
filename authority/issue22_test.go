@@ -36,6 +36,55 @@ func TestDeviceBundleCarriesProbeSink(t *testing.T) {
 	}
 }
 
+// TestNotModifiedNeedsBundleOfThisProcess: a bundle issued before the
+// authority (re)started with other config inputs (overlay, chains, probe
+// sink) is not "not modified" even when the log is unchanged (issue #22).
+func TestNotModifiedNeedsBundleOfThisProcess(t *testing.T) {
+	t.Parallel()
+	tn := newTestNet(t)
+	clk := &realClock{}
+	st := loadStore(t, tn, true)
+	newSrv := func(c Compiler) *Server {
+		s, err := NewServer(ServerConfig{
+			NetworkID: tn.netID, AuthorityID: tn.auth1ID, SignKey: tn.auth1Sign, IssuerKey: tn.issuer1,
+			ListenAddr: "127.0.0.1:0", Store: st, Clock: clk, Rand: realRand{}, Secrets: tn.secrets,
+			Compiler: c,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	ctx := context.Background()
+	aud := sync.Audience{Kind: sync.AudienceDevice, ID: tn.deviceID}
+	get := func(s *Server, known *sync.GetBundleResponse) *sync.GetBundleResponse {
+		t.Helper()
+		req := &sync.GetBundleRequest{Version: 1, NetworkID: tn.netID[:], Audience: aud}
+		if known != nil {
+			req.KnownSeq, req.KnownChainHead, req.KnownOpsDigest = known.Seq, known.ChainHead, known.OpsDigest
+		}
+		resp, err := s.serveGetBundle(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	old := get(newSrv(nil), nil)
+	if old.Status != sync.BundleOK {
+		t.Fatalf("first GetBundle = %+v", old)
+	}
+	// Restart with a probe sink in the config; the log is unchanged.
+	s2 := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: &bundle.ProbeSink{Port: 18490}})
+	fresh := get(s2, old)
+	if fresh.Status != sync.BundleOK || fresh.Seq <= old.Seq {
+		t.Fatalf("GetBundle after restart = status %d seq %d, want a new bundle", fresh.Status, fresh.Seq)
+	}
+	if got := get(s2, fresh); got.Status != sync.BundleNotModified {
+		t.Fatalf("GetBundle with this process's bundle = status %d, want not_modified", got.Status)
+	}
+}
+
 func newIssue22Server(t *testing.T, tn *testNet, clk *realClock, c Compiler) *Server {
 	t.Helper()
 	s, err := NewServer(ServerConfig{

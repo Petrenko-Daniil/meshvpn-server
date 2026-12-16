@@ -79,6 +79,11 @@ type Server struct {
 	mu      gosync.Mutex
 	secrets SecretsSnapshot
 	lastSeq map[string]uint64 // audienceKey -> monotonic Seq
+	// firstSeq is the Seq of the first bundle this process issued to an
+	// audience. Compile inputs outside the log (overlay, chains, probe
+	// sink: meshd config) are fixed for the process, so only a bundle with
+	// Seq >= firstSeq is known to reflect them (issue #22).
+	firstSeq map[string]uint64
 
 	ln        net.Listener
 	httpSrv   *http.Server
@@ -148,6 +153,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		log:      cfg.Logger,
 		secrets:  cfg.Secrets,
 		lastSeq:  make(map[string]uint64),
+		firstSeq: make(map[string]uint64),
 		syncCh:   make(chan struct{}, 1),
 		inFlight: make(map[string]bool),
 		leaseCh:  make(chan struct{}, 1),
@@ -611,8 +617,15 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 		return nil, err
 	}
 
-	// §4.4 rule 2: not modified check.
-	if len(req.KnownChainHead) == crypto.HashSize && len(req.KnownOpsDigest) == crypto.HashSize &&
+	// §4.4 rule 2: not modified check. The authority's state includes its
+	// local compile inputs: a caller whose bundle predates this process
+	// gets a fresh one even when the log is unchanged.
+	audKey := fmt.Sprintf("%d:%x", req.Audience.Kind, req.Audience.ID)
+	s.mu.Lock()
+	first, issuedHere := s.firstSeq[audKey]
+	s.mu.Unlock()
+	if issuedHere && req.KnownSeq >= first &&
+		len(req.KnownChainHead) == crypto.HashSize && len(req.KnownOpsDigest) == crypto.HashSize &&
 		bytes.Equal(req.KnownChainHead, head[:]) && bytes.Equal(req.KnownOpsDigest, opsDig[:]) {
 		return &sync.GetBundleResponse{
 			Version:   sync.ProtocolVersion,
@@ -633,7 +646,6 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 	}
 
 	// §4.4 rule 3: monotonic Seq across authorities.
-	audKey := fmt.Sprintf("%d:%x", req.Audience.Kind, req.Audience.ID)
 	s.mu.Lock()
 	seq := max(s.lastSeq[audKey], req.KnownSeq) + 1
 	s.lastSeq[audKey] = seq
@@ -670,6 +682,11 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 	if err != nil {
 		return nil, err
 	}
+	s.mu.Lock()
+	if _, ok := s.firstSeq[audKey]; !ok {
+		s.firstSeq[audKey] = seq
+	}
+	s.mu.Unlock()
 	return &sync.GetBundleResponse{
 		Version:   sync.ProtocolVersion,
 		Status:    sync.BundleOK,
