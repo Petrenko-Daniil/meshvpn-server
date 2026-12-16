@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sagernet/sing-box/adapter"
+
 	"meshvpn.local/core/node"
 	"meshvpn.local/engine/meshbox"
 	"meshvpn.local/server/keys"
@@ -222,7 +224,9 @@ func TestAdapterRollbackAndErrApplyPartial(t *testing.T) {
 	fb := &faultBackend{}
 	eng := newAdapterWithBackend(fb, ks)
 	// The first Apply rebuilds the box (egress guard rules): keep fb.
-	eng.newBackend = func(json.RawMessage, []netip.Prefix) (meshboxBackend, error) { return fb, nil }
+	eng.newBackend = func(json.RawMessage, []netip.Prefix, ...adapter.ConnectionTracker) (meshboxBackend, error) {
+		return fb, nil
+	}
 	d1 := makeDesired(1, 10001, 0)
 	if err := eng.Apply(ctx, d1); err != nil {
 		t.Fatalf("d1 Apply: %v", err)

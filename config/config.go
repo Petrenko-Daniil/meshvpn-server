@@ -157,6 +157,15 @@ type NodeConfig struct {
 	// reach, e.g. a public address behind 1:1 NAT. meshd adds the host's
 	// interface addresses and the node's overlay endpoint by itself.
 	LocalAddrs []string `json:"local_addrs,omitempty"`
+	// ExtBind4 and ExtBind6 are the fixed local addresses gateway seat
+	// outbounds dial from (ADR-0032 §5: one egress address per seat).
+	ExtBind4 string `json:"ext_bind4,omitempty"`
+	ExtBind6 string `json:"ext_bind6,omitempty"`
+	// ExtProbeTarget is the upstream HTTP probe target (ip:port answering
+	// /generate_204) that clients' probes of gateway exits are sent to
+	// through the provider. Empty: those probes fail and clients never
+	// promote the exit.
+	ExtProbeTarget string `json:"ext_probe_target,omitempty"`
 }
 
 // ProbeSinkConfig configures the node's probe-sink HTTP endpoint.
@@ -512,7 +521,32 @@ func (n *NodeConfig) validate() error {
 			return fmt.Errorf("config: node.local_addrs: invalid IP %q", a)
 		}
 	}
+	for _, c := range []struct {
+		name, v string
+		v4      bool
+	}{{"ext_bind4", n.ExtBind4, true}, {"ext_bind6", n.ExtBind6, false}} {
+		if c.v == "" {
+			continue
+		}
+		addr, err := netip.ParseAddr(c.v)
+		if err != nil || addr.Zone() != "" || addr.Is4() != c.v4 {
+			return fmt.Errorf("config: node.%s %q is invalid", c.name, c.v)
+		}
+	}
+	if n.ExtProbeTarget != "" {
+		if _, err := netip.ParseAddrPort(n.ExtProbeTarget); err != nil {
+			return fmt.Errorf("config: node.ext_probe_target %q is invalid", n.ExtProbeTarget)
+		}
+	}
 	return n.ProbeSink.validate(n.OverlayAddr)
+}
+
+// ExtOptions returns the parsed gateway seat options (validated).
+func (n *NodeConfig) ExtOptions() (bind4, bind6 netip.Addr, probe netip.AddrPort) {
+	bind4, _ = netip.ParseAddr(n.ExtBind4)
+	bind6, _ = netip.ParseAddr(n.ExtBind6)
+	probe, _ = netip.ParseAddrPort(n.ExtProbeTarget)
+	return bind4, bind6, probe
 }
 
 func (p *ProbeSinkConfig) validate(overlayAddr string) error {

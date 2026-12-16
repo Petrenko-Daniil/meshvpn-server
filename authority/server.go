@@ -640,10 +640,9 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 		return nil, err
 	}
 	chainState, _ := s.cfg.Store.ChainState(head)
-	var rawOps [][]byte
-	if req.Audience.Kind == sync.AudienceNode {
-		rawOps = s.rawOps()
-	}
+	// Node bundles carry the ops; device bundles need them for the seat
+	// projection of gateway exits (ADR-0032 §6) and never include them.
+	rawOps := s.rawOps()
 
 	// §4.4 rule 3: monotonic Seq across authorities.
 	s.mu.Lock()
