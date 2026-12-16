@@ -36,6 +36,8 @@ import (
 // The probe sink is served the same way: connections to the sink's
 // addresses and port (or, from the overlay, to loopback and that port) are
 // redirected to ProbeSinkTarget, the local listener meshd runs.
+//
+// Client connections never reach the node itself: see egress.go.
 
 // OverlayGatewayPort is the TCP port on its overlay address at which an
 // exit (Overlay.Gateway) accepts the entry→exit hop. It exists only inside
@@ -86,7 +88,8 @@ func (p boxPlan) empty() bool {
 }
 
 // planFor derives the routing plan of desired. desired must be valid.
-func planFor(desired node.DesiredNode, sink netip.AddrPort) (boxPlan, error) {
+func planFor(desired node.DesiredNode, opts Options) (boxPlan, error) {
+	sink := opts.ProbeSinkTarget
 	var p boxPlan
 	ov := desired.Overlay
 	ovTag := ""
@@ -161,14 +164,15 @@ func planFor(desired node.DesiredNode, sink netip.AddrPort) (boxPlan, error) {
 			})
 		}
 		p.Rules = append(p.Rules, map[string]any{"inbound": []string{ovTag}, "action": "reject"})
-		if ov.Gateway {
-			// The gateway never forwards into the overlay.
-			p.Rules = append(p.Rules, map[string]any{
-				"inbound": []string{gatewayInboundTag}, "ip_cidr": ovNets, "action": "reject",
-			})
-		}
 	}
-	// 3. Per-inbound egress.
+
+	// 3. Client connections (client inbounds and the exit's gateway): UDP
+	// sessions are pinned to the checked destination (egress.go).
+	guard := len(desired.Inbounds) > 0 || (ov != nil && ov.Gateway)
+	if guard {
+		p.Rules = append(p.Rules, map[string]any{"action": "route-options", "udp_connect": true})
+	}
+	// 4. Per-inbound egress.
 	byOut := map[string][]string{}
 	var order []string
 	for _, in := range desired.Inbounds {
@@ -191,7 +195,11 @@ func planFor(desired node.DesiredNode, sink netip.AddrPort) (boxPlan, error) {
 	for _, t := range order {
 		p.Rules = append(p.Rules, map[string]any{"inbound": byOut[t], "action": "route", "outbound": t})
 	}
-	// 4. Open-proxy guard: other connections never reach overlay addresses
+	// 5. Direct egress never reaches the node itself (issue #20, egress.go).
+	if guard {
+		p.Rules = append(p.Rules, egressGuardRules(desired, opts, ovNets)...)
+	}
+	// 6. Open-proxy guard: other connections never reach overlay addresses
 	// from the host network.
 	if len(ovNets) > 0 {
 		p.Rules = append(p.Rules, map[string]any{"ip_cidr": ovNets, "action": "reject"})

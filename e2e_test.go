@@ -340,15 +340,15 @@ func TestEndToEndMeshctlAuthorityNodeMeshbox(t *testing.T) {
 	}
 
 	epTag := compile.InboundTag([]byte("ep1"))
-	inbounds := mbSrv.Inbounds()
+	inbounds := eng.Server().Inbounds()
 	if len(inbounds) != 1 || inbounds[0] != epTag {
 		t.Fatalf("meshbox Inbounds() = %v, want [%s]", inbounds, epTag)
 	}
-	gotPort, err := mbSrv.InboundPort(epTag)
+	gotPort, err := eng.Server().InboundPort(epTag)
 	if err != nil || gotPort != epPort {
 		t.Fatalf("meshbox InboundPort(%s) = (%d, %v), want %d", epTag, gotPort, err, epPort)
 	}
-	mbUsers, err := mbSrv.Users(epTag)
+	mbUsers, err := eng.Server().Users(epTag)
 	if err != nil || len(mbUsers) != 1 || mbUsers[0].UUID == "" {
 		t.Fatalf("meshbox Users(%s) = (%+v, %v), want 1 active user", epTag, mbUsers, err)
 	}
@@ -487,7 +487,7 @@ func TestEndToEndMeshctlAuthorityNodeMeshbox(t *testing.T) {
 		t.Fatalf("post-revoke node SyncOnce: %v", err)
 	}
 
-	mbUsersAfter, err := mbSrv.Users(epTag)
+	mbUsersAfter, err := eng.Server().Users(epTag)
 	if err != nil {
 		t.Fatalf("meshbox Users(%s) after revoke: %v", epTag, err)
 	}

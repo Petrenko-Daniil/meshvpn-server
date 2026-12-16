@@ -64,6 +64,15 @@ type Options struct {
 	// probesink.Server). When set, connections to DesiredNode.ProbeSink are
 	// redirected to it; when zero the probe sink is not served by the box.
 	ProbeSinkTarget netip.AddrPort
+	// AllowPrivateEgress lets clients reach private destinations: RFC 1918,
+	// RFC 6598 shared address space and IPv6 ULA. By default they are
+	// rejected (issue #20). Loopback, link-local, multicast, the node's own
+	// addresses, the overlay and the AWG pools are rejected regardless.
+	AllowPrivateEgress bool
+	// LocalAddrs are the node's own addresses (interface addresses, a
+	// public address behind 1:1 NAT). Client connections never reach them.
+	// Listen addresses of inbounds are added automatically.
+	LocalAddrs []netip.Addr
 }
 
 // NewAdapter constructs a ServerEngine adapter around a started (or startable)
@@ -125,7 +134,7 @@ func (a *Adapter) Apply(ctx context.Context, desired node.DesiredNode) error {
 		return nil
 	}
 
-	plan, err := planFor(desired, a.opts.ProbeSinkTarget)
+	plan, err := planFor(desired, a.opts)
 	if err != nil {
 		return err
 	}
@@ -316,7 +325,7 @@ func (a *Adapter) rebuildLastGoodLocked() error {
 	if !a.hasApplied {
 		return nil
 	}
-	plan, err := planFor(a.lastGood, a.opts.ProbeSinkTarget)
+	plan, err := planFor(a.lastGood, a.opts)
 	if err != nil {
 		return err
 	}
@@ -506,6 +515,17 @@ func (a *Adapter) Sessions(ctx context.Context) ([]node.SessionInfo, error) {
 		return strings.Compare(x.UserKey, y.UserKey)
 	})
 	return out, nil
+}
+
+// Server returns the running meshbox server, or nil when the backend is not
+// one. It changes when a routing change rebuilds the box: the first Apply
+// with client inbounds always does (egress guard, issue #20), so callers
+// must not keep the *meshbox.Server passed to NewAdapter.
+func (a *Adapter) Server() *meshbox.Server {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	srv, _ := a.srv.(*meshbox.Server)
+	return srv
 }
 
 // Close closes the underlying meshbox Server.

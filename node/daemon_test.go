@@ -306,7 +306,7 @@ func TestAuthorityAndNodeConvergeUsersWithinOneSyncRound(t *testing.T) {
 	if err := nd.SyncOnce(ctx); err != nil {
 		t.Fatalf("initial SyncOnce: %v", err)
 	}
-	users, err := mbSrv.Users("xhttp-in")
+	users, err := eng.Server().Users("xhttp-in")
 	if err != nil || len(users) != 0 {
 		t.Fatalf("initial users = (%+v, %v), want 0", users, err)
 	}
@@ -365,7 +365,7 @@ func TestAuthorityAndNodeConvergeUsersWithinOneSyncRound(t *testing.T) {
 	if err := nd.SyncOnce(ctx); err != nil {
 		t.Fatalf("SyncOnce after SubmitOp: %v", err)
 	}
-	users, err = mbSrv.Users("xhttp-in")
+	users, err = eng.Server().Users("xhttp-in")
 	if err != nil || len(users) != 1 {
 		t.Fatalf("users after 1 sync round = (%+v, %v), want 1 user", users, err)
 	}
@@ -380,7 +380,7 @@ func TestAuthorityAndNodeConvergeUsersWithinOneSyncRound(t *testing.T) {
 	if err := nd.SyncOnce(ctx); err != nil {
 		t.Fatalf("SyncOnce after revoke: %v", err)
 	}
-	users, err = mbSrv.Users("xhttp-in")
+	users, err = eng.Server().Users("xhttp-in")
 	if err != nil || len(users) != 0 {
 		t.Fatalf("users after revoke = (%+v, %v), want 0 users", users, err)
 	}

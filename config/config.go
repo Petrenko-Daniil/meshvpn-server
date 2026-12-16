@@ -145,6 +145,13 @@ type NodeConfig struct {
 	PollJitter   Duration        `json:"poll_jitter,omitempty"`
 	LogLevel     string          `json:"log_level,omitempty"`
 	ProbeSink    ProbeSinkConfig `json:"probe_sink,omitempty"`
+	// AllowPrivateEgress lets clients reach private destinations (RFC 1918,
+	// RFC 6598, IPv6 ULA) through this node. Default false (issue #20).
+	AllowPrivateEgress bool `json:"allow_private_egress,omitempty"`
+	// LocalAddrs are more of the node's own addresses that clients must not
+	// reach, e.g. a public address behind 1:1 NAT. meshd adds the host's
+	// interface addresses and the node's overlay endpoint by itself.
+	LocalAddrs []string `json:"local_addrs,omitempty"`
 }
 
 // ProbeSinkConfig configures the node's probe-sink HTTP endpoint.
@@ -488,6 +495,12 @@ func (n *NodeConfig) validate() error {
 	case "trace", "debug", "info", "warn", "error", "fatal", "panic":
 	default:
 		return fmt.Errorf("config: node.log_level %q is invalid", n.LogLevel)
+	}
+	for _, a := range n.LocalAddrs {
+		addr, err := netip.ParseAddr(a)
+		if err != nil || addr.Zone() != "" {
+			return fmt.Errorf("config: node.local_addrs: invalid IP %q", a)
+		}
 	}
 	return n.ProbeSink.validate(n.OverlayAddr)
 }

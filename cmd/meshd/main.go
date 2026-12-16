@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -24,6 +26,7 @@ import (
 
 	"meshvpn.local/core/bundle"
 	"meshvpn.local/core/chain"
+	"meshvpn.local/core/compile"
 	"meshvpn.local/core/env"
 	"meshvpn.local/core/sync"
 	"meshvpn.local/engine/meshbox"
@@ -241,8 +244,10 @@ func runDaemonWithPoll(ctx context.Context, cfg *config.Config, stderr io.Writer
 			return err
 		}
 		eng, err := srvengine.NewAdapterWithOptions(mbSrv, ks, srvengine.Options{
-			LogLevel:        cfg.Node.LogLevel,
-			ProbeSinkTarget: probeSinkTarget(cfg.Node.ProbeSink),
+			LogLevel:           cfg.Node.LogLevel,
+			ProbeSinkTarget:    probeSinkTarget(cfg.Node.ProbeSink),
+			AllowPrivateEgress: cfg.Node.AllowPrivateEgress,
+			LocalAddrs:         nodeLocalAddrs(cfg.Node, overlay, ks.NodeID[:], hostAddrs()),
 		})
 		if err != nil {
 			_ = mbSrv.Close()
@@ -333,6 +338,51 @@ func probeSinkTarget(cfg config.ProbeSinkConfig) netip.AddrPort {
 		return netip.AddrPort{}
 	}
 	return ap
+}
+
+// hostAddrs returns the addresses of the host's interfaces, read once at
+// startup.
+func hostAddrs() []netip.Addr {
+	ifAddrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	var out []netip.Addr
+	for _, a := range ifAddrs {
+		if ipn, ok := a.(*net.IPNet); ok {
+			if ip, ok := netip.AddrFromSlice(ipn.IP); ok {
+				out = append(out, ip.Unmap())
+			}
+		}
+	}
+	return out
+}
+
+// nodeLocalAddrs returns the node's own addresses that clients must not
+// reach through it (issue #20): the host's interface addresses, the
+// configured node.local_addrs and the node's overlay endpoint, which is
+// usually its public address.
+func nodeLocalAddrs(cfg *config.NodeConfig, ov *compile.Overlay, nodeID []byte, host []netip.Addr) []netip.Addr {
+	out := make([]netip.Addr, 0, len(host))
+	for _, a := range host {
+		out = append(out, a.Unmap())
+	}
+	if cfg != nil {
+		for _, s := range cfg.LocalAddrs {
+			if a, err := netip.ParseAddr(s); err == nil {
+				out = append(out, a.Unmap())
+			}
+		}
+	}
+	if ov != nil {
+		for _, n := range ov.Nodes {
+			if bytes.Equal(n.ID, nodeID) && n.Endpoint.IsValid() {
+				out = append(out, n.Endpoint.Addr().Unmap())
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b netip.Addr) int { return a.Compare(b) })
+	return slices.Compact(out)
 }
 
 func probeSinkFromConfig(cfg config.ProbeSinkConfig) *bundle.ProbeSink {
