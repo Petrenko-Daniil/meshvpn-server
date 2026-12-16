@@ -38,14 +38,15 @@ func overlayPub(t *testing.T, hexPub string) string {
 	return base64.StdEncoding.EncodeToString(b)
 }
 
-func newChainAdapter(t *testing.T, sink netip.AddrPort) (*Adapter, string) {
+func newChainAdapter(t *testing.T, opts Options) (*Adapter, string) {
 	t.Helper()
 	ks := testKeySet(t)
 	srv, err := meshbox.NewServer(meshbox.ServerConfig{LogLevel: "error"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := NewAdapterWithOptions(srv, ks, Options{LogLevel: "error", ProbeSinkTarget: sink})
+	opts.LogLevel = "error"
+	a, err := NewAdapterWithOptions(srv, ks, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,20 +152,22 @@ func eventually(t *testing.T, d time.Duration, f func() error) {
 
 // TestChainEntryExitThroughRealMeshbox runs client → entry meshbox (public
 // Hysteria2 inbound, Outbound = overlay via the exit) → exit meshbox (overlay
-// gateway) → httptest target, and the exit's probe sink end to end. With the
-// exit gone the entry does not fall back to its own direct egress.
+// gateway) → httptest target, and the exit's probe sink end to end. The
+// exit's loopback services stay unreachable through the chain (issue #20).
+// With the exit gone the entry does not fall back to its own direct egress.
 func TestChainEntryExitThroughRealMeshbox(t *testing.T) {
 	t.Parallel()
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, "chained")
-	}))
-	defer target.Close()
+	// The "internet": a non-loopback address of the host (private, so the
+	// nodes allow private egress). Without one the target checks are
+	// skipped; the guard itself is covered by the loopback denials.
+	target := startExternalTarget(t, "chained")
+	exitLocal := startLocalService(t)
 
 	sink := startProbeSink(t)
 	entry := &chainNode{id: strings.Repeat("e", 64), ov: netip.MustParsePrefix("100.64.0.1/24"), wgPort: freeUDPPort(t)}
 	exit := &chainNode{id: strings.Repeat("f", 64), ov: netip.MustParsePrefix("100.64.0.2/24"), wgPort: freeUDPPort(t)}
-	entry.adapter, entry.pub = newChainAdapter(t, netip.AddrPort{})
-	exit.adapter, exit.pub = newChainAdapter(t, sink)
+	entry.adapter, entry.pub = newChainAdapter(t, Options{AllowPrivateEgress: true})
+	exit.adapter, exit.pub = newChainAdapter(t, Options{AllowPrivateEgress: true, ProbeSinkTarget: sink})
 
 	ctx := context.Background()
 	exitDesired := node.DesiredNode{
@@ -202,17 +205,20 @@ func TestChainEntryExitThroughRealMeshbox(t *testing.T) {
 	}
 
 	client := startChainClient(t, hyPort, password)
+	sinkURL := fmt.Sprintf("http://%s/generate_204", net.JoinHostPort(exit.ov.Addr().String(), fmt.Sprint(chainSinkPort)))
 	eventually(t, 10*time.Second, func() error {
-		code, body, err := getBody(client, target.URL)
-		if err != nil || code != http.StatusOK || body != "chained" {
-			return fmt.Errorf("chained GET: code=%d body=%q err=%w", code, body, err)
+		if code, _, err := getBody(client, sinkURL); err != nil || code != http.StatusNoContent {
+			return fmt.Errorf("end-to-end probe through the chain: code=%d err=%w", code, err)
 		}
 		return nil
 	})
-	sinkURL := fmt.Sprintf("http://%s/generate_204", net.JoinHostPort(exit.ov.Addr().String(), fmt.Sprint(chainSinkPort)))
-	if code, _, err := getBody(client, sinkURL); err != nil || code != http.StatusNoContent {
-		t.Fatalf("end-to-end probe through the chain: code=%d err=%v", code, err)
+	if target != "" {
+		if code, body, err := getBody(client, target); err != nil || code != http.StatusOK || body != "chained" {
+			t.Fatalf("chained GET: code=%d body=%q err=%v", code, body, err)
+		}
 	}
+	// The exit's loopback services are not reachable through the chain.
+	assertUnreachable(t, client, exitLocal, "the exit's loopback service")
 	// The entry's clients cannot use the exit's gateway port directly.
 	gwURL := fmt.Sprintf("http://%s/", net.JoinHostPort(exit.ov.Addr().String(), fmt.Sprint(OverlayGatewayPort)))
 	if code, _, err := getBody(client, gwURL); err == nil && code != 0 && code < 500 {
@@ -237,8 +243,13 @@ func TestChainEntryExitThroughRealMeshbox(t *testing.T) {
 	if err := exit.adapter.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if code, body, err := getBody(client, target.URL); err == nil && body == "chained" {
-		t.Fatalf("request succeeded without the exit: code=%d", code)
+	if code, _, err := getBody(client, sinkURL); err == nil && code == http.StatusNoContent {
+		t.Fatal("probe succeeded without the exit")
+	}
+	if target != "" {
+		if code, body, err := getBody(client, target); err == nil && body == "chained" {
+			t.Fatalf("request succeeded without the exit: code=%d", code)
+		}
 	}
 
 	// Removing the chain rebuilds the entry with direct egress.
@@ -248,9 +259,12 @@ func TestChainEntryExitThroughRealMeshbox(t *testing.T) {
 	if err := entry.adapter.Apply(ctx, entryDesired); err != nil {
 		t.Fatalf("entry Apply without chain: %v", err)
 	}
+	if target == "" {
+		return
+	}
 	client = startChainClient(t, hyPort, password)
 	eventually(t, 10*time.Second, func() error {
-		code, body, err := getBody(client, target.URL)
+		code, body, err := getBody(client, target)
 		if err != nil || body != "chained" {
 			return fmt.Errorf("direct GET after unchain: code=%d body=%q err=%w", code, body, err)
 		}
@@ -272,7 +286,7 @@ func TestPlanForRules(t *testing.T) {
 		},
 		Outbounds: []node.Outbound{{Tag: "via", Kind: node.OutboundOverlay, Peer: ex}, {Tag: "dir", Kind: node.OutboundDirect}},
 	}
-	p, err := planFor(d, netip.AddrPort{})
+	p, err := planFor(d, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +309,7 @@ func TestPlanForRules(t *testing.T) {
 	if !(boxPlan{}).empty() || p.empty() {
 		t.Fatal("empty() is wrong")
 	}
-	if _, err := planFor(node.DesiredNode{Outbounds: []node.Outbound{{Tag: "x", Kind: node.OutboundOverlay, Peer: ex}}}, netip.AddrPort{}); err == nil {
+	if _, err := planFor(node.DesiredNode{Outbounds: []node.Outbound{{Tag: "x", Kind: node.OutboundOverlay, Peer: ex}}}, Options{}); err == nil {
 		t.Fatal("overlay outbound without overlay accepted")
 	}
 }

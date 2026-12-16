@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/netip"
@@ -125,7 +126,8 @@ func TestAdapterApplyWithRealMeshbox(t *testing.T) {
 	if err := eng.Apply(ctx, d2); err != nil {
 		t.Fatalf("update users Apply: %v", err)
 	}
-	users, err := srv.Users("xhttp-in")
+	// The first Apply rebuilt the box with the egress guard (issue #20).
+	users, err := eng.srv.(*meshbox.Server).Users("xhttp-in")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,6 +221,8 @@ func TestAdapterRollbackAndErrApplyPartial(t *testing.T) {
 
 	fb := &faultBackend{}
 	eng := newAdapterWithBackend(fb, ks)
+	// The first Apply rebuilds the box (egress guard rules): keep fb.
+	eng.newBackend = func(json.RawMessage) (meshboxBackend, error) { return fb, nil }
 	d1 := makeDesired(1, 10001, 0)
 	if err := eng.Apply(ctx, d1); err != nil {
 		t.Fatalf("d1 Apply: %v", err)
