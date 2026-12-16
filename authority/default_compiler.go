@@ -26,6 +26,9 @@ type DefaultCompiler struct {
 	// Overlay supplies the entry→exit chains issued as two-hop candidate
 	// paths in device views (compile.ChainPaths); nil issues none.
 	Overlay *compile.Overlay
+	// Snapshots supplies the opened resource snapshots for gateway
+	// delivery of external seats (ADR-0032 §6); nil delivers none.
+	Snapshots SnapshotSource
 }
 
 // viewInput is defaultViewInput plus the chain paths of st.
@@ -123,6 +126,19 @@ func (c *DefaultCompiler) compileNodeBundle(req BundleRequest) (*bundle.NetworkB
 		nodeSlots = slots
 	}
 
+	seats, err := c.gatewaySeats(req)
+	if err != nil {
+		return nil, fmt.Errorf("authority: gateway seats: %w", err)
+	}
+	var pk *crypto.BoxPublicKey
+	if len(boxPubRaw) == crypto.BoxKeySize {
+		pk = &boxPK
+	}
+	extCreds, err := c.nodeExtCreds(req, seats, nodeID, pk)
+	if err != nil {
+		return nil, err
+	}
+
 	nodeOps := filterNodeOps(nodeID, req.RawOps)
 
 	return &bundle.NetworkBundle{
@@ -137,6 +153,8 @@ func (c *DefaultCompiler) compileNodeBundle(req BundleRequest) (*bundle.NetworkB
 		Ops:       nodeOps,
 		NodeKeys:  nodeKeys,
 		NodeSlots: nodeSlots,
+
+		NodeExtCreds: extCreds,
 	}, nil
 }
 
@@ -193,6 +211,9 @@ func (c *DefaultCompiler) compileDeviceBundle(req BundleRequest) (*bundle.Networ
 	vin, err := c.viewInput(st, bundle.VariantLogical)
 	if err != nil {
 		return nil, err
+	}
+	if vin.Gateway, err = c.gatewaySeats(req); err != nil {
+		return nil, fmt.Errorf("authority: gateway seats: %w", err)
 	}
 	view, dc, err := compile.DeviceBundle(st, issuerSecretsFromSnapshot(req.Secrets), devID, vin, nowUnixSec)
 	if err != nil {
