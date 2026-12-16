@@ -10,6 +10,8 @@ import (
 	"net/netip"
 	"slices"
 
+	"github.com/sagernet/sing-box/adapter"
+
 	"meshvpn.local/core/node"
 	"meshvpn.local/engine/meshbox"
 )
@@ -68,6 +70,14 @@ type boxPlan struct {
 	// (egress.go); nil without the guard. The guard reject rule carries the
 	// same ranges, so the key leaves them out.
 	UDPGuard []netip.Prefix `json:"-"`
+	// Seats are the gateway seats (ext.go): their loopback SOCKS5 inbounds
+	// and provider outbounds.
+	Seats []seatPlan `json:"seats,omitempty"`
+	// seatPorts are the loopback ports of the seat inbounds, picked when
+	// the box is built.
+	seatPorts map[string]uint16
+	// skipped are the seat endpoints that could not be mapped.
+	skipped []ExtSkip
 }
 
 // placeholderKey returns a throwaway WireGuard private key for the
@@ -88,7 +98,7 @@ func (p boxPlan) key() string {
 // empty reports whether the plan equals a default meshbox server config
 // (direct outbound, final direct): the box the caller of NewAdapter made.
 func (p boxPlan) empty() bool {
-	return len(p.Outbounds) == 0 && len(p.Rules) == 0 && !p.Gateway && p.Overlay == ""
+	return len(p.Outbounds) == 0 && len(p.Rules) == 0 && !p.Gateway && p.Overlay == "" && len(p.Seats) == 0
 }
 
 // planFor derives the routing plan of desired. desired must be valid.
@@ -136,6 +146,11 @@ func planFor(desired node.DesiredNode, opts Options) (boxPlan, error) {
 			return boxPlan{}, fmt.Errorf("server/engine: outbound %q: unknown kind %q", o.Tag, o.Kind)
 		}
 	}
+
+	// 0. Gateway seats (ext.go): before every other rule.
+	extRules, skipped := extPlan(&p, desired, opts)
+	p.Rules = append(p.Rules, extRules...)
+	p.skipped = skipped
 
 	// 1. Probe sink: redirect to the local sink listener.
 	if ps := desired.ProbeSink; ps.Enabled && sink.IsValid() {
@@ -243,6 +258,15 @@ func (p boxPlan) rawConfig(logLevel string, gwPort uint16) (json.RawMessage, err
 	}
 	rules := make([]any, 0, len(p.Rules))
 	for _, r := range p.Rules {
+		if in, ok := r[seatPortKey].(string); ok {
+			c := make(map[string]any, len(r))
+			for k, v := range r {
+				c[k] = v
+			}
+			delete(c, seatPortKey)
+			c["override_port"] = p.seatPorts[in]
+			r = c
+		}
 		if r["override_address"] == "127.0.0.1" && r["override_port"] == nil {
 			c := make(map[string]any, len(r)+1)
 			for k, v := range r {
@@ -274,10 +298,19 @@ func (p boxPlan) rawConfig(logLevel string, gwPort uint16) (json.RawMessage, err
 			"address": p.OverlayAddrs, "private_key": key, "peers": []any{},
 		}}
 	}
+	var inbounds []any
 	if p.Gateway {
-		cfg["inbounds"] = []any{map[string]any{
+		inbounds = append(inbounds, map[string]any{
 			"type": "socks", "tag": gatewayInboundTag, "listen": "127.0.0.1", "listen_port": gwPort,
-		}}
+		})
+	}
+	for _, s := range p.Seats {
+		inbounds = append(inbounds, map[string]any{
+			"type": "socks", "tag": s.Inbound, "listen": "127.0.0.1", "listen_port": p.seatPorts[s.Inbound],
+		})
+	}
+	if inbounds != nil {
+		cfg["inbounds"] = inbounds
 	}
 	return json.Marshal(cfg)
 }
@@ -293,10 +326,13 @@ func pickLoopbackTCPPort() (uint16, error) {
 
 // defaultBackend creates and starts a meshbox server from raw. A non-nil
 // udpGuard installs the per-packet UDP guard for those ranges (egress.go).
-func defaultBackend(raw json.RawMessage, udpGuard []netip.Prefix) (meshboxBackend, error) {
+func defaultBackend(raw json.RawMessage, udpGuard []netip.Prefix, trackers ...adapter.ConnectionTracker) (meshboxBackend, error) {
 	srv, err := meshbox.NewServer(meshbox.ServerConfig{RawConfig: raw})
 	if err != nil {
 		return nil, err
+	}
+	for _, t := range trackers {
+		srv.Box().Router().AppendTracker(t)
 	}
 	if udpGuard != nil {
 		installUDPGuard(srv, udpGuard)

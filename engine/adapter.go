@@ -11,10 +11,13 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/sagernet/sing-box/adapter"
 
 	"meshvpn.local/core/node"
 	"meshvpn.local/engine/meshbox"
@@ -44,7 +47,9 @@ type Adapter struct {
 	resolver keys.KeyResolver
 	opts     Options
 	// newBackend creates and starts a box from a base config (rebuilds).
-	newBackend func(raw json.RawMessage, udpGuard []netip.Prefix) (meshboxBackend, error)
+	newBackend func(raw json.RawMessage, udpGuard []netip.Prefix, trackers ...adapter.ConnectionTracker) (meshboxBackend, error)
+	// usage counts the bytes of gateway seats across rebuilds (ext.go).
+	usage seatUsage
 	// planKey is the routing plan of the running box (boxPlan.key).
 	planKey string
 
@@ -54,6 +59,8 @@ type Adapter struct {
 	lastGood   node.DesiredNode
 	// activeCredKeys tracks inboundTag -> userKey -> meshboxKey -> Credential.
 	activeCredKeys map[string]map[string]map[string]node.Credential
+	// extSkipped are the seat endpoints of lastGood the box cannot run.
+	extSkipped []ExtSkip
 }
 
 // Options configures an Adapter.
@@ -73,6 +80,18 @@ type Options struct {
 	// public address behind 1:1 NAT). Client connections never reach them.
 	// Listen addresses of inbounds are added automatically.
 	LocalAddrs []netip.Addr
+	// ExtBind4 and ExtBind6, when set, are the fixed local addresses that
+	// every gateway seat outbound dials from (ADR-0032 §5 invariant 3: one
+	// egress address per seat on multi-address hosts).
+	ExtBind4, ExtBind6 netip.Addr
+	// ExtProbeTarget is the upstream probe target (an HTTP server answering
+	// /generate_204) that clients' probes of a gateway exit are sent to
+	// through the provider. Zero: such probes are rejected and the exit is
+	// never promoted by clients.
+	ExtProbeTarget netip.AddrPort
+	// AllowPrivateExt lets seat outbounds dial private and loopback
+	// provider addresses (tests and labs only).
+	AllowPrivateExt bool
 }
 
 // NewAdapter constructs a ServerEngine adapter around a started (or startable)
@@ -175,6 +194,7 @@ func (a *Adapter) Apply(ctx context.Context, desired node.DesiredNode) error {
 
 	a.lastGood = desired.Clone()
 	a.hasApplied = true
+	a.extSkipped = plan.skipped
 	a.rebuildActiveCredKeysLocked(builtIn)
 	return nil
 }
@@ -261,6 +281,14 @@ func (a *Adapter) applyOverlayLocked(builtOverlay *meshbox.AWGInbound) error {
 // carries plan, then installs the overlay (first: the overlay outbounds
 // resolve their detour on first use) and all inbounds.
 func (a *Adapter) rebuildLocked(plan boxPlan, builtIn []builtInbound, builtOverlay *meshbox.AWGInbound) error {
+	plan.seatPorts = map[string]uint16{}
+	for _, s := range plan.Seats {
+		p, err := pickLoopbackTCPPort()
+		if err != nil {
+			return fmt.Errorf("server/engine: seat port: %w", err)
+		}
+		plan.seatPorts[s.Inbound] = p
+	}
 	var gw uint16
 	if plan.Gateway {
 		p, err := pickLoopbackTCPPort()
@@ -277,7 +305,7 @@ func (a *Adapter) rebuildLocked(plan boxPlan, builtIn []builtInbound, builtOverl
 	// first (new-before-old binding is impossible here).
 	_ = a.srv.Close()
 	a.activeCredKeys = make(map[string]map[string]map[string]node.Credential)
-	srv, err := a.newBackend(raw, plan.UDPGuard)
+	srv, err := a.newBackend(raw, plan.UDPGuard, &a.usage)
 	if err != nil {
 		a.planKey = ""
 		return fmt.Errorf("server/engine: rebuild meshbox: %w", err)
@@ -904,6 +932,9 @@ func equalDesired(a, b node.DesiredNode) bool {
 		return false
 	}
 	if !slices.Equal(a.Outbounds, b.Outbounds) {
+		return false
+	}
+	if !reflect.DeepEqual(a.ExtOutbounds, b.ExtOutbounds) {
 		return false
 	}
 	return probeSinkEqual(a.ProbeSink, b.ProbeSink)
