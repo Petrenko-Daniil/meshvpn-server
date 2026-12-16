@@ -288,6 +288,7 @@ The entry terminates client connections and forwards all egress of its inbounds 
 - **Overlay UDP (`listen_port`, e.g. `18900/udp`):** AWG link between entry and exit; open in the host firewall for peers when `endpoint` is set.
 - **Overlay hop (`exit_overlay:1080`):** plain SOCKS5 (UDP-over-TCP, no nested TLS) inside the AWG netstack; binds no host socket, and all other overlay destinations are rejected except the probe sink.
 - **Probe sink (e.g. `8080/tcp` inside overlay):** redirected on the exit to `node.probe_sink.listen_addr`.
+- **Issued probe sink:** the authority tells clients where the sink is (`ClientView.ProbeSink`) from `authority.probe_sink` (`port`, optional loopback `addrs[0]`, `paths`), else from `node.probe_sink` of the same `meshd`. Without either, native clients have no probe target. Use the same port on every exit.
 
 ### Limitations
 

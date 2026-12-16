@@ -210,3 +210,21 @@ func TestNodeLocalAddrs(t *testing.T) {
 		t.Fatalf("nodeLocalAddrs = %v, want %v", got, want)
 	}
 }
+
+// TestIssuedProbeSink: the authority issues authority.probe_sink, else the
+// node's probe sink; the port may come from listen_addr alone (issue #22).
+func TestIssuedProbeSink(t *testing.T) {
+	nodeSink := config.ProbeSinkConfig{Enabled: true, ListenAddr: "127.0.0.1:18490", Addrs: []string{"127.0.0.1"}}
+	cfg := &config.Config{Authority: &config.AuthorityConfig{}, Node: &config.NodeConfig{ProbeSink: nodeSink}}
+	ps := issuedProbeSink(cfg)
+	if ps == nil || ps.Port != 18490 || !bytes.Equal(ps.Address, []byte{127, 0, 0, 1}) {
+		t.Fatalf("node fallback = %+v", ps)
+	}
+	cfg.Authority.ProbeSink = &config.ProbeSinkConfig{Enabled: true, Port: 8080}
+	if ps := issuedProbeSink(cfg); ps == nil || ps.Port != 8080 || ps.Address != nil {
+		t.Fatalf("authority.probe_sink = %+v", ps)
+	}
+	if ps := issuedProbeSink(&config.Config{Authority: &config.AuthorityConfig{}}); ps != nil {
+		t.Fatalf("no probe sink configured = %+v", ps)
+	}
+}

@@ -105,6 +105,11 @@ type AuthorityConfig struct {
 	SecretGen           uint64            `json:"secret_gen,omitempty"`
 	Secrets             *AuthoritySecrets `json:"secrets,omitempty"`
 	SecretsFile         string            `json:"secrets_file,omitempty"`
+	// ProbeSink is the network's probe-sink convention issued to clients in
+	// ClientView.ProbeSink (spec/bundle §4.2.1): port, optional loopback
+	// address and paths; listen_addr only supplies the port. Nil falls back
+	// to node.probe_sink of the same meshd.
+	ProbeSink *ProbeSinkConfig `json:"probe_sink,omitempty"`
 }
 
 // AuthoritySecrets holds authority secret keys (hex-encoded 32-byte values)
@@ -430,6 +435,11 @@ func (a *AuthorityConfig) validate() error {
 	}
 	if a.BundleTTL.Duration() <= 0 {
 		return errors.New("config: authority.bundle_ttl must be > 0")
+	}
+	if a.ProbeSink != nil {
+		if err := a.ProbeSink.validate(""); err != nil {
+			return fmt.Errorf("config: authority.probe_sink: %w", err)
+		}
 	}
 	if a.SecretGen > 1<<63-1 {
 		return errors.New("config: authority.secret_gen exceeds 2^63-1")

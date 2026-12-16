@@ -248,7 +248,7 @@ func runDaemonWithPoll(ctx context.Context, cfg *config.Config, stderr io.Writer
 			return err
 		}
 		authSrv, err = authority.NewServer(authority.ServerConfig{
-			Compiler:            &authority.DefaultCompiler{Rand: rnd, Overlay: overlay},
+			Compiler:            &authority.DefaultCompiler{Rand: rnd, Overlay: overlay, ProbeSink: issuedProbeSink(cfg)},
 			NetworkID:           netID,
 			AuthorityID:         ks.NodeID,
 			SignKey:             ks.SignKey,
@@ -426,12 +426,34 @@ func nodeLocalAddrs(cfg *config.NodeConfig, ov *compile.Overlay, nodeID []byte, 
 	return slices.Compact(out)
 }
 
+// issuedProbeSink is the probe-sink convention the authority issues to
+// clients: authority.probe_sink, else node.probe_sink of this meshd (issue
+// #22: without it clients have no probe target).
+func issuedProbeSink(cfg *config.Config) *bundle.ProbeSink {
+	if cfg.Authority != nil && cfg.Authority.ProbeSink != nil {
+		return probeSinkFromConfig(*cfg.Authority.ProbeSink)
+	}
+	if cfg.Node != nil {
+		return probeSinkFromConfig(cfg.Node.ProbeSink)
+	}
+	return nil
+}
+
 func probeSinkFromConfig(cfg config.ProbeSinkConfig) *bundle.ProbeSink {
-	if !cfg.Enabled || cfg.Port == 0 {
+	if !cfg.Enabled {
+		return nil
+	}
+	port := cfg.Port
+	if port == 0 {
+		if ap, err := netip.ParseAddrPort(cfg.ListenAddr); err == nil {
+			port = ap.Port()
+		}
+	}
+	if port == 0 {
 		return nil
 	}
 	ps := &bundle.ProbeSink{
-		Port:  cfg.Port,
+		Port:  port,
 		Paths: cfg.Paths,
 	}
 	if len(cfg.Addrs) > 0 {

@@ -26,11 +26,22 @@ type DefaultCompiler struct {
 	// Overlay supplies the entry→exit chains issued as two-hop candidate
 	// paths in device views (compile.ChainPaths); nil issues none.
 	Overlay *compile.Overlay
+	// ProbeSink is the network's probe-sink convention issued in
+	// ClientView.ProbeSink (spec/bundle §4.2.1); nil issues none, and
+	// clients then have no probe target.
+	ProbeSink *bundle.ProbeSink
 }
 
-// viewInput is defaultViewInput plus the chain paths of st.
+// viewInput is defaultViewInput plus the chain paths of st and the probe
+// sink.
 func (c *DefaultCompiler) viewInput(st *compile.State, variant bundle.Variant) (compile.ViewInput, error) {
 	in := defaultViewInput(variant)
+	if c.ProbeSink != nil {
+		ps := *c.ProbeSink
+		ps.Address = bytes.Clone(ps.Address)
+		ps.Paths = slices.Clone(ps.Paths)
+		in.ProbeSink = &ps
+	}
 	paths, err := compile.ChainPaths(st, c.Overlay)
 	if err != nil {
 		return in, fmt.Errorf("authority: chain paths: %w", err)
