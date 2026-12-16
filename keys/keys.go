@@ -3,6 +3,7 @@
 package keys
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -21,6 +22,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -41,6 +43,14 @@ const (
 	fileHy2Cert    = "hy2.crt"
 	filePublicJSON = "public.json"
 )
+
+// Hy2ServerName is the TLS server name of the self-signed Hysteria2
+// certificate. It is the certificate's only DNS subjectAltName (and its
+// Common Name), so Hysteria2 profiles must set the "sni" parameter to this
+// value: clients that verify the server name (the official hysteria CLI
+// rejects certificates without SANs) then accept the certificate together
+// with the pinSHA256 / SPKI pin.
+const Hy2ServerName = "meshvpn-hy2"
 
 // InitOptions configures key generation in InitKeys.
 type InitOptions struct {
@@ -84,6 +94,9 @@ type KeySet struct {
 	Hy2KeyPEM     string
 	Hy2CertSHA256 [32]byte
 	Hy2SPKISHA256 [32]byte
+	// Hy2CertHasSANs is false for a hy2.crt issued without the
+	// Hy2ServerName subjectAltName; see RenewHy2Cert.
+	Hy2CertHasSANs bool
 }
 
 // KeyResolver resolves logical KeyRef names from DesiredNode to local key material.
@@ -320,7 +333,103 @@ func LoadKeys(dir string) (*KeySet, error) {
 		Hy2KeyPEM:     string(hy2KeyRaw),
 		Hy2CertSHA256: sha256.Sum256(block.Bytes),
 		Hy2SPKISHA256: sha256.Sum256(hy2Cert.RawSubjectPublicKeyInfo),
+
+		Hy2CertHasSANs: slices.Contains(hy2Cert.DNSNames, Hy2ServerName),
 	}, nil
+}
+
+// Hy2CertInfo describes the Hysteria2 certificate after RenewHy2Cert. All
+// values are lowercase hexadecimal, as in PublicInfo.
+type Hy2CertInfo struct {
+	Renewed       bool   `json:"renewed"`
+	Hy2CertSHA256 string `json:"hy2_cert_sha256"`
+	Hy2PublicKey  string `json:"hy2_public_key"`
+	Hy2SPKISHA256 string `json:"hy2_spki_sha256"`
+}
+
+// RenewHy2Cert re-issues hy2.crt in dir from the existing hy2.key when the
+// current certificate lacks the Hy2ServerName subjectAltName (or when force
+// is set); otherwise it leaves the files untouched. The private key is kept,
+// so hy2_public_key and hy2_spki_sha256 do not change, but a re-issued
+// certificate has a new hy2_cert_sha256: the node record must be updated
+// with it, or clients that pin the leaf certificate (pinSHA256) reject the
+// node. public.json, when present, is updated as well.
+func RenewHy2Cert(dir string, rand io.Reader, now time.Time, force bool) (*Hy2CertInfo, error) {
+	if rand == nil {
+		return nil, errors.New("keys: nil random reader")
+	}
+	keyRaw, err := readSecretFileBytes(filepath.Join(dir, fileHy2Key))
+	if err != nil {
+		return nil, err
+	}
+	defer Zeroize(keyRaw)
+	kblock, _ := pem.Decode(keyRaw)
+	if kblock == nil || kblock.Type != "EC PRIVATE KEY" {
+		return nil, errors.New("keys: invalid hy2.key PEM")
+	}
+	key, err := x509.ParseECPrivateKey(kblock.Bytes)
+	Zeroize(kblock.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("keys: parse hy2.key: %w", err)
+	}
+	spki, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		return nil, err
+	}
+	spkiSHA := sha256.Sum256(spki)
+	info := &Hy2CertInfo{
+		Hy2PublicKey:  hex.EncodeToString(spki),
+		Hy2SPKISHA256: hex.EncodeToString(spkiSHA[:]),
+	}
+
+	certPath := filepath.Join(dir, fileHy2Cert)
+	certRaw, err := os.ReadFile(certPath) //nolint:gosec // key directory path
+	if err != nil {
+		return nil, fmt.Errorf("keys: read %s: %w", fileHy2Cert, err)
+	}
+	if block, _ := pem.Decode(certRaw); block != nil && block.Type == "CERTIFICATE" {
+		if cert, perr := x509.ParseCertificate(block.Bytes); perr == nil && !force &&
+			slices.Contains(cert.DNSNames, Hy2ServerName) && bytes.Equal(cert.RawSubjectPublicKeyInfo, spki) {
+			sum := sha256.Sum256(block.Bytes)
+			info.Hy2CertSHA256 = hex.EncodeToString(sum[:])
+			return info, nil
+		}
+	}
+
+	der, err := issueHy2Cert(rand, key, now)
+	if err != nil {
+		return nil, fmt.Errorf("keys: hy2 cert: %w", err)
+	}
+	if err := writePublicFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})); err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(der)
+	info.Hy2CertSHA256 = hex.EncodeToString(sum[:])
+	info.Renewed = true
+
+	pubPath := filepath.Join(dir, filePublicJSON)
+	pubRaw, err := os.ReadFile(pubPath) //nolint:gosec // key directory path
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return info, nil
+	case err != nil:
+		return nil, fmt.Errorf("keys: read %s: %w", filePublicJSON, err)
+	}
+	var pub PublicInfo
+	if err := json.Unmarshal(pubRaw, &pub); err != nil {
+		return nil, fmt.Errorf("keys: parse %s: %w", filePublicJSON, err)
+	}
+	pub.Hy2CertSHA256 = info.Hy2CertSHA256
+	pub.Hy2PublicKey = info.Hy2PublicKey
+	pub.Hy2SPKISHA256 = info.Hy2SPKISHA256
+	pubJSON, err := json.MarshalIndent(&pub, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	if err := writePublicFile(pubPath, append(pubJSON, '\n')); err != nil {
+		return nil, err
+	}
+	return info, nil
 }
 
 // ResolvePrivateKey implements KeyResolver.
@@ -449,19 +558,7 @@ func generateHy2Cert(rand io.Reader, now time.Time) (certPEM, keyPEM string, sha
 	if err != nil {
 		return "", "", sha, nil, spkiSHA, err
 	}
-	serial, err := randomSerial(rand)
-	if err != nil {
-		return "", "", sha, nil, spkiSHA, err
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: "meshvpn-hy2"},
-		NotBefore:    now.Add(-1 * time.Hour),
-		NotAfter:     now.Add(3650 * 24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand, tmpl, tmpl, &key.PublicKey, key)
+	der, err := issueHy2Cert(rand, key, now)
 	if err != nil {
 		return "", "", sha, nil, spkiSHA, err
 	}
@@ -477,6 +574,25 @@ func generateHy2Cert(rand io.Reader, now time.Time) (certPEM, keyPEM string, sha
 	certBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	keyBytes := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kder})
 	return string(certBytes), string(keyBytes), sha256.Sum256(der), spki, sha256.Sum256(spki), nil
+}
+
+// issueHy2Cert self-signs the Hysteria2 certificate (DER) for key, with
+// Hy2ServerName as Common Name and DNS subjectAltName.
+func issueHy2Cert(rand io.Reader, key *ecdsa.PrivateKey, now time.Time) ([]byte, error) {
+	serial, err := randomSerial(rand)
+	if err != nil {
+		return nil, err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: Hy2ServerName},
+		DNSNames:     []string{Hy2ServerName},
+		NotBefore:    now.Add(-1 * time.Hour),
+		NotAfter:     now.Add(3650 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	return x509.CreateCertificate(rand, tmpl, tmpl, &key.PublicKey, key)
 }
 
 func randomSerial(rand io.Reader) (*big.Int, error) {
