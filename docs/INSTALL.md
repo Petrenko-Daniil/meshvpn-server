@@ -251,3 +251,47 @@ To cleanly remove only the binary, config, keys, systemd unit, user, and firewal
 sudo ./install.sh uninstall --dry-run
 sudo ./install.sh uninstall
 ```
+
+## Two-hop chains (entry → exit)
+
+A two-hop chain separates client ingress from internet egress:
+`client → entry node → AWG overlay → exit node → internet`.
+The entry terminates client connections and forwards all egress of its inbounds over an in-process AmneziaWG (gVisor, no host interface) overlay to the exit, which performs direct egress.
+
+### Configuration (`meshctl` + `meshd`)
+
+1. Set the overlay CIDR at network init (default `100.64.0.0/10`):
+   `meshctl init --overlay-prefix 100.64.0.0/10`
+2. Register the entry and exit nodes with their roles and overlay IPs, then push:
+   ```sh
+   meshctl node add --sign-key <entry_sign> --box-key <entry_box> \
+     --role entry --overlay 100.64.0.1 \
+     --endpoint "ref=entry-v4,addr=192.0.2.10,port=443,profile=reality" ...
+   meshctl node add --sign-key <exit_sign> --box-key <exit_box> \
+     --role exit --overlay 100.64.0.2
+   meshctl sync push
+   ```
+   (`meshctl` has no chain or overlay-link subcommands in v0; those live in `meshd` config.)
+3. Enable `probe_sink` on the exit (e.g. `install.sh --probe-sink-listen 127.0.0.1:8080`) so native clients can probe end-to-end, and add the identical `overlay` section to `/etc/meshd/config.json` on every authority and chain node (`public_key` is `overlay_public` from `meshd init-keys`):
+   ```json
+   "overlay": {
+     "nodes": [
+       { "node_id": "<entry_node_id>", "public_key": "<entry_overlay_public>", "listen_port": 18900, "keepalive_sec": 25 },
+       { "node_id": "<exit_node_id>", "public_key": "<exit_overlay_public>", "listen_port": 18900, "endpoint": "198.51.100.20:18900" }
+     ],
+     "chains": [{ "entry": "<entry_node_id>", "exit": "<exit_node_id>" }]
+   }
+   ```
+
+### Ports
+
+- **Overlay UDP (`listen_port`, e.g. `18900/udp`):** AWG link between entry and exit; open in the host firewall for peers when `endpoint` is set.
+- **Overlay hop (`exit_overlay:1080`):** plain SOCKS5 (UDP-over-TCP, no nested TLS) inside the AWG netstack; binds no host socket, and all other overlay destinations are rejected except the probe sink.
+- **Probe sink (e.g. `8080/tcp` inside overlay):** redirected on the exit to `node.probe_sink.listen_addr`.
+
+### Limitations
+
+- **Routing changes drop sessions:** changing `overlay` or `chains` rebuilds `meshbox` and ends live sessions (user, credential, and peer changes stay live).
+- **One chain per entry:** `overlay.chains` allows at most one exit per entry (and `entry != exit`).
+- **Fail-closed:** if the exit is down, the entry does not leak traffic directly to the internet.
+- **Client failover:** native clients run end-to-end probes to each exit's probe sink and fail over to another working chain; third-party clients dial the entry as usual and inherit its chained egress.
