@@ -258,37 +258,39 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 		req.KnownOpCount = knownOpCount
 	}
 
-	var lastErr error
+	// errs keeps every authority's failure: the last one alone (often an
+	// unreachable authority) would hide e.g. a compile error from another.
+	var errs []error
 	for _, peer := range d.cfg.Authorities {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		resp, err := d.fetchBundle(ctx, peer, req)
 		if err != nil {
-			lastErr = err
+			errs = append(errs, err)
 			continue
 		}
 		switch resp.Status {
 		case sync.BundleStale:
-			lastErr = fmt.Errorf("node: authority %s reported stale", peer.URL)
+			errs = append(errs, fmt.Errorf("node: authority %s reported stale", peer.URL))
 			continue
 		case sync.BundleNotModified:
 			return d.recomputeIfDue(ctx)
 		case sync.BundleOK:
 			if err := d.processBundle(ctx, resp); err != nil {
-				lastErr = err
+				errs = append(errs, fmt.Errorf("node: bundle from %s: %w", peer.URL, err))
 				continue
 			}
 			return nil
 		default:
-			lastErr = fmt.Errorf("node: unexpected GetBundle status %d", resp.Status)
+			errs = append(errs, fmt.Errorf("node: unexpected GetBundle status %d from %s", resp.Status, peer.URL))
 		}
 	}
 	// Even if all authorities are unreachable, enforce local K_N[g-1] and window expiry.
 	if err := d.recomputeIfDue(ctx); err != nil {
 		return err
 	}
-	return lastErr
+	return errors.Join(errs...)
 }
 
 func (d *Daemon) processBundle(ctx context.Context, resp *sync.GetBundleResponse) error {

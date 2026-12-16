@@ -473,7 +473,7 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch caller.Role {
-	case sync.CallerNode, sync.CallerDevice, sync.CallerAdmin:
+	case sync.CallerNode, sync.CallerPeerAuthority, sync.CallerDevice, sync.CallerAdmin:
 	case sync.CallerAnonymous:
 		writeCBORError(w, sync.ErrUnauthorized)
 		return
@@ -505,8 +505,10 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// §4.4: node only for own node_id; device only for own device_id; admin any.
+	// A Node with the "authority" role authenticates as a peer authority but is
+	// still a node: an authority,node meshd fetches its own node bundle.
 	switch caller.Role {
-	case sync.CallerNode:
+	case sync.CallerNode, sync.CallerPeerAuthority:
 		if req.Audience.Kind != sync.AudienceNode || hex.EncodeToString(req.Audience.ID) != caller.ID {
 			writeCBORError(w, sync.ErrForbidden)
 			return
