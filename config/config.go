@@ -87,6 +87,8 @@ type Config struct {
 	LogLevel      string           `json:"log_level,omitempty"`
 	Authority     *AuthorityConfig `json:"authority,omitempty"`
 	Node          *NodeConfig      `json:"node,omitempty"`
+	// Overlay is the node overlay and chain configuration (v0, issue #7).
+	Overlay *OverlayConfig `json:"overlay,omitempty"`
 }
 
 // AuthorityConfig configures the authority role.
@@ -371,6 +373,10 @@ func (c *Config) Validate() error {
 		if err := c.Node.validate(); err != nil {
 			return err
 		}
+	}
+
+	if _, err := c.Overlay.Compile(); err != nil {
+		return err
 	}
 
 	// ADR-0031 §2.5: an authority co-located on a public entry node MUST bind

@@ -163,6 +163,11 @@ func runDaemonWithPoll(ctx context.Context, cfg *config.Config, stderr io.Writer
 	clk := realClock{}
 	rnd := realRand{}
 
+	overlay, err := cfg.Overlay.Compile()
+	if err != nil {
+		return err
+	}
+
 	var authSrv *authority.Server
 	if cfg.HasRole(config.RoleAuthority) {
 		var store sync.Store
@@ -199,6 +204,7 @@ func runDaemonWithPoll(ctx context.Context, cfg *config.Config, stderr io.Writer
 			return err
 		}
 		authSrv, err = authority.NewServer(authority.ServerConfig{
+			Compiler:            &authority.DefaultCompiler{Rand: rnd, Overlay: overlay},
 			NetworkID:           netID,
 			AuthorityID:         ks.NodeID,
 			SignKey:             ks.SignKey,
@@ -234,7 +240,10 @@ func runDaemonWithPoll(ctx context.Context, cfg *config.Config, stderr io.Writer
 		if err != nil {
 			return err
 		}
-		eng, err := srvengine.NewAdapter(mbSrv, ks)
+		eng, err := srvengine.NewAdapterWithOptions(mbSrv, ks, srvengine.Options{
+			LogLevel:        cfg.Node.LogLevel,
+			ProbeSinkTarget: probeSinkTarget(cfg.Node.ProbeSink),
+		})
 		if err != nil {
 			_ = mbSrv.Close()
 			return err
@@ -259,7 +268,7 @@ func runDaemonWithPoll(ctx context.Context, cfg *config.Config, stderr io.Writer
 			OverlayAddr:  ovPtr,
 			ProbeSink:    cfg.Node.ProbeSink,
 			Engine:       eng,
-			Compiler:     &srvnode.DefaultCompiler{ProbeSink: probeSinkFromConfig(cfg.Node.ProbeSink)},
+			Compiler:     &srvnode.DefaultCompiler{Overlay: overlay, ProbeSink: probeSinkFromConfig(cfg.Node.ProbeSink)},
 			Clock:        clk,
 			Rand:         rnd,
 			Logger:       log.With("role", "node"),
@@ -311,6 +320,19 @@ func waitForNetworkID(ctx context.Context, cfg *config.Config, pollInterval time
 			}
 		}
 	}
+}
+
+// probeSinkTarget is the local probe-sink listener the engine redirects
+// probe-sink connections to: listen_addr when it is a loopback ip:port.
+func probeSinkTarget(cfg config.ProbeSinkConfig) netip.AddrPort {
+	if !cfg.Enabled {
+		return netip.AddrPort{}
+	}
+	ap, err := netip.ParseAddrPort(cfg.ListenAddr)
+	if err != nil || !ap.Addr().IsLoopback() || ap.Port() == 0 {
+		return netip.AddrPort{}
+	}
+	return ap
 }
 
 func probeSinkFromConfig(cfg config.ProbeSinkConfig) *bundle.ProbeSink {
