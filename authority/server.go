@@ -57,6 +57,15 @@ type ServerConfig struct {
 	Compiler            Compiler
 	Secrets             SecretsSnapshot
 	Logger              *slog.Logger
+	// LeaseInterval is the period of the AWG lease allocator (issue #17);
+	// 0 means DefaultLeaseInterval, a negative value disables the loop
+	// (AllocateLeasesOnce still works).
+	LeaseInterval time.Duration
+	// LeaseReleaseAfter: 0 means DefaultLeaseReleaseAfter.
+	LeaseReleaseAfter time.Duration
+	// LeaseRelocateMaxDelay: 0 means DefaultLeaseRelocateMaxDelay, a
+	// negative value relocates conflict losers without delay.
+	LeaseRelocateMaxDelay time.Duration
 }
 
 // Server serves the six v1 authority endpoints over HTTPS/TLS 1.3 and runs
@@ -81,6 +90,10 @@ type Server struct {
 	wg        gosync.WaitGroup
 	stopOnce  gosync.Once
 	cancelRun context.CancelFunc
+
+	leaseMu      gosync.Mutex
+	leaseCh      chan struct{}
+	leasePending map[string]int64 // lease id -> clock ms a relocation is due
 }
 
 // NewServer constructs an authority Server. Call Start to bind listeners and
@@ -116,6 +129,15 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.BundleTTL <= 0 {
 		cfg.BundleTTL = DefaultBundleTTL
 	}
+	if cfg.LeaseInterval == 0 {
+		cfg.LeaseInterval = DefaultLeaseInterval
+	}
+	if cfg.LeaseReleaseAfter <= 0 {
+		cfg.LeaseReleaseAfter = DefaultLeaseReleaseAfter
+	}
+	if cfg.LeaseRelocateMaxDelay == 0 {
+		cfg.LeaseRelocateMaxDelay = DefaultLeaseRelocateMaxDelay
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
@@ -128,6 +150,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		lastSeq:  make(map[string]uint64),
 		syncCh:   make(chan struct{}, 1),
 		inFlight: make(map[string]bool),
+		leaseCh:  make(chan struct{}, 1),
 	}
 	s.auth = sync.NewAuthority(sync.AuthorityConfig{
 		NetworkID:   cfg.NetworkID,
@@ -139,6 +162,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		NegCache:    cfg.NegCache,
 		OnAccepted: func(oplog.Hash) {
 			s.NotifySync()
+			s.notifyLeases()
 		},
 	})
 	return s, nil
@@ -223,6 +247,13 @@ func (s *Server) Start(ctx context.Context) error {
 		go func() {
 			defer s.wg.Done()
 			s.peerSyncLoop(runCtx)
+		}()
+	}
+	if s.cfg.LeaseInterval > 0 {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.leaseLoop(runCtx)
 		}()
 	}
 	return nil
