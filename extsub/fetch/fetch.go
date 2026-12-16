@@ -17,29 +17,40 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"meshvpn.local/core/extsub/importer"
 )
 
-// Fetch downloads a subscription from rawURL under opts, enforces SSRF,
-// redirect, timeout, and size limits, parses provider metadata headers, and
-// parses the response body through core/extsub/importer.Parse.
+// RawResponse is the HTTP layer result of [Raw]: a bounded, decoded body
+// and sanitized provider metadata, before any parsing.
+type RawResponse struct {
+	Body              []byte   // decoded body (after Content-Encoding), at most MaxDecodedBytes
+	Metadata          Metadata // sanitized provider metadata headers
+	FetchedAt         time.Time
+	StatusCode        int
+	RedirectCount     int
+	RawBytes          int      // wire bytes read
+	RawHash           [32]byte // SHA-256 of the wire bytes
+	WasCompressed     bool
+	InsecureTransport bool // fetched over plain http:// (directly or after a redirect)
+}
+
+// Raw performs the HTTP part of [Fetch]: SSRF-checked dialing (also for
+// every redirect target), the redirect, timeout and size limits, conditional
+// headers and metadata parsing. It does not parse the body.
 //
-// If conditional headers (IfNoneMatch / IfModifiedSince) are set and the
-// server responds with 304 Not Modified, Fetch returns a partial Snapshot
-// (carrying StatusCode, FetchedAt, Metadata, and transport flags) together
-// with [ErrNotModified].
-//
-// All returned errors and log messages redact credentials, paths, and query
-// parameters from the subscription URL.
-func Fetch(ctx context.Context, rawURL string, opts Options) (Snapshot, error) {
+// On 304 Not Modified it returns the partial response with [ErrNotModified];
+// on a non-2xx status it returns the response metadata with an
+// [*HTTPStatusError]. Errors redact the URL to scheme and host.
+func Raw(ctx context.Context, rawURL string, opts Options) (RawResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
 	parsedURL, err := validateTargetURL(rawURL, opts.AllowHTTP, opts.AllowPrivate, opts.ForbiddenPrefixes)
 	if err != nil {
-		return Snapshot{}, wrapRedacted("fetch", rawURL, err)
+		return RawResponse{}, wrapRedacted("fetch", rawURL, err)
 	}
 
 	usedPlainHTTP := strings.EqualFold(parsedURL.Scheme, "http")
@@ -120,7 +131,7 @@ func Fetch(ctx context.Context, rawURL string, opts Options) (Snapshot, error) {
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, parsedURL.String(), nil)
 	if err != nil {
-		return Snapshot{}, wrapRedacted("fetch", rawURL, fmt.Errorf("%w: %w", ErrInvalidURL, err))
+		return RawResponse{}, wrapRedacted("fetch", rawURL, fmt.Errorf("%w: %w", ErrInvalidURL, err))
 	}
 	applyRequestHeaders(req, userAgent, accept, opts)
 
@@ -128,26 +139,23 @@ func Fetch(ctx context.Context, rawURL string, opts Options) (Snapshot, error) {
 	if err != nil {
 		err = classifyTransportError(reqCtx, err)
 		logFetchError(opts.Logger, rawURL, err)
-		return Snapshot{}, wrapRedacted("fetch", rawURL, err)
+		return RawResponse{}, wrapRedacted("fetch", rawURL, err)
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 	}()
 
-	now := opts.now()
-	meta := ParseMetadata(resp.Header)
+	out := RawResponse{
+		Metadata:          ParseMetadata(resp.Header),
+		FetchedAt:         opts.now(),
+		StatusCode:        resp.StatusCode,
+		RedirectCount:     redirectCount,
+		InsecureTransport: usedPlainHTTP,
+	}
 
 	if resp.StatusCode == http.StatusNotModified {
-		snap := Snapshot{
-			Metadata:          meta,
-			FetchedAt:         now,
-			InsecureTransport: usedPlainHTTP,
-			Warnings:          buildWarnings(usedPlainHTTP, false, false, meta.UserInfo.Malformed),
-			StatusCode:        resp.StatusCode,
-			RedirectCount:     redirectCount,
-		}
-		return snap, ErrNotModified
+		return out, ErrNotModified
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -156,31 +164,64 @@ func Fetch(ctx context.Context, rawURL string, opts Options) (Snapshot, error) {
 			URL:        redactParsedURL(finalURL),
 		}
 		logFetchError(opts.Logger, rawURL, statusErr)
-		return Snapshot{}, statusErr
+		return out, statusErr
 	}
 
 	if resp.ContentLength > int64(maxRaw) {
 		sizeErr := fmt.Errorf("%w (Content-Length %d > %d bytes)", ErrResponseTooLarge, resp.ContentLength, maxRaw)
 		logFetchError(opts.Logger, rawURL, sizeErr)
-		return Snapshot{}, wrapRedacted("fetch", rawURL, sizeErr)
+		return RawResponse{}, wrapRedacted("fetch", rawURL, sizeErr)
 	}
 
 	rawWire, err := readBounded(resp.Body, maxRaw)
 	if err != nil {
 		err = classifyTransportError(reqCtx, err)
 		logFetchError(opts.Logger, rawURL, err)
-		return Snapshot{}, wrapRedacted("fetch", rawURL, err)
+		return RawResponse{}, wrapRedacted("fetch", rawURL, err)
 	}
-	rawHash := sha256.Sum256(rawWire)
+	out.RawHash = sha256.Sum256(rawWire)
+	out.RawBytes = len(rawWire)
 
 	body, wasCompressed, err := decodeContentEncoding(resp.Header.Get("Content-Encoding"), rawWire, maxDecoded)
 	if err != nil {
 		logFetchError(opts.Logger, rawURL, err)
-		return Snapshot{}, wrapRedacted("fetch", rawURL, err)
+		return RawResponse{}, wrapRedacted("fetch", rawURL, err)
 	}
+	out.Body = body
+	out.WasCompressed = wasCompressed
+	return out, nil
+}
 
-	parseOpts := buildImporterOptions(opts, meta.ContentType, maxRaw, maxDecoded, wasCompressed)
-	parsed, err := importer.Parse(body, parseOpts)
+// Fetch downloads a subscription from rawURL under opts, enforces SSRF,
+// redirect, timeout, and size limits, parses provider metadata headers, and
+// parses the response body through core/extsub/importer.Parse.
+//
+// If conditional headers (IfNoneMatch / IfModifiedSince) are set and the
+// server responds with 304 Not Modified, Fetch returns a partial Snapshot
+// (carrying StatusCode, FetchedAt, Metadata, and transport flags) together
+// with [ErrNotModified].
+//
+// All returned errors and log messages redact credentials, paths, and query
+// parameters from the subscription URL.
+func Fetch(ctx context.Context, rawURL string, opts Options) (Snapshot, error) {
+	raw, err := Raw(ctx, rawURL, opts)
+	if errors.Is(err, ErrNotModified) {
+		return Snapshot{
+			Metadata:          raw.Metadata,
+			FetchedAt:         raw.FetchedAt,
+			InsecureTransport: raw.InsecureTransport,
+			Warnings:          buildWarnings(raw.InsecureTransport, false, false, raw.Metadata.UserInfo.Malformed),
+			StatusCode:        raw.StatusCode,
+			RedirectCount:     raw.RedirectCount,
+		}, err
+	}
+	if err != nil {
+		return Snapshot{}, err
+	}
+	meta := raw.Metadata
+
+	parseOpts := buildImporterOptions(opts, meta.ContentType, opts.maxRawBytes(), opts.maxDecodedBytes(), raw.WasCompressed)
+	parsed, err := importer.Parse(raw.Body, parseOpts)
 	if err != nil {
 		logFetchError(opts.Logger, rawURL, err)
 		return Snapshot{}, wrapRedacted("parse", rawURL, err)
@@ -200,14 +241,14 @@ func Fetch(ctx context.Context, rawURL string, opts Options) (Snapshot, error) {
 		Rejected:          parsed.Rejected,
 		Truncated:         parsed.Truncated,
 		Metadata:          meta,
-		FetchedAt:         now,
+		FetchedAt:         raw.FetchedAt,
 		ContentHash:       computeContentHash(parsed.Format, parsed.Endpoints),
-		RawHash:           rawHash,
-		InsecureTransport: usedPlainHTTP,
-		Warnings:          buildWarnings(usedPlainHTTP, parsed.Truncated > 0, hasInsecureTLS, meta.UserInfo.Malformed),
-		StatusCode:        resp.StatusCode,
-		RedirectCount:     redirectCount,
-		RawBytes:          len(rawWire),
+		RawHash:           raw.RawHash,
+		InsecureTransport: raw.InsecureTransport,
+		Warnings:          buildWarnings(raw.InsecureTransport, parsed.Truncated > 0, hasInsecureTLS, meta.UserInfo.Malformed),
+		StatusCode:        raw.StatusCode,
+		RedirectCount:     raw.RedirectCount,
+		RawBytes:          raw.RawBytes,
 	}
 
 	if opts.Logger != nil {
