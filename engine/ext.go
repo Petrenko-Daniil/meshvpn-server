@@ -27,7 +27,26 @@ import (
 //
 //	client inbound ─▶ rule: dst = (ExitAddr, ExitPort) ─▶ redirect to the
 //	  seat's loopback SOCKS5 inbound "__seat-<tag>"
-//	  ─▶ rule: inbound = seat inbound ─▶ the seat's provider outbound <tag>.
+//	  ─▶ rule: inbound = seat inbound ─▶ the seat's provider outbound <tag>
+//	  ─▶ detour "__ext_guard_out" ─▶ loopback SOCKS5 inbound "__ext_guard_in"
+//	  ─▶ resolve (disable_cache) + reject blockedExt ─▶ "__ext_direct".
+//
+// Routing provider dials through "__ext_guard_in" ensures endpoint hostnames
+// are re-resolved on every dial and checked against the blocked set before
+// connecting, preventing SSRF to loopback, link-local, private, overlay, or
+// node-own addresses.
+//
+// When a seat has multiple mappable endpoints, <tag> is a meshbox urltest
+// group in failover mode over all mappable endpoints ("<tag>-0", "<tag>-1",
+// ...), providing automatic failover in Ref order.
+//
+// Note (per-user seat access on the gateway node): NodeExtOutbound (spec/extsub
+// §4.4) does not carry the allowed uid_N set, and the gateway node strips
+// User/Device ops and has no PseudoSecret to map SeatBeneficiary user_id to
+// uid_N. On the engine side, VLESS/Hysteria2 populate metadata.User (usable
+// with auth_user rules), whereas AmneziaWG does not populate metadata.User
+// at route time. Access enforcement therefore currently relies on core/compile
+// omitting the logical exit and paths from non-holders' DeviceBundles.
 //
 // Connections from the seat inbound to ExitAddr itself are the client's
 // probes of the exit (it probes (exit.Overlay, ProbeSink.Port)): they go
@@ -38,7 +57,13 @@ import (
 // live outbound API, meshbox#2): adding, changing or removing a seat
 // rebuilds the box and ends every session of the node.
 
-const seatInboundPrefix = "__seat-"
+const (
+	seatInboundPrefix    = "__seat-"
+	extGuardInboundTag   = "__ext_guard_in"
+	extGuardOutboundTag  = "__ext_guard_out"
+	extDirectOutboundTag = "__ext_direct"
+	extDNSServerTag      = "__ext_dns"
+)
 
 // seatPlan is one seat's routing in a boxPlan.
 type seatPlan struct {
@@ -54,32 +79,55 @@ type ExtSkip struct {
 	Reason string
 }
 
-// extPlan adds the seats of desired to p: one provider outbound per seat
-// (the first endpoint that maps), the seat inbounds and the rules. It
-// returns the rules that must precede every other rule, and the skipped
-// endpoints.
-func extPlan(p *boxPlan, desired node.DesiredNode, opts Options) (rules []map[string]any, skipped []ExtSkip) {
+// extPlan adds the seats of desired to p: provider outbounds over all mappable
+// endpoints of each seat (with failover when > 1), the seat inbounds, the
+// dial-time SSRF guard rules for provider outbounds, and the rules. It returns
+// the rules that must precede every other rule, and the skipped endpoints.
+func extPlan(p *boxPlan, desired node.DesiredNode, opts Options, blockedExt []netip.Prefix) (rules []map[string]any, skipped []ExtSkip) {
 	var clientIns []string
 	for _, in := range desired.Inbounds {
 		clientIns = append(clientIns, in.Tag)
 	}
 	sort.Strings(clientIns)
 	for _, x := range desired.ExtOutbounds {
-		var ob map[string]any
+		var mapped []map[string]any
 		for _, e := range x.Endpoints {
-			o, err := extOutbound(x.Tag, e, opts)
+			o, err := extOutboundWithBlocked(x.Tag, e, opts, blockedExt)
 			if err != nil {
 				skipped = append(skipped, ExtSkip{Tag: x.Tag, Ref: e.Ref, Reason: err.Error()})
 				continue
 			}
-			ob = o
-			break
+			delete(o, "inet4_bind_address")
+			delete(o, "inet6_bind_address")
+			o["detour"] = extGuardOutboundTag
+			mapped = append(mapped, o)
 		}
-		if ob == nil || len(clientIns) == 0 {
+		if len(mapped) == 0 || len(clientIns) == 0 {
 			continue
 		}
+		if len(mapped) == 1 {
+			mapped[0]["tag"] = x.Tag
+			p.Outbounds = append(p.Outbounds, mapped[0])
+		} else {
+			memberTags := make([]string, len(mapped))
+			for i, o := range mapped {
+				mtag := fmt.Sprintf("%s-%d", x.Tag, i)
+				o["tag"] = mtag
+				memberTags[i] = mtag
+				p.Outbounds = append(p.Outbounds, o)
+			}
+			grp := map[string]any{
+				"type":      "urltest",
+				"tag":       x.Tag,
+				"mode":      "failover",
+				"outbounds": memberTags,
+			}
+			if opts.ExtProbeTarget.IsValid() {
+				grp["url"] = fmt.Sprintf("http://%s/generate_204", opts.ExtProbeTarget.String())
+			}
+			p.Outbounds = append(p.Outbounds, grp)
+		}
 		in := seatInboundPrefix + x.Tag
-		p.Outbounds = append(p.Outbounds, ob)
 		p.Seats = append(p.Seats, seatPlan{Inbound: in, Tag: x.Tag})
 		exit := netip.PrefixFrom(x.ExitAddr, x.ExitAddr.BitLen()).String()
 		rules = append(rules, map[string]any{
@@ -97,6 +145,33 @@ func extPlan(p *boxPlan, desired node.DesiredNode, opts Options) (rules []map[st
 		}
 		rules = append(rules, probe, map[string]any{"inbound": []string{in}, "action": "route", "outbound": x.Tag})
 	}
+	if len(p.Seats) > 0 {
+		p.ExtGuard = true
+		p.ExtBind4 = opts.ExtBind4
+		p.ExtBind6 = opts.ExtBind6
+		p.ExtDNSAddr = opts.extDNSAddr
+		dnsServer := "local"
+		if p.ExtDNSAddr.IsValid() {
+			dnsServer = extDNSServerTag
+		}
+		rules = append(rules, map[string]any{
+			"inbound": []string{extGuardInboundTag}, "action": "resolve",
+			"server": dnsServer, "disable_cache": true,
+		})
+		if !opts.AllowPrivateExt {
+			cidrs := make([]string, len(blockedExt))
+			for i, p := range blockedExt {
+				cidrs[i] = p.String()
+			}
+			rules = append(rules, map[string]any{
+				"inbound": []string{extGuardInboundTag}, "ip_cidr": cidrs, "action": "reject",
+			})
+			p.ExtUDPGuard = blockedExt
+		}
+		rules = append(rules, map[string]any{
+			"inbound": []string{extGuardInboundTag}, "action": "route", "outbound": extDirectOutboundTag,
+		})
+	}
 	return rules, skipped
 }
 
@@ -109,8 +184,14 @@ const seatPortKey = "__seat"
 // "password", "method", "obfs_password"; "flow", "transport.*", "tls.*",
 // "hysteria2.*".
 func extOutbound(tag string, e node.ExtEndpoint, opts Options) (map[string]any, error) {
-	if a, err := netip.ParseAddr(e.Host); err == nil && !opts.AllowPrivateExt && !publicAddr(a) {
-		return nil, errors.New("endpoint address is not public")
+	return extOutboundWithBlocked(tag, e, opts, nil)
+}
+
+func extOutboundWithBlocked(tag string, e node.ExtEndpoint, opts Options, blocked []netip.Prefix) (map[string]any, error) {
+	if a, err := netip.ParseAddr(e.Host); err == nil && !opts.AllowPrivateExt {
+		if a.Zone() != "" || !publicAddr(a) || isBlockedAddr(a, blocked) {
+			return nil, errors.New("endpoint address is not public")
+		}
 	}
 	tr, cr := e.Transport, e.Creds
 	ob := map[string]any{"tag": tag, "server": e.Host, "server_port": e.Port}
@@ -288,6 +369,16 @@ func setTransport(ob map[string]any, tr map[string]any) error {
 func str(m map[string]any, k string) string {
 	s, _ := m[k].(string)
 	return s
+}
+
+func isBlockedAddr(a netip.Addr, blocked []netip.Prefix) bool {
+	unmapped := a.Unmap().WithZone("")
+	for _, p := range blocked {
+		if p.Contains(a) || p.Contains(unmapped) {
+			return true
+		}
+	}
+	return false
 }
 
 // publicAddr reports whether a provider endpoint address may be dialled

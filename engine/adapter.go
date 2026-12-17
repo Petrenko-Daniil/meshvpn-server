@@ -61,6 +61,8 @@ type Adapter struct {
 	activeCredKeys map[string]map[string]map[string]node.Credential
 	// extSkipped are the seat endpoints of lastGood the box cannot run.
 	extSkipped []ExtSkip
+	// extDNS runs an in-process DNS server when Options.ExtResolver is set.
+	extDNS *extDNSServer
 }
 
 // Options configures an Adapter.
@@ -92,6 +94,10 @@ type Options struct {
 	// AllowPrivateExt lets seat outbounds dial private and loopback
 	// provider addresses (tests and labs only).
 	AllowPrivateExt bool
+	// ExtResolver, if non-nil, overrides hostname resolution for gateway
+	// seat provider outbounds (for tests).
+	ExtResolver func(ctx context.Context, host string) ([]netip.Addr, error)
+	extDNSAddr  netip.AddrPort
 }
 
 // NewAdapter constructs a ServerEngine adapter around a started (or startable)
@@ -151,6 +157,15 @@ func (a *Adapter) Apply(ctx context.Context, desired node.DesiredNode) error {
 	}
 	if a.hasApplied && equalDesired(a.lastGood, desired) {
 		return nil
+	}
+
+	if len(desired.ExtOutbounds) > 0 && a.opts.ExtResolver != nil && a.extDNS == nil {
+		srv, err := startExtDNSServer(a.opts.ExtResolver)
+		if err != nil {
+			return fmt.Errorf("server/engine: start ext dns: %w", err)
+		}
+		a.extDNS = srv
+		a.opts.extDNSAddr = srv.addr
 	}
 
 	plan, err := planFor(desired, a.opts)
@@ -297,6 +312,13 @@ func (a *Adapter) rebuildLocked(plan boxPlan, builtIn []builtInbound, builtOverl
 		}
 		gw = p
 	}
+	if plan.ExtGuard {
+		p, err := pickLoopbackTCPPort()
+		if err != nil {
+			return fmt.Errorf("server/engine: ext guard port: %w", err)
+		}
+		plan.extGuardPort = p
+	}
 	raw, err := plan.rawConfig(a.opts.LogLevel, gw)
 	if err != nil {
 		return err
@@ -305,7 +327,11 @@ func (a *Adapter) rebuildLocked(plan boxPlan, builtIn []builtInbound, builtOverl
 	// first (new-before-old binding is impossible here).
 	_ = a.srv.Close()
 	a.activeCredKeys = make(map[string]map[string]map[string]node.Credential)
-	srv, err := a.newBackend(raw, plan.UDPGuard, &a.usage)
+	trackers := []adapter.ConnectionTracker{&a.usage}
+	if len(plan.ExtUDPGuard) > 0 {
+		trackers = append(trackers, &udpGuard{blocked: plan.ExtUDPGuard, outTag: extDirectOutboundTag})
+	}
+	srv, err := a.newBackend(raw, plan.UDPGuard, trackers...)
 	if err != nil {
 		a.planKey = ""
 		return fmt.Errorf("server/engine: rebuild meshbox: %w", err)
@@ -564,7 +590,12 @@ func (a *Adapter) Close() error {
 		return nil
 	}
 	a.closed = true
+	extDNS := a.extDNS
+	a.extDNS = nil
 	a.mu.Unlock()
+	if extDNS != nil {
+		_ = extDNS.close()
+	}
 	return a.srv.Close()
 }
 

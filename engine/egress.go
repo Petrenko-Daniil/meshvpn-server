@@ -139,6 +139,14 @@ func blockedDestinations(desired node.DesiredNode, opts Options, ovNets []string
 	return slices.Compact(out)
 }
 
+// blockedExtDestinations returns the blocked destination CIDRs for provider
+// endpoints: the same node-local, overlay, and private/reserved set as
+// blockedDestinations with AllowPrivateEgress forced off.
+func blockedExtDestinations(desired node.DesiredNode, opts Options, ovNets []string) []string {
+	opts.AllowPrivateEgress = false
+	return blockedDestinations(desired, opts, ovNets)
+}
+
 // egressGuardRules returns the resolve and reject guard rules (see above)
 // for the blocked ranges.
 func egressGuardRules(blocked []string) []map[string]any {

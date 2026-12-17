@@ -24,11 +24,16 @@ import (
 // letting a later packet reach the node itself.
 type udpGuard struct {
 	blocked []netip.Prefix
+	outTag  string
 	// dns resolves domain destinations of later packets; nil drops them.
 	dns adapter.DNSRouter
 }
 
 var _ adapter.ConnectionTracker = (*udpGuard)(nil)
+
+func (g *udpGuard) setDNSRouter(dns adapter.DNSRouter) {
+	g.dns = dns
+}
 
 // installUDPGuard registers a udpGuard for blocked on srv. Call it before
 // srv.Start: the router's tracker list is not synchronized.
@@ -36,6 +41,7 @@ func installUDPGuard(srv *meshbox.Server, blocked []netip.Prefix) {
 	b := srv.Box()
 	b.Router().AppendTracker(&udpGuard{
 		blocked: blocked,
+		outTag:  directOutboundTag,
 		dns:     service.FromContext[adapter.DNSRouter](b.Context()),
 	})
 }
@@ -55,7 +61,11 @@ func (g *udpGuard) RoutedFlow(context.Context, adapter.InboundContext, adapter.R
 // outbound. Sessions routed to an overlay outbound (chained inbounds) egress
 // on the exit, whose gateway inbound is guarded there.
 func (g *udpGuard) RoutedPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, _ adapter.Rule, out adapter.Outbound) N.PacketConn {
-	if out == nil || out.Tag() != directOutboundTag {
+	target := g.outTag
+	if target == "" {
+		target = directOutboundTag
+	}
+	if out == nil || out.Tag() != target {
 		return conn
 	}
 	// The route rules checked (or, for the probe sink, redirected) the
