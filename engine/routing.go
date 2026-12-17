@@ -11,6 +11,7 @@ import (
 	"slices"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing/service"
 
 	"meshvpn.local/core/node"
 	"meshvpn.local/engine/meshbox"
@@ -73,9 +74,18 @@ type boxPlan struct {
 	// Seats are the gateway seats (ext.go): their loopback SOCKS5 inbounds
 	// and provider outbounds.
 	Seats []seatPlan `json:"seats,omitempty"`
+	// ExtGuard enables the guarded loopback SOCKS5 detour for provider
+	// outbounds so every hostname dial is re-resolved and checked.
+	ExtGuard   bool           `json:"ext_guard,omitempty"`
+	ExtBind4   netip.Addr     `json:"ext_bind4,omitempty"`
+	ExtBind6   netip.Addr     `json:"ext_bind6,omitempty"`
+	ExtDNSAddr netip.AddrPort `json:"ext_dns_addr,omitempty"`
+	// ExtUDPGuard are the blocked ranges for extDirectOutboundTag UDP packets.
+	ExtUDPGuard []netip.Prefix `json:"-"`
 	// seatPorts are the loopback ports of the seat inbounds, picked when
 	// the box is built.
-	seatPorts map[string]uint16
+	seatPorts    map[string]uint16
+	extGuardPort uint16
 	// skipped are the seat endpoints that could not be mapped.
 	skipped []ExtSkip
 }
@@ -147,8 +157,13 @@ func planFor(desired node.DesiredNode, opts Options) (boxPlan, error) {
 		}
 	}
 
+	var blockedExt []netip.Prefix
+	if len(desired.ExtOutbounds) > 0 && !opts.AllowPrivateExt {
+		blockedExt = parsePrefixes(blockedExtDestinations(desired, opts, ovNets))
+	}
+
 	// 0. Gateway seats (ext.go): before every other rule.
-	extRules, skipped := extPlan(&p, desired, opts)
+	extRules, skipped := extPlan(&p, desired, opts, blockedExt)
 	p.Rules = append(p.Rules, extRules...)
 	p.skipped = skipped
 
@@ -253,6 +268,22 @@ func (p boxPlan) rawConfig(logLevel string, gwPort uint16) (json.RawMessage, err
 		logLevel = "warn"
 	}
 	outbounds := []any{map[string]any{"type": "direct", "tag": directOutboundTag}}
+	if p.ExtGuard {
+		extDirect := map[string]any{"type": "direct", "tag": extDirectOutboundTag}
+		if p.ExtBind4.IsValid() {
+			extDirect["inet4_bind_address"] = p.ExtBind4.String()
+		}
+		if p.ExtBind6.IsValid() {
+			extDirect["inet6_bind_address"] = p.ExtBind6.String()
+		}
+		outbounds = append(outbounds, extDirect, map[string]any{
+			"type":        "socks",
+			"tag":         extGuardOutboundTag,
+			"version":     "5",
+			"server":      "127.0.0.1",
+			"server_port": p.extGuardPort,
+		})
+	}
 	for _, o := range p.Outbounds {
 		outbounds = append(outbounds, o)
 	}
@@ -304,6 +335,28 @@ func (p boxPlan) rawConfig(logLevel string, gwPort uint16) (json.RawMessage, err
 			"type": "socks", "tag": gatewayInboundTag, "listen": "127.0.0.1", "listen_port": gwPort,
 		})
 	}
+	if p.ExtGuard {
+		servers := []any{map[string]any{"type": "local", "tag": "local"}}
+		if p.ExtDNSAddr.IsValid() {
+			servers = append(servers, map[string]any{
+				"type":        "udp",
+				"tag":         extDNSServerTag,
+				"server":      p.ExtDNSAddr.Addr().String(),
+				"server_port": p.ExtDNSAddr.Port(),
+			})
+		}
+		cfg["dns"] = map[string]any{
+			"disable_cache": true,
+			"servers":       servers,
+			"final":         "local",
+		}
+		inbounds = append(inbounds, map[string]any{
+			"type":        "socks",
+			"tag":         extGuardInboundTag,
+			"listen":      "127.0.0.1",
+			"listen_port": p.extGuardPort,
+		})
+	}
 	for _, s := range p.Seats {
 		inbounds = append(inbounds, map[string]any{
 			"type": "socks", "tag": s.Inbound, "listen": "127.0.0.1", "listen_port": p.seatPorts[s.Inbound],
@@ -331,7 +384,11 @@ func defaultBackend(raw json.RawMessage, udpGuard []netip.Prefix, trackers ...ad
 	if err != nil {
 		return nil, err
 	}
+	dnsRouter := service.FromContext[adapter.DNSRouter](srv.Box().Context())
 	for _, t := range trackers {
+		if s, ok := t.(interface{ setDNSRouter(adapter.DNSRouter) }); ok {
+			s.setDNSRouter(dnsRouter)
+		}
 		srv.Box().Router().AppendTracker(t)
 	}
 	if udpGuard != nil {
