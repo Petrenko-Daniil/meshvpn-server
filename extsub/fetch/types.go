@@ -12,16 +12,17 @@ import (
 	"strings"
 	"time"
 
-	"meshvpn.local/core/extsub/importer"
+	"meshvpn.local/core/extsub"
+	"meshvpn.local/core/extsub/parse"
 )
 
-// Default limits and timeouts matching spec/extsub §5.1 and core/extsub/importer.
+// Default limits and timeouts matching spec/extsub §5.1 and core/extsub/parse.
 const (
 	DefaultConnectTimeout  = 5 * time.Second
 	DefaultTotalTimeout    = 15 * time.Second
 	DefaultMaxRedirects    = 3
-	DefaultMaxRawBytes     = importer.DefaultMaxRawBytes
-	DefaultMaxDecodedBytes = importer.DefaultMaxDecodedBytes
+	DefaultMaxRawBytes     = parse.DefaultMaxBodyBytes
+	DefaultMaxDecodedBytes = parse.DefaultMaxDecodedBytes
 
 	// MinUpdateInterval and MaxUpdateInterval clamp provider
 	// profile-update-interval headers to [15m, 24h] (900s..86400s).
@@ -128,7 +129,7 @@ type Options struct {
 
 	// ForbiddenPrefixes specifies additional IP prefixes that are always
 	// blocked by the dialer (even when AllowPrivate is true), such as a
-	// MeshVPN network's overlay prefix. Also forwarded to importer.Parse.
+	// MeshVPN network's overlay prefix. Also forwarded to parse.Parse.
 	ForbiddenPrefixes []netip.Prefix
 
 	// ConnectTimeout bounds TCP+DNS dial time per attempt. Zero uses DefaultConnectTimeout.
@@ -146,7 +147,7 @@ type Options struct {
 	MaxRawBytes int
 
 	// MaxDecodedBytes caps decompressed response bytes (after gzip) and is
-	// forwarded to importer.Parse for base64 decoding. Zero uses DefaultMaxDecodedBytes (4 MiB).
+	// forwarded to parse.Parse for base64 decoding. Zero uses DefaultMaxDecodedBytes (4 MiB).
 	MaxDecodedBytes int
 
 	// UserAgent selects either a preset name ("v2rayn", "throne", "sing-box",
@@ -167,10 +168,11 @@ type Options struct {
 	// IfModifiedSince sets the conditional If-Modified-Since request header.
 	IfModifiedSince string
 
-	// ImporterOptions configures the underlying core/extsub/importer.Parse call.
-	// ContentType is populated from the HTTP response when empty;
-	// ForbiddenPrefixes are merged with Options.ForbiddenPrefixes.
-	ImporterOptions importer.Options
+	// ParseOptions configures the underlying core/extsub/parse.Parse call.
+	// ForbiddenPrefixes are merged with Options.ForbiddenPrefixes; zero
+	// Limits.MaxBodyBytes and Limits.MaxDecodedBytes use MaxDecodedBytes (the
+	// wire size is already capped by MaxRawBytes).
+	ParseOptions parse.Options
 
 	// TLSConfig optionally customizes TLS verification (for example custom
 	// RootCAs in tests). A shallow clone is used; MinVersion defaults to TLS 1.2.
@@ -323,9 +325,10 @@ type Metadata struct {
 // Snapshot is the immutable result of fetching and parsing a subscription.
 // String, GoString, and LogValue redact endpoint credentials.
 type Snapshot struct {
-	Format            importer.Format
-	Endpoints         []importer.Endpoint
-	Rejected          []importer.Rejected
+	Format            parse.Format
+	Endpoints         []extsub.ExternalEndpoint // sorted by Ref, one per Ref (spec/extsub §4.3)
+	Rejected          []parse.ItemError
+	Unsupported       int // parsed endpoints the engine does not run
 	Truncated         int
 	Metadata          Metadata
 	FetchedAt         time.Time
