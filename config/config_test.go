@@ -165,11 +165,13 @@ func TestConfigValidationRejectsInvalid(t *testing.T) {
 func TestAuthoritySecretsRedacted(t *testing.T) {
 	t.Parallel()
 	s := AuthoritySecrets{
-		CredSecretHex:   strings.Repeat("1", 64),
-		PseudoSecretHex: strings.Repeat("2", 64),
-		SubSecretHex:    strings.Repeat("3", 64),
+		CredSecretHex:       strings.Repeat("1", 64),
+		PseudoSecretHex:     strings.Repeat("2", 64),
+		SubSecretHex:        strings.Repeat("3", 64),
+		ExtsubSecretHex:     strings.Repeat("4", 64),
+		PrevExtsubSecretHex: strings.Repeat("5", 64),
 	}
-	if strings.Contains(s.String(), "1111") || strings.Contains(s.GoString(), "2222") {
+	if strings.Contains(s.String(), "1111") || strings.Contains(s.GoString(), "2222") || strings.Contains(s.String(), "4444") {
 		t.Fatalf("AuthoritySecrets leaked secret in String/GoString")
 	}
 	if lv := s.LogValue(); lv.Kind() != slog.KindString || lv.String() != "[redacted]" {
@@ -223,7 +225,9 @@ func TestResolveNetworkIDAndLoadSecretsFile(t *testing.T) {
 		"secret_gen": 2,
 		"cred_secret_hex": "` + strings.Repeat("1", 64) + `",
 		"pseudo_secret_hex": "` + strings.Repeat("2", 64) + `",
-		"sub_secret_hex": "` + strings.Repeat("3", 64) + `"
+		"sub_secret_hex": "` + strings.Repeat("3", 64) + `",
+		"extsub_secret_hex": "` + strings.Repeat("4", 64) + `",
+		"prev_extsub_secret_hex": "` + strings.Repeat("5", 64) + `"
 	}`
 	if err := os.WriteFile(secPath, []byte(secJSON), 0o644); err != nil { //nolint:gosec // testing insecure permission check
 		t.Fatal(err)
@@ -242,7 +246,9 @@ func TestResolveNetworkIDAndLoadSecretsFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadAuthoritySecretsFile: %v", err)
 	}
-	if gen != 2 || sec.CredSecretHex != strings.Repeat("1", 64) {
+	if gen != 2 || sec.CredSecretHex != strings.Repeat("1", 64) ||
+		sec.ExtsubSecretHex != strings.Repeat("4", 64) ||
+		sec.PrevExtsubSecretHex != strings.Repeat("5", 64) {
 		t.Fatalf("unexpected loaded secrets: gen=%d sec=%+v", gen, sec)
 	}
 }

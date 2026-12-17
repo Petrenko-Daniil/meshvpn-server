@@ -84,6 +84,12 @@ type Secrets interface {
 	ExtsubSecret(g uint64) ([]byte, error)
 }
 
+// SecretsFunc adapts a function to Secrets.
+type SecretsFunc func(g uint64) ([]byte, error)
+
+// ExtsubSecret implements Secrets.
+func (f SecretsFunc) ExtsubSecret(g uint64) ([]byte, error) { return f(g) }
+
 // Clock is the injected time source.
 type Clock interface {
 	Now() time.Time

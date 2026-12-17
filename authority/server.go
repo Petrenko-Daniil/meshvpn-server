@@ -66,6 +66,10 @@ type ServerConfig struct {
 	// LeaseRelocateMaxDelay: 0 means DefaultLeaseRelocateMaxDelay, a
 	// negative value relocates conflict losers without delay.
 	LeaseRelocateMaxDelay time.Duration
+	// OnOpAccepted is invoked asynchronously (non-blocking) when a new op is
+	// accepted by the authority, e.g. to wake background loops such as the
+	// external subscription fetcher.
+	OnOpAccepted func()
 }
 
 // Server serves the six v1 authority endpoints over HTTPS/TLS 1.3 and runs
@@ -169,6 +173,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		OnAccepted: func(oplog.Hash) {
 			s.NotifySync()
 			s.notifyLeases()
+			if cfg.OnOpAccepted != nil {
+				cfg.OnOpAccepted()
+			}
 		},
 	})
 	return s, nil
@@ -184,6 +191,23 @@ func (s *Server) CoreAuthority() *sync.Authority { return s.auth }
 func (s *Server) UpdateSecrets(sec SecretsSnapshot) {
 	s.mu.Lock()
 	s.secrets = sec
+	s.mu.Unlock()
+}
+
+// ExtsubSecret returns extsub_secret[g] from the authority's active secrets.
+func (s *Server) ExtsubSecret(g uint64) ([]byte, error) {
+	s.mu.Lock()
+	sec := s.secrets
+	s.mu.Unlock()
+	return sec.LookupExtsubSecret(g)
+}
+
+// InvalidateBundles forces subsequent GetBundle calls to recompile bundles
+// rather than returning BundleNotModified, even when the Config Log digest has
+// not changed (for example after an external subscription snapshot refresh).
+func (s *Server) InvalidateBundles() {
+	s.mu.Lock()
+	s.firstSeq = make(map[string]uint64)
 	s.mu.Unlock()
 }
 

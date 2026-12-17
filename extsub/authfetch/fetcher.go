@@ -93,7 +93,23 @@ func New(cfg Config) (*Fetcher, error) {
 	if cfg.DegradedHold <= 0 {
 		cfg.DegradedHold = DefaultDegradedHold
 	}
+	cfg.Overlay = slices.Clone(cfg.Overlay)
 	return &Fetcher{cfg: cfg, st: map[string]*resState{}}, nil
+}
+
+// SetOverlay replaces the network overlay prefixes blocked at dial time and
+// passed to the parser. Safe for concurrent use.
+func (f *Fetcher) SetOverlay(prefixes []netip.Prefix) {
+	f.mu.Lock()
+	f.cfg.Overlay = slices.Clone(prefixes)
+	f.mu.Unlock()
+}
+
+func (f *Fetcher) overlay() []netip.Prefix {
+	f.mu.Lock()
+	out := slices.Clone(f.cfg.Overlay)
+	f.mu.Unlock()
+	return out
 }
 
 // Result describes one refresh attempt.
@@ -256,7 +272,8 @@ func (f *Fetcher) refresh(ctx context.Context, res Resource, prev *extsub.Extern
 		return f.finish(res, s, prev, nil, transient, fmt.Errorf("authfetch: open source: %w", err), now)
 	}
 
-	in := ParseInput{FileName: src.FileName, AllowInsecureTLS: res.AllowInsecureTLS, Forbidden: f.cfg.Overlay}
+	ov := f.overlay()
+	in := ParseInput{FileName: src.FileName, AllowInsecureTLS: res.AllowInsecureTLS, Forbidden: ov}
 	var body []byte
 	var meta fetch.Metadata
 	var plainHTTP bool
@@ -320,7 +337,7 @@ func (f *Fetcher) requestOptions(res Resource, secret []byte, src *extsub.Extern
 ) (fetch.Options, error) {
 	opts := f.cfg.FetchOptions
 	opts.AllowHTTP = true
-	opts.ForbiddenPrefixes = append(slices.Clone(opts.ForbiddenPrefixes), f.cfg.Overlay...)
+	opts.ForbiddenPrefixes = append(slices.Clone(opts.ForbiddenPrefixes), f.overlay()...)
 	opts.Clock = f.cfg.Clock
 	opts.IfModifiedSince = ""
 	opts.IfNoneMatch = ""

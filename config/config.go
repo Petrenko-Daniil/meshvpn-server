@@ -115,12 +115,14 @@ type AuthorityConfig struct {
 // AuthoritySecrets holds authority secret keys (hex-encoded 32-byte values)
 // or paths to files containing them. Redacted in logs/strings.
 type AuthoritySecrets struct {
-	CredSecretHex     string `json:"cred_secret_hex,omitempty"`
-	PseudoSecretHex   string `json:"pseudo_secret_hex,omitempty"`
-	SubSecretHex      string `json:"sub_secret_hex,omitempty"`
-	PrevSubSecretHex  string `json:"prev_sub_secret_hex,omitempty"`
-	GRotatedAtUnixSec uint64 `json:"g_rotated_at_unix,omitempty"`
-	GGraceSec         uint64 `json:"g_grace_sec,omitempty"`
+	CredSecretHex       string `json:"cred_secret_hex,omitempty"`
+	PseudoSecretHex     string `json:"pseudo_secret_hex,omitempty"`
+	SubSecretHex        string `json:"sub_secret_hex,omitempty"`
+	PrevSubSecretHex    string `json:"prev_sub_secret_hex,omitempty"`
+	ExtsubSecretHex     string `json:"extsub_secret_hex,omitempty"`
+	PrevExtsubSecretHex string `json:"prev_extsub_secret_hex,omitempty"`
+	GRotatedAtUnixSec   uint64 `json:"g_rotated_at_unix,omitempty"`
+	GGraceSec           uint64 `json:"g_grace_sec,omitempty"`
 }
 
 // String redacts all secret material.
@@ -279,15 +281,17 @@ func ResolveNetworkID(c *Config) (chain.Hash, bool, error) {
 }
 
 type secretsFileDoc struct {
-	Version           uint8  `json:"version,omitempty"`
-	NetworkID         string `json:"network_id,omitempty"`
-	SecretGen         uint64 `json:"secret_gen,omitempty"`
-	CredSecretHex     string `json:"cred_secret_hex,omitempty"`
-	PseudoSecretHex   string `json:"pseudo_secret_hex,omitempty"`
-	SubSecretHex      string `json:"sub_secret_hex,omitempty"`
-	PrevSubSecretHex  string `json:"prev_sub_secret_hex,omitempty"`
-	GRotatedAtUnixSec uint64 `json:"g_rotated_at_unix,omitempty"`
-	GGraceSec         uint64 `json:"g_grace_sec,omitempty"`
+	Version             uint8  `json:"version,omitempty"`
+	NetworkID           string `json:"network_id,omitempty"`
+	SecretGen           uint64 `json:"secret_gen,omitempty"`
+	CredSecretHex       string `json:"cred_secret_hex,omitempty"`
+	PseudoSecretHex     string `json:"pseudo_secret_hex,omitempty"`
+	SubSecretHex        string `json:"sub_secret_hex,omitempty"`
+	PrevSubSecretHex    string `json:"prev_sub_secret_hex,omitempty"`
+	ExtsubSecretHex     string `json:"extsub_secret_hex,omitempty"`
+	PrevExtsubSecretHex string `json:"prev_extsub_secret_hex,omitempty"`
+	GRotatedAtUnixSec   uint64 `json:"g_rotated_at_unix,omitempty"`
+	GGraceSec           uint64 `json:"g_grace_sec,omitempty"`
 }
 
 // LoadAuthoritySecretsFile reads a 0600 JSON secrets file exported by
@@ -329,12 +333,14 @@ func LoadAuthoritySecretsFile(path string, expectedNetID chain.Hash) (uint64, *A
 		return 0, nil, fmt.Errorf("config: authority.secrets_file %s secret_gen exceeds 2^63-1", path)
 	}
 	sec := &AuthoritySecrets{
-		CredSecretHex:     doc.CredSecretHex,
-		PseudoSecretHex:   doc.PseudoSecretHex,
-		SubSecretHex:      doc.SubSecretHex,
-		PrevSubSecretHex:  doc.PrevSubSecretHex,
-		GRotatedAtUnixSec: doc.GRotatedAtUnixSec,
-		GGraceSec:         doc.GGraceSec,
+		CredSecretHex:       doc.CredSecretHex,
+		PseudoSecretHex:     doc.PseudoSecretHex,
+		SubSecretHex:        doc.SubSecretHex,
+		PrevSubSecretHex:    doc.PrevSubSecretHex,
+		ExtsubSecretHex:     doc.ExtsubSecretHex,
+		PrevExtsubSecretHex: doc.PrevExtsubSecretHex,
+		GRotatedAtUnixSec:   doc.GRotatedAtUnixSec,
+		GGraceSec:           doc.GGraceSec,
 	}
 	if err := sec.validate(); err != nil {
 		return 0, nil, err
@@ -474,10 +480,12 @@ func (a *AuthorityConfig) validate() error {
 
 func (s *AuthoritySecrets) validate() error {
 	for name, val := range map[string]string{
-		"cred_secret_hex":     s.CredSecretHex,
-		"pseudo_secret_hex":   s.PseudoSecretHex,
-		"sub_secret_hex":      s.SubSecretHex,
-		"prev_sub_secret_hex": s.PrevSubSecretHex,
+		"cred_secret_hex":        s.CredSecretHex,
+		"pseudo_secret_hex":      s.PseudoSecretHex,
+		"sub_secret_hex":         s.SubSecretHex,
+		"prev_sub_secret_hex":    s.PrevSubSecretHex,
+		"extsub_secret_hex":      s.ExtsubSecretHex,
+		"prev_extsub_secret_hex": s.PrevExtsubSecretHex,
 	} {
 		if val == "" {
 			continue

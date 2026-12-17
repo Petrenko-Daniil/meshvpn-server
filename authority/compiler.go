@@ -1,10 +1,13 @@
 package authority
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"log/slog"
 	"time"
 
 	"meshvpn.local/core/bundle"
@@ -15,19 +18,43 @@ import (
 )
 
 // SecretsSnapshot carries the authority's current secret generation material
-// used to derive K_N[g], uid_N, bundle_token, and sub_token.
+// used to derive K_N[g], uid_N, bundle_token, sub_token, and extsub_secret[g].
+// Redacted in logs and formatted strings.
 type SecretsSnapshot struct {
-	SecretGen       uint64
-	GRotatedAtUnix  uint64
-	GGraceSec       uint64
-	CredSecret      [32]byte
-	PrevCredSecret  *[32]byte
-	PseudoSecret    [32]byte
-	SubSecret       [32]byte
-	PrevSubSecret   *[32]byte
-	HasCredSecret   bool
-	HasPseudoSecret bool
-	HasSubSecret    bool
+	SecretGen        uint64
+	GRotatedAtUnix   uint64
+	GGraceSec        uint64
+	CredSecret       [32]byte
+	PrevCredSecret   *[32]byte
+	PseudoSecret     [32]byte
+	SubSecret        [32]byte
+	PrevSubSecret    *[32]byte
+	ExtsubSecret     [32]byte
+	PrevExtsubSecret *[32]byte
+	HasCredSecret    bool
+	HasPseudoSecret  bool
+	HasSubSecret     bool
+	HasExtsubSecret  bool
+}
+
+// String redacts all secret material.
+func (s SecretsSnapshot) String() string { return "SecretsSnapshot{[redacted]}" }
+
+// GoString redacts all secret material.
+func (s SecretsSnapshot) GoString() string { return s.String() }
+
+// LogValue redacts all secret material for slog.
+func (s SecretsSnapshot) LogValue() slog.Value { return slog.StringValue("[redacted]") }
+
+// LookupExtsubSecret returns extsub_secret[g] if available in s.
+func (s SecretsSnapshot) LookupExtsubSecret(g uint64) ([]byte, error) {
+	if s.HasExtsubSecret && g == s.SecretGen {
+		return bytes.Clone(s.ExtsubSecret[:]), nil
+	}
+	if s.PrevExtsubSecret != nil && s.SecretGen >= 1 && g == s.SecretGen-1 {
+		return bytes.Clone(s.PrevExtsubSecret[:]), nil
+	}
+	return nil, fmt.Errorf("authority: extsub_secret[%d] not available", g)
 }
 
 // BundleRequest carries the verified chain/oplog inputs passed to Compiler.CompileBundle.

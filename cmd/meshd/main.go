@@ -28,11 +28,14 @@ import (
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/compile"
 	"meshvpn.local/core/env"
+	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/sync"
 	"meshvpn.local/engine/meshbox"
 	"meshvpn.local/server/authority"
 	"meshvpn.local/server/config"
 	srvengine "meshvpn.local/server/engine"
+	"meshvpn.local/server/extsub/authfetch"
+	"meshvpn.local/server/extsub/fetch"
 	"meshvpn.local/server/keys"
 	srvnode "meshvpn.local/server/node"
 )
@@ -177,11 +180,24 @@ func cmdRun(args []string, stderr io.Writer) error {
 	return runDaemon(ctx, cfg, stderr)
 }
 
+const defaultExtsubTick = 30 * time.Second
+
+type daemonOptions struct {
+	netIDPoll   time.Duration
+	extsubTick  time.Duration
+	extsubFetch fetch.Options
+	onAuthority func(*authority.Server)
+}
+
 func runDaemon(ctx context.Context, cfg *config.Config, stderr io.Writer) error {
-	return runDaemonWithPoll(ctx, cfg, stderr, time.Second)
+	return runDaemonWithOptions(ctx, cfg, stderr, daemonOptions{netIDPoll: time.Second})
 }
 
 func runDaemonWithPoll(ctx context.Context, cfg *config.Config, stderr io.Writer, netIDPoll time.Duration) error {
+	return runDaemonWithOptions(ctx, cfg, stderr, daemonOptions{netIDPoll: netIDPoll})
+}
+
+func runDaemonWithOptions(ctx context.Context, cfg *config.Config, stderr io.Writer, opts daemonOptions) error {
 	log := newLogger(stderr, cfg.LogLevel)
 	ks, err := keys.LoadKeys(cfg.KeyDir)
 	if err != nil {
@@ -197,7 +213,7 @@ func runDaemonWithPoll(ctx context.Context, cfg *config.Config, stderr io.Writer
 		return errors.New("authority role requires issuer.key (run meshd init-keys --authority)")
 	}
 
-	netID, ready, err := waitForNetworkID(ctx, cfg, netIDPoll, log)
+	netID, ready, err := waitForNetworkID(ctx, cfg, opts.netIDPoll, log)
 	if err != nil {
 		return err
 	}
@@ -247,8 +263,36 @@ func runDaemonWithPoll(ctx context.Context, cfg *config.Config, stderr io.Writer
 		if err != nil {
 			return err
 		}
+		compiler := &authority.DefaultCompiler{
+			Rand:      rnd,
+			Overlay:   overlay,
+			ProbeSink: issuedProbeSink(cfg),
+		}
+		var (
+			snapStore    authfetch.Store
+			fetchNotify  chan struct{}
+			onOpAccepted func()
+		)
+		if sec.HasExtsubSecret {
+			if cfg.DataDir != "" {
+				fs, err := authfetch.OpenFileStore(filepath.Join(cfg.DataDir, "extsub"), wallTimeClock{})
+				if err != nil {
+					return err
+				}
+				snapStore = fs
+			} else {
+				snapStore = authfetch.NewMemStore(wallTimeClock{})
+			}
+			fetchNotify = make(chan struct{}, 1)
+			onOpAccepted = func() {
+				select {
+				case fetchNotify <- struct{}{}:
+				default:
+				}
+			}
+		}
 		authSrv, err = authority.NewServer(authority.ServerConfig{
-			Compiler:            &authority.DefaultCompiler{Rand: rnd, Overlay: overlay, ProbeSink: issuedProbeSink(cfg)},
+			Compiler:            compiler,
 			NetworkID:           netID,
 			AuthorityID:         ks.NodeID,
 			SignKey:             ks.SignKey,
@@ -267,15 +311,55 @@ func runDaemonWithPoll(ctx context.Context, cfg *config.Config, stderr io.Writer
 			Rand:                rnd,
 			Secrets:             sec,
 			Logger:              log.With("role", "authority"),
+			OnOpAccepted:        onOpAccepted,
 		})
 		if err != nil {
 			return err
+		}
+		var fetcher *authfetch.Fetcher
+		if sec.HasExtsubSecret {
+			extSecrets := authfetch.SecretsFunc(authSrv.ExtsubSecret)
+			compiler.Snapshots = authority.StoreSnapshots{
+				Store:     snapStore,
+				Secrets:   extSecrets,
+				NetworkID: netID[:],
+			}
+			fetcher, err = authfetch.New(authfetch.Config{
+				Self:         ks.NodeID[:],
+				NetworkID:    netID[:],
+				Clock:        wallTimeClock{},
+				Rand:         rand.Reader,
+				Store:        snapStore,
+				Secrets:      extSecrets,
+				Parser:       authfetch.CoreParser{},
+				FetchOptions: opts.extsubFetch,
+				Logger:       log.With("role", "extsub"),
+			})
+			if err != nil {
+				return err
+			}
 		}
 		if err := authSrv.Start(ctx); err != nil {
 			return err
 		}
 		log.Info("authority started", "listen", authSrv.Addr())
 		defer func() { _ = authSrv.Close() }()
+		if fetcher != nil {
+			fetchCtx, fetchCancel := context.WithCancel(ctx)
+			var fetchWG gosync.WaitGroup
+			fetchWG.Add(1)
+			go func() {
+				defer fetchWG.Done()
+				runExtsubFetchLoop(fetchCtx, fetcher, authSrv, store, clk, ks.NodeID[:], fetchNotify, opts.extsubTick)
+			}()
+			defer func() {
+				fetchCancel()
+				fetchWG.Wait()
+			}()
+		}
+		if opts.onAuthority != nil {
+			opts.onAuthority(authSrv)
+		}
 	}
 
 	var nodeDaemon *srvnode.Daemon
@@ -513,7 +597,93 @@ func secretsFromConfig(gen uint64, cfg *config.AuthoritySecrets) (authority.Secr
 		out.PrevSubSecret = &prev
 		keys.Zeroize(b)
 	}
+	if cfg.ExtsubSecretHex != "" {
+		b, err := hex.DecodeString(cfg.ExtsubSecretHex)
+		if err != nil || len(b) != 32 {
+			return out, errors.New("invalid extsub_secret_hex")
+		}
+		copy(out.ExtsubSecret[:], b)
+		out.HasExtsubSecret = true
+		keys.Zeroize(b)
+	}
+	if cfg.PrevExtsubSecretHex != "" {
+		b, err := hex.DecodeString(cfg.PrevExtsubSecretHex)
+		if err != nil || len(b) != 32 {
+			return out, errors.New("invalid prev_extsub_secret_hex")
+		}
+		var prev [32]byte
+		copy(prev[:], b)
+		out.PrevExtsubSecret = &prev
+		keys.Zeroize(b)
+	}
 	return out, nil
+}
+
+type wallTimeClock struct{}
+
+func (wallTimeClock) Now() time.Time { return time.Now() }
+
+func runExtsubFetchLoop(
+	ctx context.Context,
+	fetcher *authfetch.Fetcher,
+	authSrv *authority.Server,
+	store sync.Store,
+	clk env.Clock,
+	selfID []byte,
+	notify <-chan struct{},
+	tickInterval time.Duration,
+) {
+	if tickInterval <= 0 {
+		tickInterval = defaultExtsubTick
+	}
+	// Single-authority scope until State Gossip exists (ADR-0032 §13).
+	live := [][]byte{bytes.Clone(selfID)}
+	lastHealth := make(map[string]uint8)
+
+	tick := func() {
+		ost, err := store.OplogState(hlc.New(clk.Now(), 0))
+		if err != nil || ost == nil {
+			return
+		}
+		fetcher.SetOverlay(authfetch.OverlayPrefixesFromState(ost))
+		resources := authfetch.ResourcesFromState(ost)
+		if len(resources) == 0 {
+			return
+		}
+		results := fetcher.Tick(ctx, resources, live)
+		invalidate := false
+		for _, r := range results {
+			if r.Snapshot == nil {
+				continue
+			}
+			key := string(r.Snapshot.ResourceID)
+			prev, seen := lastHealth[key]
+			if !seen || prev != r.Health || r.Changed {
+				invalidate = true
+			}
+			lastHealth[key] = r.Health
+		}
+		if invalidate {
+			authSrv.InvalidateBundles()
+		}
+	}
+
+	tick()
+	if ctx.Err() != nil {
+		return
+	}
+	ticker := time.NewTicker(tickInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-notify:
+			tick()
+		case <-ticker.C:
+			tick()
+		}
+	}
 }
 
 func newLogger(w io.Writer, level string) *slog.Logger {
