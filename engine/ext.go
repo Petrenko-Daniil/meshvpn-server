@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,13 +40,22 @@ import (
 // group in failover mode over all mappable endpoints ("<tag>-0", "<tag>-1",
 // ...), providing automatic failover in Ref order.
 //
-// Note (per-user seat access on the gateway node): NodeExtOutbound (spec/extsub
-// §4.4) does not carry the allowed uid_N set, and the gateway node strips
-// User/Device ops and has no PseudoSecret to map SeatBeneficiary user_id to
-// uid_N. On the engine side, VLESS/Hysteria2 populate metadata.User (usable
-// with auth_user rules), whereas AmneziaWG does not populate metadata.User
-// at route time. Access enforcement therefore currently relies on core/compile
-// omitting the logical exit and paths from non-holders' DeviceBundles.
+// Per-seat holder ACL (spec/bundle §4.2.3, spec/extsub §4.4):
+//
+// Each ExtOutbound carries AllowedUsers (the beneficiary's active
+// "<uid_N hex>:<d decimal>" keys). Before redirecting to the seat's inner
+// SOCKS5 hop, extPlan emits:
+//   - an auth_user allow rule on proxy inbounds that populate metadata.User
+//     (vless, hysteria2), matching meshboxUserKey(u.Key, c) for AllowedUsers;
+//   - a source_ip_cidr allow rule on awg inbounds, matching AllowedAddrs
+//     of AllowedUsers' active AWG peers;
+//   - an explicit reject catch-all rule on (ExitAddr, ExitPort) across all
+//     client inbounds and any overlay inbound, so empty AllowedUsers,
+//     non-holders, or unattributed inbounds fail closed.
+//
+// Because auth_user and source_ip_cidr rules live in boxPlan, any change to
+// AllowedUsers or a holder's credentials/leases changes plan.key(), triggers
+// rebuildLocked, and immediately closes the removed user's live sessions.
 //
 // Connections from the seat inbound to ExitAddr itself are the client's
 // probes of the exit (it probes (exit.Overlay, ProbeSink.Port)): they go
@@ -84,11 +93,24 @@ type ExtSkip struct {
 // dial-time SSRF guard rules for provider outbounds, and the rules. It returns
 // the rules that must precede every other rule, and the skipped endpoints.
 func extPlan(p *boxPlan, desired node.DesiredNode, opts Options, blockedExt []netip.Prefix) (rules []map[string]any, skipped []ExtSkip) {
-	var clientIns []string
+	var authInbounds, awgInbounds, clientIns []string
 	for _, in := range desired.Inbounds {
 		clientIns = append(clientIns, in.Tag)
+		if in.Transport == node.AmneziaWG {
+			awgInbounds = append(awgInbounds, in.Tag)
+		} else {
+			authInbounds = append(authInbounds, in.Tag)
+		}
 	}
-	sort.Strings(clientIns)
+	slices.Sort(authInbounds)
+	slices.Sort(awgInbounds)
+	slices.Sort(clientIns)
+	rejectIns := slices.Clone(clientIns)
+	if p.OverlayTag != "" {
+		rejectIns = append(rejectIns, p.OverlayTag)
+		slices.Sort(rejectIns)
+		rejectIns = slices.Compact(rejectIns)
+	}
 	for _, x := range desired.ExtOutbounds {
 		var mapped []map[string]any
 		for _, e := range x.Endpoints {
@@ -102,7 +124,14 @@ func extPlan(p *boxPlan, desired node.DesiredNode, opts Options, blockedExt []ne
 			o["detour"] = extGuardOutboundTag
 			mapped = append(mapped, o)
 		}
+		exit := netip.PrefixFrom(x.ExitAddr, x.ExitAddr.BitLen()).String()
 		if len(mapped) == 0 || len(clientIns) == 0 {
+			if len(rejectIns) > 0 {
+				rules = append(rules, map[string]any{
+					"inbound": rejectIns, "ip_cidr": []string{exit}, "port": []uint16{x.ExitPort},
+					"action": "reject",
+				})
+			}
 			continue
 		}
 		if len(mapped) == 1 {
@@ -129,12 +158,55 @@ func extPlan(p *boxPlan, desired node.DesiredNode, opts Options, blockedExt []ne
 		}
 		in := seatInboundPrefix + x.Tag
 		p.Seats = append(p.Seats, seatPlan{Inbound: in, Tag: x.Tag})
-		exit := netip.PrefixFrom(x.ExitAddr, x.ExitAddr.BitLen()).String()
+
+		allowedSet := make(map[string]bool, len(x.AllowedUsers))
+		for _, u := range x.AllowedUsers {
+			allowedSet[u] = true
+		}
+		var authUsers, awgCIDRs []string
+		if len(allowedSet) > 0 {
+			for _, inbound := range desired.Inbounds {
+				for _, u := range inbound.Users {
+					if !allowedSet[u.Key] {
+						continue
+					}
+					for _, c := range u.Creds {
+						if inbound.Transport == node.AmneziaWG {
+							for _, pfx := range c.AllowedAddrs {
+								awgCIDRs = append(awgCIDRs, pfx.String())
+							}
+						} else {
+							authUsers = append(authUsers, meshboxUserKey(u.Key, c))
+						}
+					}
+				}
+			}
+			slices.Sort(authUsers)
+			authUsers = slices.Compact(authUsers)
+			slices.Sort(awgCIDRs)
+			awgCIDRs = slices.Compact(awgCIDRs)
+		}
+		if len(authInbounds) > 0 && len(authUsers) > 0 {
+			rules = append(rules, map[string]any{
+				"inbound": authInbounds, "auth_user": authUsers,
+				"ip_cidr": []string{exit}, "port": []uint16{x.ExitPort},
+				"action": "route", "outbound": directOutboundTag,
+				"override_address": "127.0.0.1", "override_port": uint16(0), seatPortKey: in,
+			})
+		}
+		if len(awgInbounds) > 0 && len(awgCIDRs) > 0 {
+			rules = append(rules, map[string]any{
+				"inbound": awgInbounds, "source_ip_cidr": awgCIDRs,
+				"ip_cidr": []string{exit}, "port": []uint16{x.ExitPort},
+				"action": "route", "outbound": directOutboundTag,
+				"override_address": "127.0.0.1", "override_port": uint16(0), seatPortKey: in,
+			})
+		}
 		rules = append(rules, map[string]any{
-			"inbound": clientIns, "ip_cidr": []string{exit}, "port": []uint16{x.ExitPort},
-			"action": "route", "outbound": directOutboundTag,
-			"override_address": "127.0.0.1", "override_port": uint16(0), seatPortKey: in,
+			"inbound": rejectIns, "ip_cidr": []string{exit}, "port": []uint16{x.ExitPort},
+			"action": "reject",
 		})
+
 		probe := map[string]any{"inbound": []string{in}, "ip_cidr": []string{exit}, "action": "reject"}
 		if t := opts.ExtProbeTarget; t.IsValid() {
 			probe = map[string]any{

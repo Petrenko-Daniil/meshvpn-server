@@ -145,7 +145,7 @@ func (c *DefaultCompiler) compileNodeBundle(req BundleRequest) (*bundle.NetworkB
 	if len(boxPubRaw) == crypto.BoxKeySize {
 		pk = &boxPK
 	}
-	extCreds, err := c.nodeExtCreds(req, seats, nodeID, pk)
+	extCreds, err := c.nodeExtCreds(req, seats, st, nodeID, pk)
 	if err != nil {
 		return nil, err
 	}
@@ -351,8 +351,12 @@ func issuerSecretsFromSnapshot(sec SecretsSnapshot) compile.IssuerSecrets {
 			cs[sec.SecretGen-1] = bytes.Clone(sec.PrevCredSecret[:])
 		}
 	}
+	var pseudo []byte
+	if sec.HasPseudoSecret {
+		pseudo = bytes.Clone(sec.PseudoSecret[:])
+	}
 	return compile.IssuerSecrets{
-		PseudoSecret: bytes.Clone(sec.PseudoSecret[:]),
+		PseudoSecret: pseudo,
 		CredSecrets:  cs,
 		SecretGen:    sec.SecretGen,
 		GRotatedAt:   sec.GRotatedAtUnix,

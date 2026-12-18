@@ -323,8 +323,10 @@ func (a *Adapter) rebuildLocked(plan boxPlan, builtIn []builtInbound, builtOverl
 	if err != nil {
 		return err
 	}
-	// The listeners of the new box take the same ports: close the old box
-	// first (new-before-old binding is impossible here).
+	// The listeners of the new box take the same ports: kill all active
+	// sessions so removed users/seats terminate immediately, then close the
+	// old box (new-before-old binding is impossible here).
+	a.killAllSessionsLocked()
 	_ = a.srv.Close()
 	a.activeCredKeys = make(map[string]map[string]map[string]node.Credential)
 	trackers := []adapter.ConnectionTracker{&a.usage}
@@ -451,6 +453,26 @@ func (a *Adapter) rollbackLocked() error {
 		}
 	}
 	return nil
+}
+
+func (a *Adapter) killAllSessionsLocked() {
+	seen := make(map[string]struct{})
+	for _, users := range a.activeCredKeys {
+		for _, credsMap := range users {
+			for meshboxKey := range credsMap {
+				if _, dup := seen[meshboxKey]; !dup {
+					seen[meshboxKey] = struct{}{}
+					a.srv.KillSessions(meshboxKey)
+				}
+			}
+		}
+	}
+	for k := range a.srv.Sessions() {
+		if _, dup := seen[k]; !dup {
+			seen[k] = struct{}{}
+			a.srv.KillSessions(k)
+		}
+	}
 }
 
 func (a *Adapter) killRemovedSessionsLocked(builtIn []builtInbound, newOverlay *node.Overlay) {
