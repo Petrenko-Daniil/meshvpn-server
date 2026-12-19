@@ -201,15 +201,17 @@ func TestExtOutboundMapping(t *testing.T) {
 	if ob["type"] != "vless" || ob["inet4_bind_address"] != "192.0.2.5" || tls["server_name"] != "www.example.com" || tls["reality"] == nil {
 		t.Fatalf("vless outbound %v", ob)
 	}
+	// leakProbe is a marker value: errors must never echo endpoint creds.
+	const leakProbe = "leak-probe-value"
 	for _, bad := range []node.ExtEndpoint{
 		{Protocol: "vless", Host: "edge.example.net", Port: 443, Creds: map[string]any{"uuid": "u"}}, // no tls
 		{Protocol: "wireguard", Host: "edge.example.net", Port: 51820},
-		{Protocol: "shadowsocks", Host: "10.0.0.1", Port: 8388, Creds: map[string]any{"method": "m", "password": "sekret-pw"}}, // private
-		{Protocol: "trojan", Host: "edge.example.net", Port: 443, Transport: map[string]any{"tls.security": "tls", "transport.type": "xhttp"}, Creds: map[string]any{"password": "sekret-pw"}},
+		{Protocol: "shadowsocks", Host: "10.0.0.1", Port: 8388, Creds: map[string]any{"method": "m", "password": leakProbe}}, // private
+		{Protocol: "trojan", Host: "edge.example.net", Port: 443, Transport: map[string]any{"tls.security": "tls", "transport.type": "xhttp"}, Creds: map[string]any{"password": leakProbe}},
 	} {
 		if _, err := extOutbound("ext-x", bad, Options{}); err == nil {
 			t.Fatalf("%s endpoint accepted", bad.Protocol)
-		} else if strings.Contains(err.Error(), "sekret-pw") {
+		} else if strings.Contains(err.Error(), leakProbe) {
 			t.Fatalf("error leaks a credential: %v", err)
 		}
 	}
