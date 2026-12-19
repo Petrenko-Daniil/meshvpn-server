@@ -666,7 +666,8 @@ func TestGatewaySeatHolderACL(t *testing.T) {
 		t.Fatalf("gateway Apply update: %v", err)
 	}
 	select {
-	case <-liveDone:
+	case err := <-liveDone:
+		_ = err // the stream ends with a read error once revoked; only the timing matters here
 	case <-time.After(node.RevocationSLA):
 		t.Fatalf("removed holder live session did not end within %v", node.RevocationSLA)
 	}
