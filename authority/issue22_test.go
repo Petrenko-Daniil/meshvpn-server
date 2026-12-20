@@ -30,7 +30,7 @@ func TestDeviceBundleCarriesProbeSink(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bundle.Verify: %v", err)
 	}
-	ps := vb.Bundle.View.ProbeSink
+	ps := vb.View.ProbeSink
 	if ps == nil || ps.Port != sink.Port || !bytes.Equal(ps.Address, sink.Address) {
 		t.Fatalf("ClientView.ProbeSink = %+v, want %+v", ps, sink)
 	}
