@@ -88,6 +88,17 @@ type boxPlan struct {
 	extGuardPort uint16
 	// skipped are the seat endpoints that could not be mapped.
 	skipped []ExtSkip
+
+	// Unexported split between rebuild-only base routing and online-updatable
+	// gateway seat routing (ignored by key()'s JSON marshaling).
+	baseOutbounds         []map[string]any
+	baseRules             []map[string]any
+	extSeatRules          []map[string]any
+	extGuardRules         []map[string]any
+	extSeats              []extSeatSpec
+	seatEngineTags        map[string]string
+	seatOutboundsRendered []map[string]any
+	omitSeatInbounds      bool
 }
 
 // placeholderKey returns a throwaway WireGuard private key for the
@@ -102,6 +113,55 @@ func placeholderKey() (string, error) {
 
 func (p boxPlan) key() string {
 	b, _ := json.Marshal(p)
+	return string(b)
+}
+
+// baseKey identifies everything in p other than gateway seat outbounds, seat
+// rules, and ExtGuard configuration. Two plans with equal baseKey can differ
+// only in seats and ExtGuard.
+func (p boxPlan) baseKey() string {
+	udp := make([]string, len(p.UDPGuard))
+	for i, pfx := range p.UDPGuard {
+		udp[i] = pfx.String()
+	}
+	b, _ := json.Marshal(struct {
+		Outbounds    []map[string]any `json:"outbounds"`
+		Rules        []map[string]any `json:"rules"`
+		Gateway      bool             `json:"gateway,omitempty"`
+		Overlay      string           `json:"overlay,omitempty"`
+		OverlayTag   string           `json:"overlay_tag,omitempty"`
+		OverlayAddrs []string         `json:"overlay_addrs,omitempty"`
+		UDPGuard     []string         `json:"udp_guard,omitempty"`
+	}{
+		Outbounds:    p.baseOutbounds,
+		Rules:        p.baseRules,
+		Gateway:      p.Gateway,
+		Overlay:      p.Overlay,
+		OverlayTag:   p.OverlayTag,
+		OverlayAddrs: p.OverlayAddrs,
+		UDPGuard:     udp,
+	})
+	return string(b)
+}
+
+// extGuardKey identifies the immutable-without-rebuild ExtGuard settings
+// (bind addresses, ext DNS server, and ExtUDPGuard ranges).
+func (p boxPlan) extGuardKey() string {
+	udp := make([]string, len(p.ExtUDPGuard))
+	for i, pfx := range p.ExtUDPGuard {
+		udp[i] = pfx.String()
+	}
+	b, _ := json.Marshal(struct {
+		ExtBind4    netip.Addr     `json:"ext_bind4,omitempty"`
+		ExtBind6    netip.Addr     `json:"ext_bind6,omitempty"`
+		ExtDNSAddr  netip.AddrPort `json:"ext_dns_addr,omitempty"`
+		ExtUDPGuard []string       `json:"ext_udp_guard,omitempty"`
+	}{
+		ExtBind4:    p.ExtBind4,
+		ExtBind6:    p.ExtBind6,
+		ExtDNSAddr:  p.ExtDNSAddr,
+		ExtUDPGuard: udp,
+	})
 	return string(b)
 }
 
@@ -146,12 +206,14 @@ func planFor(desired node.DesiredNode, opts Options) (boxPlan, error) {
 				return boxPlan{}, fmt.Errorf("server/engine: outbound %q: %w", o.Tag, err)
 			}
 			outTag[o.Tag] = o.Tag
-			p.Outbounds = append(p.Outbounds, map[string]any{
+			ob := map[string]any{
 				"type": "socks", "tag": o.Tag, "version": "5",
 				"server": addr.String(), "server_port": OverlayGatewayPort,
 				"detour":       ovTag,
 				"udp_over_tcp": map[string]any{"enabled": true, "version": 2},
-			})
+			}
+			p.Outbounds = append(p.Outbounds, ob)
+			p.baseOutbounds = append(p.baseOutbounds, ob)
 		default:
 			return boxPlan{}, fmt.Errorf("server/engine: outbound %q: unknown kind %q", o.Tag, o.Kind)
 		}
@@ -167,6 +229,7 @@ func planFor(desired node.DesiredNode, opts Options) (boxPlan, error) {
 	p.Rules = append(p.Rules, extRules...)
 	p.skipped = skipped
 
+	var baseRules []map[string]any
 	// 1. Probe sink: redirect to the local sink listener.
 	if ps := desired.ProbeSink; ps.Enabled && sink.IsValid() {
 		var cidrs []string
@@ -179,7 +242,7 @@ func planFor(desired node.DesiredNode, opts Options) (boxPlan, error) {
 		}
 		slices.Sort(cidrs)
 		cidrs = slices.Compact(cidrs)
-		p.Rules = append(p.Rules, map[string]any{
+		baseRules = append(baseRules, map[string]any{
 			"ip_cidr": cidrs, "port": []uint16{ps.Port},
 			"action": "route", "outbound": directOutboundTag,
 			"override_address": sink.Addr().String(), "override_port": sink.Port(),
@@ -190,14 +253,14 @@ func planFor(desired node.DesiredNode, opts Options) (boxPlan, error) {
 	if ov != nil {
 		if ov.Gateway {
 			p.Gateway = true
-			p.Rules = append(p.Rules, map[string]any{
+			baseRules = append(baseRules, map[string]any{
 				"inbound": []string{ovTag}, "port": []uint16{OverlayGatewayPort},
 				"action": "route", "outbound": directOutboundTag,
 				"override_address": "127.0.0.1",
 				// override_port is filled in at box build time.
 			})
 		}
-		p.Rules = append(p.Rules, map[string]any{"inbound": []string{ovTag}, "action": "reject"})
+		baseRules = append(baseRules, map[string]any{"inbound": []string{ovTag}, "action": "reject"})
 	}
 
 	// 3. Per-inbound egress.
@@ -221,7 +284,7 @@ func planFor(desired node.DesiredNode, opts Options) (boxPlan, error) {
 	}
 	slices.Sort(order)
 	for _, t := range order {
-		p.Rules = append(p.Rules, map[string]any{"inbound": byOut[t], "action": "route", "outbound": t})
+		baseRules = append(baseRules, map[string]any{"inbound": byOut[t], "action": "route", "outbound": t})
 	}
 	// 4. Direct egress of client connections (client inbounds and the
 	// exit's gateway) never reaches the node itself: the rules check the
@@ -229,14 +292,16 @@ func planFor(desired node.DesiredNode, opts Options) (boxPlan, error) {
 	// egress.go).
 	if len(desired.Inbounds) > 0 || (ov != nil && ov.Gateway) {
 		blocked := blockedDestinations(desired, opts, ovNets)
-		p.Rules = append(p.Rules, egressGuardRules(blocked)...)
+		baseRules = append(baseRules, egressGuardRules(blocked)...)
 		p.UDPGuard = parsePrefixes(blocked)
 	}
 	// 5. Open-proxy guard: other connections never reach overlay addresses
 	// from the host network.
 	if len(ovNets) > 0 {
-		p.Rules = append(p.Rules, map[string]any{"ip_cidr": ovNets, "action": "reject"})
+		baseRules = append(baseRules, map[string]any{"ip_cidr": ovNets, "action": "reject"})
 	}
+	p.baseRules = baseRules
+	p.Rules = append(p.Rules, baseRules...)
 	return p, nil
 }
 
@@ -259,6 +324,25 @@ func peerOverlayAddr(ov *node.Overlay, peer string) (netip.Addr, error) {
 		}
 	}
 	return netip.Addr{}, fmt.Errorf("overlay peer %s has no overlay address", peer)
+}
+
+// renderRule resolves dynamic port placeholders (seatPortKey, gateway override
+// port) and logical-seat-to-engine outbound tags on a copy of r.
+func renderRule(r map[string]any, seatPorts map[string]uint16, gwPort uint16, engineTagBySeat map[string]string) map[string]any {
+	c := cloneMap(r)
+	if in, ok := c[seatPortKey].(string); ok {
+		delete(c, seatPortKey)
+		c["override_port"] = seatPorts[in]
+	}
+	if c["override_address"] == "127.0.0.1" && c["override_port"] == nil {
+		c["override_port"] = gwPort
+	}
+	if out, ok := c["outbound"].(string); ok && len(engineTagBySeat) > 0 {
+		if eng, mapped := engineTagBySeat[out]; mapped {
+			c["outbound"] = eng
+		}
+	}
+	return c
 }
 
 // rawConfig renders the base sing-box config of plan with the gateway
@@ -284,29 +368,21 @@ func (p boxPlan) rawConfig(logLevel string, gwPort uint16) (json.RawMessage, err
 			"server_port": p.extGuardPort,
 		})
 	}
-	for _, o := range p.Outbounds {
-		outbounds = append(outbounds, o)
+	if p.seatOutboundsRendered != nil {
+		for _, o := range p.baseOutbounds {
+			outbounds = append(outbounds, o)
+		}
+		for _, o := range p.seatOutboundsRendered {
+			outbounds = append(outbounds, o)
+		}
+	} else {
+		for _, o := range p.Outbounds {
+			outbounds = append(outbounds, o)
+		}
 	}
 	rules := make([]any, 0, len(p.Rules))
 	for _, r := range p.Rules {
-		if in, ok := r[seatPortKey].(string); ok {
-			c := make(map[string]any, len(r))
-			for k, v := range r {
-				c[k] = v
-			}
-			delete(c, seatPortKey)
-			c["override_port"] = p.seatPorts[in]
-			r = c
-		}
-		if r["override_address"] == "127.0.0.1" && r["override_port"] == nil {
-			c := make(map[string]any, len(r)+1)
-			for k, v := range r {
-				c[k] = v
-			}
-			c["override_port"] = gwPort
-			r = c
-		}
-		rules = append(rules, r)
+		rules = append(rules, renderRule(r, p.seatPorts, gwPort, p.seatEngineTags))
 	}
 	cfg := map[string]any{
 		"log":       map[string]any{"level": logLevel},
@@ -357,10 +433,12 @@ func (p boxPlan) rawConfig(logLevel string, gwPort uint16) (json.RawMessage, err
 			"listen_port": p.extGuardPort,
 		})
 	}
-	for _, s := range p.Seats {
-		inbounds = append(inbounds, map[string]any{
-			"type": "socks", "tag": s.Inbound, "listen": "127.0.0.1", "listen_port": p.seatPorts[s.Inbound],
-		})
+	if !p.omitSeatInbounds {
+		for _, s := range p.Seats {
+			inbounds = append(inbounds, map[string]any{
+				"type": "socks", "tag": s.Inbound, "listen": "127.0.0.1", "listen_port": p.seatPorts[s.Inbound],
+			})
+		}
 	}
 	if inbounds != nil {
 		cfg["inbounds"] = inbounds

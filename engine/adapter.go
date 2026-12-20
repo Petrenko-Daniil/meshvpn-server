@@ -35,11 +35,34 @@ type meshboxBackend interface {
 	RemoveInbound(tag string) error
 	ReplaceUsers(tag string, users []meshbox.User) error
 	ReplaceAWGPeers(tag string, peers []meshbox.AWGPeer) error
+	ApplyRouting(u meshbox.RoutingUpdate) error
 	Sessions() map[string][]meshbox.SessionInfo
 	KillSessions(userKey string) int
 }
 
 var _ node.ServerEngine = (*Adapter)(nil)
+
+// runningSeat records one runnable gateway seat currently installed in srv.
+type runningSeat struct {
+	seatTag      string
+	inboundTag   string
+	port         uint16
+	outboundKey  string
+	topEngineTag string
+	allOutTags   []string // removal order: group before members
+	acl          seatACL
+}
+
+// runningState records the live routing state of the running meshbox instance.
+type runningState struct {
+	baseKey       string
+	gwPort        uint16
+	extGuard      bool
+	extGuardKey   string
+	extGuardRules []map[string]any
+	seats         map[string]*runningSeat
+	seatTracker   *seatSessionTracker
+}
 
 // Adapter implements node.ServerEngine over an in-process *meshbox.Server.
 type Adapter struct {
@@ -48,7 +71,9 @@ type Adapter struct {
 	opts     Options
 	// newBackend creates and starts a box from a base config (rebuilds).
 	newBackend func(raw json.RawMessage, udpGuard []netip.Prefix, trackers ...adapter.ConnectionTracker) (meshboxBackend, error)
-	// usage counts the bytes of gateway seats across rebuilds (ext.go).
+	// applyRoutingFn, if non-nil, overrides srv.ApplyRouting (for tests).
+	applyRoutingFn func(meshbox.RoutingUpdate) error
+	// usage counts the bytes of gateway seats across rebuilds and online swaps (ext.go).
 	usage seatUsage
 	// planKey is the routing plan of the running box (boxPlan.key).
 	planKey string
@@ -56,7 +81,12 @@ type Adapter struct {
 	mu         sync.Mutex
 	closed     bool
 	hasApplied bool
+	dirty      bool
 	lastGood   node.DesiredNode
+	// obGen monotonically numbers seat engine outbound tags ("<seat>@<gen>").
+	obGen uint64
+	// running records the live routing state installed in srv.
+	running *runningState
 	// activeCredKeys tracks inboundTag -> userKey -> meshboxKey -> Credential.
 	activeCredKeys map[string]map[string]map[string]node.Credential
 	// extSkipped are the seat endpoints of lastGood the box cannot run.
@@ -155,7 +185,7 @@ func (a *Adapter) Apply(ctx context.Context, desired node.DesiredNode) error {
 	if a.closed {
 		return node.ErrEngineClosed
 	}
-	if a.hasApplied && equalDesired(a.lastGood, desired) {
+	if a.hasApplied && !a.dirty && equalDesired(a.lastGood, desired) {
 		return nil
 	}
 
@@ -186,31 +216,416 @@ func (a *Adapter) Apply(ctx context.Context, desired node.DesiredNode) error {
 		builtOverlay = &ov
 	}
 
-	if plan.key() != a.planKey {
-		// Routing changed: meshbox cannot change outbounds or route rules
-		// live (meshbox issue #2), so the box is rebuilt and every session
-		// ends.
-		if err := a.rebuildLocked(plan, builtIn, builtOverlay); err != nil {
-			if rbErr := a.rebuildLastGoodLocked(); rbErr != nil {
-				return fmt.Errorf("%w: rebuild (%w); rollback (%w)", node.ErrApplyPartial, err, rbErr)
-			}
-			return err
-		}
-	} else {
+	switch {
+	case !a.dirty && plan.key() == a.planKey:
 		if err := a.applyPlanLocked(builtIn, builtOverlay); err != nil {
 			if rbErr := a.rollbackLocked(); rbErr != nil {
+				a.dirty = true
+				a.running = nil
+				a.planKey = ""
 				return fmt.Errorf("%w: apply (%w); rollback (%w)", node.ErrApplyPartial, err, rbErr)
 			}
 			return err
 		}
 		// Terminate sessions for credentials/slots/inbounds that left desired.
 		a.killRemovedSessionsLocked(builtIn, desired.Overlay)
+
+	case a.canApplyOnlineLocked(plan, desired):
+		if err := a.applySeatUpdateLocked(plan, desired, builtIn, builtOverlay); err != nil {
+			// Fall back to the full rebuild/rollback path on any online routing failure.
+			if fbErr := a.rebuildWithRollbackLocked(plan, builtIn, builtOverlay); fbErr != nil {
+				return fbErr
+			}
+		}
+
+	default:
+		if err := a.rebuildWithRollbackLocked(plan, builtIn, builtOverlay); err != nil {
+			return err
+		}
 	}
 
 	a.lastGood = desired.Clone()
 	a.hasApplied = true
+	a.dirty = false
 	a.extSkipped = plan.skipped
 	a.rebuildActiveCredKeysLocked(builtIn)
+	return nil
+}
+
+func (a *Adapter) nextOutboundGenLocked() uint64 {
+	a.obGen++
+	return a.obGen
+}
+
+func (a *Adapter) callApplyRoutingLocked(u meshbox.RoutingUpdate) error {
+	if a.applyRoutingFn != nil {
+		return a.applyRoutingFn(u)
+	}
+	return a.srv.ApplyRouting(u)
+}
+
+func isAddrInUse(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "address already in use")
+}
+
+// upsertSeatInboundWithRetryLocked binds a seat loopback SOCKS5 inbound,
+// retrying with a fresh ephemeral loopback port if another process or
+// goroutine claimed the port in the brief window after pickLoopbackTCPPort.
+func (a *Adapter) upsertSeatInboundWithRetryLocked(tag string, initialPort uint16) (uint16, error) {
+	port := initialPort
+	var lastErr error
+	for attempt := range 8 {
+		if port == 0 || attempt > 0 {
+			p, err := pickLoopbackTCPPort()
+			if err != nil {
+				return 0, fmt.Errorf("server/engine: seat port: %w", err)
+			}
+			port = p
+		}
+		spec, err := seatInboundSpec(tag, port)
+		if err != nil {
+			return 0, fmt.Errorf("server/engine: build seat inbound %q: %w", tag, err)
+		}
+		if err := a.srv.UpsertInbound(spec); err != nil {
+			lastErr = err
+			if isAddrInUse(err) {
+				continue
+			}
+			return 0, fmt.Errorf("server/engine: upsert seat inbound %q: %w", tag, err)
+		}
+		return port, nil
+	}
+	return 0, fmt.Errorf("server/engine: upsert seat inbound %q: %w", tag, lastErr)
+}
+
+func (a *Adapter) rebuildWithRollbackLocked(plan boxPlan, builtIn []builtInbound, builtOverlay *meshbox.AWGInbound) error {
+	if err := a.rebuildLocked(plan, builtIn, builtOverlay); err != nil {
+		if rbErr := a.rebuildLastGoodLocked(); rbErr != nil {
+			a.dirty = true
+			a.running = nil
+			a.planKey = ""
+			return fmt.Errorf("%w: rebuild (%w); rollback (%w)", node.ErrApplyPartial, err, rbErr)
+		}
+		a.dirty = false
+		return err
+	}
+	return nil
+}
+
+// canApplyOnlineLocked reports whether desired differs from the running box
+// only in gateway seats (outbounds, holders/ACLs, seat rules) and live
+// inbound/overlay-peer updates, so it can be applied via ApplyRouting without
+// restarting the box.
+func (a *Adapter) canApplyOnlineLocked(plan boxPlan, desired node.DesiredNode) bool {
+	if !a.hasApplied || a.dirty || a.running == nil {
+		return false
+	}
+	if a.running.baseKey != plan.baseKey() {
+		return false
+	}
+	if plan.ExtGuard {
+		if !a.running.extGuard || a.running.extGuardKey != plan.extGuardKey() {
+			return false
+		}
+	}
+	if hasAWGIPReassignment(a.lastGood, desired) {
+		return false
+	}
+	return true
+}
+
+// hasAWGIPReassignment reports whether any AWG AllowedAddrs prefix moved from
+// one user key to a different user key on the same inbound while seats exist.
+// Falling back to rebuild avoids any window between AWG peer updates and
+// source_ip_cidr rule updates where an old peer holds an IP allowed for a new
+// holder.
+func hasAWGIPReassignment(prev, next node.DesiredNode) bool {
+	if len(prev.ExtOutbounds) == 0 && len(next.ExtOutbounds) == 0 {
+		return false
+	}
+	prevOwners := make(map[string]map[netip.Prefix]string)
+	for _, in := range prev.Inbounds {
+		if in.Transport != node.AmneziaWG {
+			continue
+		}
+		m := make(map[netip.Prefix]string)
+		for _, u := range in.Users {
+			for _, c := range u.Creds {
+				for _, p := range c.AllowedAddrs {
+					m[p.Masked()] = u.Key
+				}
+			}
+		}
+		prevOwners[in.Tag] = m
+	}
+	for _, in := range next.Inbounds {
+		if in.Transport != node.AmneziaWG {
+			continue
+		}
+		m := prevOwners[in.Tag]
+		if len(m) == 0 {
+			continue
+		}
+		for _, u := range in.Users {
+			for _, c := range u.Creds {
+				for _, p := range c.AllowedAddrs {
+					if oldOwner, existed := m[p.Masked()]; existed && oldOwner != u.Key {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// applySeatUpdateLocked applies a seat-only routing diff online through
+// ApplyRouting, keeping unrelated users' live sessions open. Any error causes
+// the caller to fall back to rebuildWithRollbackLocked.
+func (a *Adapter) applySeatUpdateLocked(plan boxPlan, desired node.DesiredNode, builtIn []builtInbound, builtOverlay *meshbox.AWGInbound) error {
+	run := a.running
+
+	newSeats := make(map[string]*runningSeat, len(plan.extSeats))
+	seatPorts := make(map[string]uint16, len(plan.extSeats))
+	engineTagBySeat := make(map[string]string, len(plan.extSeats))
+	newACLs := make(map[string]seatACL, len(plan.extSeats))
+	oldACLs := make(map[string]seatACL, len(run.seats))
+	for tag, rs := range run.seats {
+		oldACLs[tag] = rs.acl
+	}
+
+	var (
+		addOutbounds     []json.RawMessage
+		removeOutbounds  []string
+		addedInbounds    []string
+		inboundsToRemove []string
+		portsToRemove    []uint16
+		oldTagsToUnbind  []string
+		newBindings      = make(map[string]string)
+		addedPortToSeat  = make(map[uint16]string)
+		forceKillSeats   = make(map[string]bool)
+		committed        bool
+	)
+	defer func() {
+		if !committed {
+			for eng := range newBindings {
+				a.usage.unbind(eng)
+			}
+			for _, inTag := range addedInbounds {
+				_ = a.srv.RemoveInbound(inTag)
+			}
+			run.seatTracker.restore(addedPortToSeat, oldACLs)
+		}
+	}()
+
+	// Diff desired runnable seats against currently running seats. For newly
+	// added seats, bind the loopback SOCKS5 inbound now so its actual listening
+	// port is fixed before route rules are rendered.
+	for _, spec := range plan.extSeats {
+		prev, existed := run.seats[spec.Tag]
+		var port uint16
+		if existed {
+			port = prev.port
+		} else {
+			p, err := a.upsertSeatInboundWithRetryLocked(spec.Inbound, 0)
+			if err != nil {
+				return err
+			}
+			port = p
+			addedInbounds = append(addedInbounds, spec.Inbound)
+			addedPortToSeat[port] = spec.Tag
+		}
+		seatPorts[spec.Inbound] = port
+		newACLs[spec.Tag] = spec.ACL
+
+		if existed && prev.outboundKey == spec.OutboundKey {
+			engineTagBySeat[spec.Tag] = prev.topEngineTag
+			newSeats[spec.Tag] = &runningSeat{
+				seatTag:      spec.Tag,
+				inboundTag:   spec.Inbound,
+				port:         port,
+				outboundKey:  spec.OutboundKey,
+				topEngineTag: prev.topEngineTag,
+				allOutTags:   slices.Clone(prev.allOutTags),
+				acl:          spec.ACL,
+			}
+			continue
+		}
+
+		gen := a.nextOutboundGenLocked()
+		topTag, removeOrder, obs := spec.renderOutbounds(gen)
+		for _, ob := range obs {
+			raw, err := json.Marshal(ob)
+			if err != nil {
+				return fmt.Errorf("server/engine: marshal seat outbound %q: %w", spec.Tag, err)
+			}
+			addOutbounds = append(addOutbounds, raw)
+		}
+		newBindings[topTag] = spec.Tag
+		engineTagBySeat[spec.Tag] = topTag
+		newSeats[spec.Tag] = &runningSeat{
+			seatTag:      spec.Tag,
+			inboundTag:   spec.Inbound,
+			port:         port,
+			outboundKey:  spec.OutboundKey,
+			topEngineTag: topTag,
+			allOutTags:   removeOrder,
+			acl:          spec.ACL,
+		}
+		if existed {
+			removeOutbounds = append(removeOutbounds, prev.allOutTags...)
+			oldTagsToUnbind = append(oldTagsToUnbind, prev.topEngineTag)
+			forceKillSeats[spec.Tag] = true
+		}
+	}
+
+	for tag, prev := range run.seats {
+		if _, kept := newSeats[tag]; kept {
+			continue
+		}
+		removeOutbounds = append(removeOutbounds, prev.allOutTags...)
+		oldTagsToUnbind = append(oldTagsToUnbind, prev.topEngineTag)
+		inboundsToRemove = append(inboundsToRemove, prev.inboundTag)
+		portsToRemove = append(portsToRemove, prev.port)
+		forceKillSeats[tag] = true
+	}
+	slices.Sort(inboundsToRemove)
+
+	// Assemble the complete route rule list (fail-closed):
+	// seat ACL/reject/probe/egress rules, ExtGuard rules (kept alive even when
+	// 0 seats remain), optional reject guard for seat inbounds being retired,
+	// and all base rules (probe sink, overlay, per-inbound, egress guard).
+	var guardRules []map[string]any
+	if plan.ExtGuard {
+		guardRules = plan.extGuardRules
+	} else if run.extGuard {
+		guardRules = run.extGuardRules
+	}
+	marshalRules := func(extraGuard []map[string]any) ([]json.RawMessage, error) {
+		total := len(plan.extSeatRules) + len(extraGuard) + len(guardRules) + len(plan.baseRules)
+		out := make([]json.RawMessage, 0, total)
+		appendRendered := func(src []map[string]any) error {
+			for _, r := range src {
+				raw, err := json.Marshal(renderRule(r, seatPorts, run.gwPort, engineTagBySeat))
+				if err != nil {
+					return fmt.Errorf("server/engine: marshal route rule: %w", err)
+				}
+				out = append(out, raw)
+			}
+			return nil
+		}
+		if err := appendRendered(plan.extSeatRules); err != nil {
+			return nil, err
+		}
+		if err := appendRendered(extraGuard); err != nil {
+			return nil, err
+		}
+		if err := appendRendered(guardRules); err != nil {
+			return nil, err
+		}
+		if err := appendRendered(plan.baseRules); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+
+	var retireGuard []map[string]any
+	if len(inboundsToRemove) > 0 {
+		retireGuard = []map[string]any{
+			{"inbound": inboundsToRemove, "action": "reject"},
+		}
+	}
+	renderedRules, err := marshalRules(retireGuard)
+	if err != nil {
+		return err
+	}
+	var cleanRules []json.RawMessage
+	if len(inboundsToRemove) > 0 {
+		cleanRules, err = marshalRules(nil)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Identify client inbounds leaving desired so they are closed before their
+	// tags leave the seat catch-all reject rules.
+	newClientSet := make(map[string]bool, len(builtIn))
+	for _, b := range builtIn {
+		newClientSet[b.desired.Tag] = true
+	}
+	var removedClientInbounds []string
+	for _, prevIn := range a.lastGood.Inbounds {
+		if !newClientSet[prevIn.Tag] {
+			removedClientInbounds = append(removedClientInbounds, prevIn.Tag)
+		}
+	}
+
+	// 1. Bind new engine tags for usage accounting and widen Hop-1 tracker ACLs
+	// to old ∪ new before ApplyRouting swaps the route rules.
+	for eng, seat := range newBindings {
+		a.usage.bind(eng, seat)
+	}
+	run.seatTracker.prepare(addedPortToSeat, oldACLs, newACLs)
+
+	// 2. Remove deleted client inbounds and kill their sessions before
+	// ApplyRouting drops their tags from the seat reject rules.
+	for _, tag := range removedClientInbounds {
+		if err := a.srv.RemoveInbound(tag); err != nil {
+			return fmt.Errorf("server/engine: remove inbound %q: %w", tag, err)
+		}
+		for _, credsMap := range a.activeCredKeys[tag] {
+			for meshboxKey := range credsMap {
+				a.srv.KillSessions(meshboxKey)
+			}
+		}
+	}
+
+	// 3. Atomically install new seat outbounds, swap all route rules, close
+	// Hop-2 sessions on retired outbounds, and remove retired outbounds.
+	if err := a.callApplyRoutingLocked(meshbox.RoutingUpdate{
+		Outbounds: addOutbounds,
+		Rules:     renderedRules,
+		Remove:    removeOutbounds,
+	}); err != nil {
+		return fmt.Errorf("server/engine: apply routing: %w", err)
+	}
+
+	// 4. AFTER the rule swap, narrow Hop-1 tracker policies strictly to newACLs
+	// and close former holders' live sessions through kept or retired seats so
+	// they cannot reconnect under old rules.
+	run.seatTracker.enforce(newACLs, forceKillSeats)
+
+	// 5. Close retired seat loopback inbounds and unbind retired engine tags.
+	for _, inTag := range inboundsToRemove {
+		if err := a.srv.RemoveInbound(inTag); err != nil {
+			return fmt.Errorf("server/engine: remove seat inbound %q: %w", inTag, err)
+		}
+	}
+	run.seatTracker.removePorts(portsToRemove)
+	for _, oldTag := range oldTagsToUnbind {
+		a.usage.unbind(oldTag)
+	}
+	if len(cleanRules) > 0 {
+		// Best-effort cleanup of the temporary reject rule for closed seat
+		// inbounds; if it fails, keeping the reject rule remains fail-closed.
+		_ = a.callApplyRoutingLocked(meshbox.RoutingUpdate{Rules: cleanRules})
+	}
+
+	// 6. Apply any simultaneous client inbound / user / overlay peer updates
+	// and kill sessions for credentials that left desired.
+	if err := a.applyPlanLocked(builtIn, builtOverlay); err != nil {
+		return err
+	}
+	a.killRemovedSessionsLocked(builtIn, desired.Overlay)
+
+	run.seats = newSeats
+	if plan.ExtGuard {
+		run.extGuard = true
+		run.extGuardKey = plan.extGuardKey()
+		run.extGuardRules = plan.extGuardRules
+	}
+	a.planKey = plan.key()
+	committed = true
 	return nil
 }
 
@@ -293,17 +708,47 @@ func (a *Adapter) applyOverlayLocked(builtOverlay *meshbox.AWGInbound) error {
 }
 
 // rebuildLocked replaces the running box with a new one whose base config
-// carries plan, then installs the overlay (first: the overlay outbounds
-// resolve their detour on first use) and all inbounds.
+// carries plan, then installs the seat loopback inbounds, overlay (first: the
+// overlay outbounds resolve their detour on first use), and all client inbounds.
 func (a *Adapter) rebuildLocked(plan boxPlan, builtIn []builtInbound, builtOverlay *meshbox.AWGInbound) error {
-	plan.seatPorts = map[string]uint16{}
-	for _, s := range plan.Seats {
+	plan.seatPorts = make(map[string]uint16, len(plan.extSeats))
+	plan.seatEngineTags = make(map[string]string, len(plan.extSeats))
+	plan.omitSeatInbounds = true
+
+	newSeats := make(map[string]*runningSeat, len(plan.extSeats))
+	portToSeat := make(map[uint16]string, len(plan.extSeats))
+	acls := make(map[string]seatACL, len(plan.extSeats))
+	usageBindings := make(map[string]string, len(plan.extSeats))
+	var renderedSeatObs []map[string]any
+
+	for _, spec := range plan.extSeats {
 		p, err := pickLoopbackTCPPort()
 		if err != nil {
 			return fmt.Errorf("server/engine: seat port: %w", err)
 		}
-		plan.seatPorts[s.Inbound] = p
+		plan.seatPorts[spec.Inbound] = p
+		portToSeat[p] = spec.Tag
+		acls[spec.Tag] = spec.ACL
+
+		gen := a.nextOutboundGenLocked()
+		topTag, removeOrder, obs := spec.renderOutbounds(gen)
+		plan.seatEngineTags[spec.Tag] = topTag
+		usageBindings[topTag] = spec.Tag
+		renderedSeatObs = append(renderedSeatObs, obs...)
+		newSeats[spec.Tag] = &runningSeat{
+			seatTag:      spec.Tag,
+			inboundTag:   spec.Inbound,
+			port:         p,
+			outboundKey:  spec.OutboundKey,
+			topEngineTag: topTag,
+			allOutTags:   removeOrder,
+			acl:          spec.ACL,
+		}
 	}
+	if len(plan.extSeats) > 0 {
+		plan.seatOutboundsRendered = renderedSeatObs
+	}
+
 	var gw uint16
 	if plan.Gateway {
 		p, err := pickLoopbackTCPPort()
@@ -328,21 +773,55 @@ func (a *Adapter) rebuildLocked(plan boxPlan, builtIn []builtInbound, builtOverl
 	// old box (new-before-old binding is impossible here).
 	a.killAllSessionsLocked()
 	_ = a.srv.Close()
+	a.running = nil
+	a.planKey = ""
 	a.activeCredKeys = make(map[string]map[string]map[string]node.Credential)
-	trackers := []adapter.ConnectionTracker{&a.usage}
+	a.usage.resetAliases(usageBindings)
+
+	seatTracker := newSeatSessionTracker(portToSeat, acls)
+	trackers := []adapter.ConnectionTracker{&a.usage, seatTracker}
 	if len(plan.ExtUDPGuard) > 0 {
 		trackers = append(trackers, &udpGuard{blocked: plan.ExtUDPGuard, outTag: extDirectOutboundTag})
 	}
 	srv, err := a.newBackend(raw, plan.UDPGuard, trackers...)
 	if err != nil {
-		a.planKey = ""
 		return fmt.Errorf("server/engine: rebuild meshbox: %w", err)
 	}
 	a.srv = srv
-	a.planKey = plan.key()
 	if plan.OverlayTag != "" {
 		if err := a.removePlaceholderLocked(plan.OverlayTag); err != nil {
 			return err
+		}
+	}
+	// Upsert seat loopback SOCKS5 inbounds via UpsertInbound before any client
+	// inbound binds so RemoveInbound can retire them online later. If a seat's
+	// provisional loopback port was claimed while the new box was starting,
+	// bind a fresh port and update the route rules before any client inbound opens.
+	portChanged := false
+	for _, spec := range plan.extSeats {
+		origPort := plan.seatPorts[spec.Inbound]
+		boundPort, err := a.upsertSeatInboundWithRetryLocked(spec.Inbound, origPort)
+		if err != nil {
+			return err
+		}
+		if boundPort != origPort {
+			portChanged = true
+			plan.seatPorts[spec.Inbound] = boundPort
+			newSeats[spec.Tag].port = boundPort
+			seatTracker.replacePort(origPort, boundPort, spec.Tag)
+		}
+	}
+	if portChanged {
+		rules := make([]json.RawMessage, 0, len(plan.Rules))
+		for _, r := range plan.Rules {
+			rawRule, err := json.Marshal(renderRule(r, plan.seatPorts, gw, plan.seatEngineTags))
+			if err != nil {
+				return fmt.Errorf("server/engine: marshal rebuilt route rule: %w", err)
+			}
+			rules = append(rules, rawRule)
+		}
+		if err := a.srv.ApplyRouting(meshbox.RoutingUpdate{Rules: rules}); err != nil {
+			return fmt.Errorf("server/engine: update seat ports after rebuild: %w", err)
 		}
 	}
 	if builtOverlay != nil {
@@ -355,6 +834,16 @@ func (a *Adapter) rebuildLocked(plan boxPlan, builtIn []builtInbound, builtOverl
 			return fmt.Errorf("server/engine: upsert inbound %q: %w", b.desired.Tag, err)
 		}
 	}
+	a.running = &runningState{
+		baseKey:       plan.baseKey(),
+		gwPort:        gw,
+		extGuard:      plan.ExtGuard,
+		extGuardKey:   plan.extGuardKey(),
+		extGuardRules: plan.extGuardRules,
+		seats:         newSeats,
+		seatTracker:   seatTracker,
+	}
+	a.planKey = plan.key()
 	return nil
 }
 
@@ -400,6 +889,7 @@ func (a *Adapter) rebuildLastGoodLocked() error {
 	if err := a.rebuildLocked(plan, builtIn, builtOv); err != nil {
 		return err
 	}
+	a.extSkipped = plan.skipped
 	a.rebuildActiveCredKeysLocked(builtIn)
 	return nil
 }
@@ -443,6 +933,9 @@ func (a *Adapter) rollbackLocked() error {
 						return err
 					}
 				}
+				continue
+			}
+			if strings.HasPrefix(tag, seatInboundPrefix) {
 				continue
 			}
 			if !wantTags[tag] {
@@ -574,7 +1067,7 @@ func (a *Adapter) Sessions(ctx context.Context) ([]node.SessionInfo, error) {
 	for meshboxKey, list := range raw {
 		userKey, _, _ := strings.Cut(meshboxKey, "#")
 		for _, s := range list {
-			if strings.HasPrefix(s.Inbound, overlayTagPrefix) {
+			if strings.HasPrefix(s.Inbound, overlayTagPrefix) || strings.HasPrefix(s.Inbound, seatInboundPrefix) {
 				continue
 			}
 			out = append(out, node.SessionInfo{

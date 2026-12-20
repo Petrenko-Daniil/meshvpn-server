@@ -2,11 +2,13 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +19,7 @@ import (
 	N "github.com/sagernet/sing/common/network"
 
 	"meshvpn.local/core/node"
+	"meshvpn.local/engine/meshbox"
 )
 
 // Gateway seats (ADR-0032 §6, spec/bundle §4.2.3).
@@ -53,18 +56,19 @@ import (
 //     client inbounds and any overlay inbound, so empty AllowedUsers,
 //     non-holders, or unattributed inbounds fail closed.
 //
-// Because auth_user and source_ip_cidr rules live in boxPlan, any change to
-// AllowedUsers or a holder's credentials/leases changes plan.key(), triggers
-// rebuildLocked, and immediately closes the removed user's live sessions.
+// Changes that affect only gateway seats (holders, endpoints, adding or
+// removing seats once the ext SSRF guard is initialized) apply online through
+// meshbox.Server.ApplyRouting without restarting the box or dropping
+// unrelated users' sessions. When a seat's provider outbound changes, a new
+// engine outbound tag ("<seatTag>@<gen>") is installed before the atomic rule
+// swap and the old one is retired after; when a seat moves or is revoked while
+// its outbound stays the same, seatSessionTracker closes the former holder's
+// live Hop-1 sessions immediately after the rule swap.
 //
 // Connections from the seat inbound to ExitAddr itself are the client's
 // probes of the exit (it probes (exit.Overlay, ProbeSink.Port)): they go
 // through the provider outbound to Options.ExtProbeTarget, or are rejected
 // when no target is configured, so a probe always crosses the provider.
-//
-// Outbounds and route rules live in the box's base config (meshbox has no
-// live outbound API, meshbox#2): adding, changing or removing a seat
-// rebuilds the box and ends every session of the node.
 
 const (
 	seatInboundPrefix    = "__seat-"
@@ -78,6 +82,116 @@ const (
 type seatPlan struct {
 	Inbound string `json:"inbound"` // loopback SOCKS5 inbound tag
 	Tag     string `json:"tag"`     // provider outbound tag
+}
+
+// extSeatSpec holds the template provider outbound(s) and ACL of one runnable
+// gateway seat so Adapter can diff and render generation-tagged engine
+// outbounds without mutating the plan.
+type extSeatSpec struct {
+	Tag         string
+	Inbound     string
+	ExitAddr    netip.Addr
+	ExitPort    uint16
+	Members     []map[string]any // endpoint outbound templates without "tag"
+	ProbeURL    string
+	OutboundKey string
+	ACL         seatACL
+}
+
+// formatSeatEngineTag builds a unique sing-box outbound tag for seatTag at
+// generation gen. core/node.Validate forbids '@' in any logical tag, so '@'
+// unambiguously separates the logical seat tag from the generation suffix.
+func formatSeatEngineTag(seatTag string, gen uint64) string {
+	return seatTag + "@" + strconv.FormatUint(gen, 10)
+}
+
+// parseSeatEngineTag extracts the logical seat tag from a top-level seat
+// engine tag "<seatTag>@<gen>". Group member tags ("<seatTag>@<gen>-<i>")
+// contain '-' in the suffix and return ("", false) so they are never counted
+// separately.
+func parseSeatEngineTag(tag string) (string, bool) {
+	seat, suffix, ok := strings.Cut(tag, "@")
+	if !ok || seat == "" || suffix == "" {
+		return "", false
+	}
+	for i := 0; i < len(suffix); i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return "", false
+		}
+	}
+	return seat, true
+}
+
+func cloneMap(m map[string]any) map[string]any {
+	c := make(map[string]any, len(m))
+	for k, v := range m {
+		c[k] = v
+	}
+	return c
+}
+
+// renderOutbounds materializes the sing-box outbound JSON objects for seat s
+// under generation gen. Members precede the urltest group (as required by
+// ApplyRouting.Outbounds); removeOrder lists the group before its members (as
+// preferred by ApplyRouting.Remove).
+func (s extSeatSpec) renderOutbounds(gen uint64) (topTag string, removeOrder []string, outbounds []map[string]any) {
+	topTag = formatSeatEngineTag(s.Tag, gen)
+	if len(s.Members) == 1 {
+		ob := cloneMap(s.Members[0])
+		ob["tag"] = topTag
+		return topTag, []string{topTag}, []map[string]any{ob}
+	}
+	memberTags := make([]string, len(s.Members))
+	outbounds = make([]map[string]any, 0, len(s.Members)+1)
+	for i, m := range s.Members {
+		mtag := fmt.Sprintf("%s-%d", topTag, i)
+		ob := cloneMap(m)
+		ob["tag"] = mtag
+		memberTags[i] = mtag
+		outbounds = append(outbounds, ob)
+	}
+	grp := map[string]any{
+		"type":      "urltest",
+		"tag":       topTag,
+		"mode":      "failover",
+		"outbounds": memberTags,
+	}
+	if s.ProbeURL != "" {
+		grp["url"] = s.ProbeURL
+	}
+	outbounds = append(outbounds, grp)
+	removeOrder = make([]string, 0, 1+len(memberTags))
+	removeOrder = append(removeOrder, topTag)
+	removeOrder = append(removeOrder, memberTags...)
+	return topTag, removeOrder, outbounds
+}
+
+func seatInboundSpec(tag string, port uint16) (meshbox.RawInboundSpec, error) {
+	raw, err := json.Marshal(map[string]any{
+		"type":        "socks",
+		"tag":         tag,
+		"listen":      "127.0.0.1",
+		"listen_port": port,
+	})
+	if err != nil {
+		return meshbox.RawInboundSpec{}, err
+	}
+	return meshbox.RawInboundSpec{
+		Tag:  tag,
+		Type: "socks",
+		Raw:  raw,
+	}, nil
+}
+
+func stringSet(ss []string) map[string]struct{} {
+	if len(ss) == 0 {
+		return nil
+	}
+	m := make(map[string]struct{}, len(ss))
+	for _, s := range ss {
+		m[s] = struct{}{}
+	}
+	return m
 }
 
 // ExtSkip reports a seat endpoint the node cannot run (unsupported protocol
@@ -119,6 +233,7 @@ func extPlan(p *boxPlan, desired node.DesiredNode, opts Options, blockedExt []ne
 				skipped = append(skipped, ExtSkip{Tag: x.Tag, Ref: e.Ref, Reason: err.Error()})
 				continue
 			}
+			delete(o, "tag")
 			delete(o, "inet4_bind_address")
 			delete(o, "inet6_bind_address")
 			o["detour"] = extGuardOutboundTag
@@ -134,16 +249,19 @@ func extPlan(p *boxPlan, desired node.DesiredNode, opts Options, blockedExt []ne
 			}
 			continue
 		}
+		var probeURL string
 		if len(mapped) == 1 {
-			mapped[0]["tag"] = x.Tag
-			p.Outbounds = append(p.Outbounds, mapped[0])
+			ob := cloneMap(mapped[0])
+			ob["tag"] = x.Tag
+			p.Outbounds = append(p.Outbounds, ob)
 		} else {
 			memberTags := make([]string, len(mapped))
 			for i, o := range mapped {
 				mtag := fmt.Sprintf("%s-%d", x.Tag, i)
-				o["tag"] = mtag
+				ob := cloneMap(o)
+				ob["tag"] = mtag
 				memberTags[i] = mtag
-				p.Outbounds = append(p.Outbounds, o)
+				p.Outbounds = append(p.Outbounds, ob)
 			}
 			grp := map[string]any{
 				"type":      "urltest",
@@ -152,7 +270,8 @@ func extPlan(p *boxPlan, desired node.DesiredNode, opts Options, blockedExt []ne
 				"outbounds": memberTags,
 			}
 			if opts.ExtProbeTarget.IsValid() {
-				grp["url"] = fmt.Sprintf("http://%s/generate_204", opts.ExtProbeTarget.String())
+				probeURL = fmt.Sprintf("http://%s/generate_204", opts.ExtProbeTarget.String())
+				grp["url"] = probeURL
 			}
 			p.Outbounds = append(p.Outbounds, grp)
 		}
@@ -164,6 +283,7 @@ func extPlan(p *boxPlan, desired node.DesiredNode, opts Options, blockedExt []ne
 			allowedSet[u] = true
 		}
 		var authUsers, awgCIDRs []string
+		var awgPrefixes []netip.Prefix
 		if len(allowedSet) > 0 {
 			for _, inbound := range desired.Inbounds {
 				for _, u := range inbound.Users {
@@ -174,6 +294,7 @@ func extPlan(p *boxPlan, desired node.DesiredNode, opts Options, blockedExt []ne
 						if inbound.Transport == node.AmneziaWG {
 							for _, pfx := range c.AllowedAddrs {
 								awgCIDRs = append(awgCIDRs, pfx.String())
+								awgPrefixes = append(awgPrefixes, pfx.Masked())
 							}
 						} else {
 							authUsers = append(authUsers, meshboxUserKey(u.Key, c))
@@ -186,6 +307,27 @@ func extPlan(p *boxPlan, desired node.DesiredNode, opts Options, blockedExt []ne
 			slices.Sort(awgCIDRs)
 			awgCIDRs = slices.Compact(awgCIDRs)
 		}
+		obKeyBytes, _ := json.Marshal(struct {
+			Members  []map[string]any `json:"members"`
+			ProbeURL string           `json:"probe_url,omitempty"`
+		}{Members: mapped, ProbeURL: probeURL})
+		p.extSeats = append(p.extSeats, extSeatSpec{
+			Tag:         x.Tag,
+			Inbound:     in,
+			ExitAddr:    x.ExitAddr,
+			ExitPort:    x.ExitPort,
+			Members:     mapped,
+			ProbeURL:    probeURL,
+			OutboundKey: string(obKeyBytes),
+			ACL: seatACL{
+				exitAddr:     x.ExitAddr,
+				exitPort:     x.ExitPort,
+				authInbounds: stringSet(authInbounds),
+				authUsers:    stringSet(authUsers),
+				awgInbounds:  stringSet(awgInbounds),
+				awgCIDRs:     awgPrefixes,
+			},
+		})
 		if len(authInbounds) > 0 && len(authUsers) > 0 {
 			rules = append(rules, map[string]any{
 				"inbound": authInbounds, "auth_user": authUsers,
@@ -217,6 +359,7 @@ func extPlan(p *boxPlan, desired node.DesiredNode, opts Options, blockedExt []ne
 		}
 		rules = append(rules, probe, map[string]any{"inbound": []string{in}, "action": "route", "outbound": x.Tag})
 	}
+	p.extSeatRules = slices.Clone(rules)
 	if len(p.Seats) > 0 {
 		p.ExtGuard = true
 		p.ExtBind4 = opts.ExtBind4
@@ -226,7 +369,8 @@ func extPlan(p *boxPlan, desired node.DesiredNode, opts Options, blockedExt []ne
 		if p.ExtDNSAddr.IsValid() {
 			dnsServer = extDNSServerTag
 		}
-		rules = append(rules, map[string]any{
+		var guardRules []map[string]any
+		guardRules = append(guardRules, map[string]any{
 			"inbound": []string{extGuardInboundTag}, "action": "resolve",
 			"server": dnsServer, "disable_cache": true,
 		})
@@ -235,14 +379,16 @@ func extPlan(p *boxPlan, desired node.DesiredNode, opts Options, blockedExt []ne
 			for i, p := range blockedExt {
 				cidrs[i] = p.String()
 			}
-			rules = append(rules, map[string]any{
+			guardRules = append(guardRules, map[string]any{
 				"inbound": []string{extGuardInboundTag}, "ip_cidr": cidrs, "action": "reject",
 			})
 			p.ExtUDPGuard = blockedExt
 		}
-		rules = append(rules, map[string]any{
+		guardRules = append(guardRules, map[string]any{
 			"inbound": []string{extGuardInboundTag}, "action": "route", "outbound": extDirectOutboundTag,
 		})
+		p.extGuardRules = guardRules
+		rules = append(rules, guardRules...)
 	}
 	return rules, skipped
 }
@@ -473,27 +619,62 @@ type SeatCounters struct {
 type seatCounter struct{ up, down atomic.Int64 }
 
 // seatUsage counts the bytes of connections routed to seat outbounds. It is
-// a connection tracker installed in every box; counters survive rebuilds.
+// a connection tracker installed in every box; counters survive both online
+// engine-tag swaps and full box rebuilds. Top-level engine outbound tags
+// ("<seatTag>@<gen>") are explicitly bound to their logical seat tag and also
+// parsed as a fallback so late callbacks right across a swap still credit the
+// right seat; urltest member tags ("<seatTag>@<gen>-<i>") are never bound or
+// parsed and are therefore never counted separately.
 type seatUsage struct {
-	mu   sync.Mutex
-	tags map[string]*seatCounter
+	mu      sync.Mutex
+	tags    map[string]*seatCounter // logical seat tag -> cumulative counter
+	aliases map[string]string       // active engine outbound tag -> logical seat tag
 }
 
 var _ adapter.ConnectionTracker = (*seatUsage)(nil)
 
-func (u *seatUsage) counter(tag string) *seatCounter {
-	if !strings.HasPrefix(tag, "ext-") {
-		return nil
-	}
+func (u *seatUsage) bind(engineTag, seatTag string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if u.aliases == nil {
+		u.aliases = map[string]string{}
+	}
+	u.aliases[engineTag] = seatTag
+}
+
+func (u *seatUsage) unbind(engineTag string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	delete(u.aliases, engineTag)
+}
+
+func (u *seatUsage) resetAliases(bindings map[string]string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	m := make(map[string]string, len(bindings))
+	for eng, seat := range bindings {
+		m[eng] = seat
+	}
+	u.aliases = m
+}
+
+func (u *seatUsage) counter(tag string) *seatCounter {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	seatTag, ok := u.aliases[tag]
+	if !ok {
+		seatTag, ok = parseSeatEngineTag(tag)
+		if !ok {
+			return nil
+		}
+	}
 	if u.tags == nil {
 		u.tags = map[string]*seatCounter{}
 	}
-	c := u.tags[tag]
+	c := u.tags[seatTag]
 	if c == nil {
 		c = &seatCounter{}
-		u.tags[tag] = c
+		u.tags[seatTag] = c
 	}
 	return c
 }

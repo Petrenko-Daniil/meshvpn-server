@@ -180,6 +180,7 @@ func (f *faultBackend) ReplaceUsers(tag string, users []meshbox.User) error {
 	return nil
 }
 func (f *faultBackend) ReplaceAWGPeers(string, []meshbox.AWGPeer) error { return nil }
+func (f *faultBackend) ApplyRouting(meshbox.RoutingUpdate) error        { return nil }
 func (f *faultBackend) Sessions() map[string][]meshbox.SessionInfo      { return f.sessions }
 func (f *faultBackend) KillSessions(k string) int {
 	f.killed = append(f.killed, k)
