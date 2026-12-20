@@ -26,6 +26,7 @@ import (
 	"meshvpn.local/core/env"
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/meshctl"
+	"meshvpn.local/core/pop"
 	"meshvpn.local/core/sync"
 	"meshvpn.local/engine/meshbox"
 	"meshvpn.local/server/authority"
@@ -396,10 +397,51 @@ func TestEndToEndMeshctlAuthorityNodeMeshbox(t *testing.T) {
 	devClient := pinnedTLSClient(authSignPub)
 
 	fetchDevBundle := func() (*http.Response, []byte) {
+		chReq := &sync.GetBundleChallengeRequest{
+			Version:   sync.ProtocolVersion,
+			NetworkID: netID[:],
+			DeviceID:  devIDBytes,
+		}
+		chRaw, encErr := chReq.Encode()
+		if encErr != nil {
+			t.Fatal(encErr)
+		}
+		httpChReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, authURL+sync.PathGetBundleChallenge, bytes.NewReader(chRaw))
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		httpChReq.Header.Set("Content-Type", "application/cbor")
+		httpChReq.Header.Set("Authorization", "Bearer "+bTok)
+		chHTTPResp, doErr := devClient.Do(httpChReq)
+		if doErr != nil {
+			t.Fatal(doErr)
+		}
+		chBody, _ := io.ReadAll(chHTTPResp.Body)
+		_ = chHTTPResp.Body.Close()
+		if chHTTPResp.StatusCode != http.StatusOK {
+			return chHTTPResp, chBody
+		}
+		chResp, decErr := sync.DecodeGetBundleChallengeResponse(chBody)
+		if decErr != nil {
+			t.Fatal(decErr)
+		}
+		proof, popErr := pop.BuildProof(devBoxPriv[:], chResp.Box, chResp.ChallengeID, chResp.ExpiresAt, pop.RequestBinding{
+			NetworkID:    netID[:],
+			AudienceKind: sync.AudienceDevice,
+			AudienceID:   devIDBytes,
+		})
+		if popErr != nil {
+			t.Fatal(popErr)
+		}
+
 		gbReq := &sync.GetBundleRequest{
 			Version:   sync.ProtocolVersion,
 			NetworkID: netID[:],
 			Audience:  sync.Audience{Kind: sync.AudienceDevice, ID: devIDBytes},
+			Pop: &sync.BundlePop{
+				ChallengeID: chResp.ChallengeID,
+				Proof:       proof[:],
+			},
 		}
 		rawReq, encErr := gbReq.Encode()
 		if encErr != nil {
@@ -442,8 +484,8 @@ func TestEndToEndMeshctlAuthorityNodeMeshbox(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bundle.Verify(device): %v", err)
 	}
-	if verifiedDev.Bundle.View == nil || len(verifiedDev.Bundle.View.Entries) != 1 {
-		t.Fatalf("expected 1 device ClientView entry, got %+v", verifiedDev.Bundle.View)
+	if verifiedDev.View == nil || len(verifiedDev.View.Entries) != 1 {
+		t.Fatalf("expected 1 device ClientView entry, got %+v", verifiedDev.View)
 	}
 	if verifiedDev.Creds == nil || len(verifiedDev.Creds.Creds) != 1 || len(verifiedDev.Creds.Creds[0].Secret) != 16 {
 		t.Fatalf("expected 1 16-byte VLESS NodeCred, got %+v", verifiedDev.Creds)

@@ -29,6 +29,7 @@ import (
 	"meshvpn.local/core/env"
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/oplog"
+	"meshvpn.local/core/pop"
 	"meshvpn.local/core/sync"
 	"meshvpn.local/server/config"
 	"meshvpn.local/server/keys"
@@ -49,6 +50,8 @@ type ServerConfig struct {
 	RequestTimeout      time.Duration
 	SyncOpsTimeout      time.Duration
 	BundleTTL           time.Duration
+	ChallengeTTL        time.Duration
+	ChallengeStore      *pop.Store
 	Store               sync.Store
 	Clock               env.Clock
 	Rand                env.Rand
@@ -78,6 +81,7 @@ type Server struct {
 	cfg      ServerConfig
 	auth     *sync.Authority
 	hlcClock *hlc.Clock
+	popStore *pop.Store
 	log      *slog.Logger
 
 	mu      gosync.Mutex
@@ -151,9 +155,30 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		cfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 
+	popStore := cfg.ChallengeStore
+	if popStore == nil {
+		var ttlSec uint64
+		if cfg.ChallengeTTL > 0 {
+			if cfg.ChallengeTTL < time.Second {
+				return nil, errors.New("authority: ChallengeTTL must be >= 1s")
+			}
+			ttlSec = uint64(cfg.ChallengeTTL / time.Second)
+		}
+		var err error
+		popStore, err = pop.NewStore(pop.StoreConfig{
+			Clock:      cfg.Clock,
+			Rand:       cfg.Rand,
+			TTLSeconds: ttlSec,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("authority: pop store: %w", err)
+		}
+	}
+
 	s := &Server{
 		cfg:      cfg,
 		hlcClock: hlc.NewClock(cfg.Clock.Now),
+		popStore: popStore,
 		log:      cfg.Logger,
 		secrets:  cfg.Secrets,
 		lastSeq:  make(map[string]uint64),
@@ -186,6 +211,9 @@ func (s *Server) Store() sync.Store { return s.cfg.Store }
 
 // CoreAuthority returns the underlying core/sync.Authority.
 func (s *Server) CoreAuthority() *sync.Authority { return s.auth }
+
+// PopStore returns the authority's bounded in-memory PoP challenge store.
+func (s *Server) PopStore() *pop.Store { return s.popStore }
 
 // UpdateSecrets updates the authority's active secret generation material.
 func (s *Server) UpdateSecrets(sec SecretsSnapshot) {
@@ -371,6 +399,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc(sync.PathSyncDigest, s.handleSyncDigest)
 	mux.HandleFunc(sync.PathSyncOps, s.handleSyncOps)
 	mux.HandleFunc(sync.PathGetBundle, s.handleGetBundle)
+	mux.HandleFunc(sync.PathGetBundleChallenge, s.handleGetBundleChallenge)
 	mux.HandleFunc(sync.PathGetSubscription, s.handleGetSubscription)
 	mux.HandleFunc(sync.PathGetSubscription+"/", s.handleGetSubscription)
 	mux.HandleFunc(sync.PathHealth, s.handleHealth)
@@ -519,6 +548,92 @@ func setRetryAfter(w http.ResponseWriter, status, retryAfter int) {
 	}
 }
 
+func (s *Server) handleGetBundleChallenge(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed, Detail: "method must be POST"})
+		return
+	}
+	if !isCBORContentType(r.Header.Get("Content-Type")) {
+		writeCBORError(w, &sync.Error{Code: sync.CodeUnsupportedMediaType, HTTPStatus: sync.HTTPStatusUnsupportedMediaType, Detail: "expected application/cbor"})
+		return
+	}
+	// Pre-auth per-source-IP guard (§6.2) runs before token HMAC scanning or
+	// challenge allocation so unauthenticated floods cannot exhaust CPU or memory.
+	if s.cfg.RateLimiter != nil {
+		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetBundleChallengePreAuth, sync.CallerAnonymous, "ip:"+remoteHost(r.RemoteAddr)); !ok {
+			w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
+			writeCBORError(w, &sync.Error{Code: sync.CodeRateLimited, HTTPStatus: sync.HTTPStatusTooManyRequests, RetryAfter: retry})
+			return
+		}
+	}
+
+	dev, authErr := s.authenticateDeviceBearer(r)
+	if authErr != nil {
+		writeCBORError(w, authErr)
+		return
+	}
+	devHex := hex.EncodeToString(dev.deviceID)
+	if s.cfg.RateLimiter != nil {
+		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetBundleChallenge, sync.CallerDevice, devHex); !ok {
+			w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
+			writeCBORError(w, &sync.Error{Code: sync.CodeRateLimited, HTTPStatus: sync.HTTPStatusTooManyRequests, RetryAfter: retry})
+			return
+		}
+	}
+
+	raw, err := readLimitedBody(r.Body, sync.MaxGetBundleChallengeRequestBytes)
+	if err != nil {
+		writeCBORError(w, err)
+		return
+	}
+	req, err := sync.DecodeGetBundleChallengeRequest(raw)
+	if err != nil {
+		writeCBORError(w, err)
+		return
+	}
+	if !bytes.Equal(req.NetworkID, s.cfg.NetworkID[:]) {
+		writeCBORError(w, sync.ErrWrongNetwork)
+		return
+	}
+	if subtle.ConstantTimeCompare(req.DeviceID, dev.deviceID) != 1 {
+		writeCBORError(w, sync.ErrForbidden)
+		return
+	}
+	if dev.manual || len(dev.boxKey) != crypto.BoxKeySize {
+		writeCBORError(w, sync.ErrForbidden)
+		return
+	}
+
+	var boxPK crypto.BoxPublicKey
+	copy(boxPK[:], dev.boxKey)
+	ch, err := s.popStore.Issue(s.cfg.NetworkID[:], dev.deviceID, boxPK)
+	if err != nil {
+		if errors.Is(err, crypto.ErrBoxLowOrder) {
+			writeCBORError(w, sync.ErrForbidden)
+			return
+		}
+		writeCBORError(w, sync.ErrUnavailable)
+		return
+	}
+
+	resp := &sync.GetBundleChallengeResponse{
+		Version:     sync.ProtocolVersion,
+		ChallengeID: bytes.Clone(ch.ChallengeID[:]),
+		Box:         ch.Box,
+		ExpiresAt:   ch.ExpiresAt,
+	}
+	out, err := resp.Encode()
+	if err != nil {
+		writeCBORError(w, sync.ErrUnavailable)
+		return
+	}
+	if len(out) > sync.MaxGetBundleChallengeResponseBytes {
+		writeCBORError(w, &sync.Error{Code: sync.CodePayloadTooLarge, HTTPStatus: sync.HTTPStatusPayloadTooLarge})
+		return
+	}
+	writeCBORRaw(w, sync.HTTPStatusOK, out)
+}
+
 func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed, Detail: "method must be POST"})
@@ -528,7 +643,14 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 		writeCBORError(w, &sync.Error{Code: sync.CodeUnsupportedMediaType, HTTPStatus: sync.HTTPStatusUnsupportedMediaType, Detail: "expected application/cbor"})
 		return
 	}
-	caller, authErr := s.authenticateRequest(r, true)
+	if (r.TLS == nil || len(r.TLS.PeerCertificates) == 0) && s.cfg.RateLimiter != nil {
+		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetBundleChallengePreAuth, sync.CallerAnonymous, "bundle-ip:"+remoteHost(r.RemoteAddr)); !ok {
+			w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
+			writeCBORError(w, &sync.Error{Code: sync.CodeRateLimited, HTTPStatus: sync.HTTPStatusTooManyRequests, RetryAfter: retry})
+			return
+		}
+	}
+	caller, dev, authErr := s.authenticateRequestWithDevice(r, true)
 	if authErr != nil {
 		writeCBORError(w, authErr)
 		return
@@ -565,18 +687,48 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// §4.4: node only for own node_id; device only for own device_id; admin any.
-	// A Node with the "authority" role authenticates as a peer authority but is
-	// still a node: an authority,node meshd fetches its own node bundle.
+	// §4.4: node only for own node_id; device only for own device_id with
+	// single-use PoP; admin any (Pop forbidden for node and admin mTLS).
 	switch caller.Role {
 	case sync.CallerNode, sync.CallerPeerAuthority:
+		if req.Pop != nil {
+			writeCBORError(w, sync.ErrBadFields)
+			return
+		}
 		if req.Audience.Kind != sync.AudienceNode || hex.EncodeToString(req.Audience.ID) != caller.ID {
 			writeCBORError(w, sync.ErrForbidden)
 			return
 		}
+	case sync.CallerAdmin:
+		if req.Pop != nil {
+			writeCBORError(w, sync.ErrBadFields)
+			return
+		}
 	case sync.CallerDevice:
-		if req.Audience.Kind != sync.AudienceDevice || hex.EncodeToString(req.Audience.ID) != caller.ID {
+		if dev == nil || req.Audience.Kind != sync.AudienceDevice || subtle.ConstantTimeCompare(req.Audience.ID, dev.deviceID) != 1 {
 			writeCBORError(w, sync.ErrForbidden)
+			return
+		}
+		if dev.manual || len(dev.boxKey) != crypto.BoxKeySize {
+			writeCBORError(w, sync.ErrForbidden)
+			return
+		}
+		if req.Pop == nil {
+			writeCBORError(w, sync.ErrPopRequired)
+			return
+		}
+		binding := pop.RequestBinding{
+			NetworkID:       req.NetworkID,
+			AudienceKind:    req.Audience.Kind,
+			AudienceID:      req.Audience.ID,
+			KnownSeq:        req.KnownSeq,
+			KnownBundleHash: req.KnownBundleHash,
+			KnownChainHead:  req.KnownChainHead,
+			KnownOpsDigest:  req.KnownOpsDigest,
+			KnownOpCount:    req.KnownOpCount,
+		}
+		if err := s.popStore.Verify(req.Pop.ChallengeID, req.Pop.Proof, binding); err != nil {
+			writeCBORError(w, mapPopError(err))
 			return
 		}
 	}
@@ -596,6 +748,23 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeCBORRaw(w, sync.HTTPStatusOK, out)
+}
+
+func mapPopError(err error) error {
+	switch {
+	case errors.Is(err, pop.ErrPopExpired):
+		return sync.ErrPopExpired
+	case errors.Is(err, pop.ErrPopInvalid):
+		return sync.ErrPopInvalid
+	case errors.Is(err, pop.ErrPopRequired):
+		return sync.ErrPopRequired
+	case errors.Is(err, pop.ErrBadValue):
+		return sync.ErrBadValue
+	case errors.Is(err, pop.ErrBadLength):
+		return sync.ErrBadLength
+	default:
+		return sync.ErrPopInvalid
+	}
 }
 
 func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest) (*sync.GetBundleResponse, error) {
@@ -850,22 +1019,52 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
+type deviceAuth struct {
+	deviceID []byte
+	manual   bool
+	boxKey   []byte
+}
+
 func (s *Server) authenticateRequest(r *http.Request, allowBearer bool) (sync.Caller, error) {
+	caller, _, err := s.authenticateRequestWithDevice(r, allowBearer)
+	return caller, err
+}
+
+func (s *Server) authenticateDeviceBearer(r *http.Request) (*deviceAuth, error) {
+	tok := parseBearerToken(r.Header.Get("Authorization"))
+	if tok == "" {
+		return nil, sync.ErrUnauthorized
+	}
+	ost, err := s.oplogState()
+	if err != nil {
+		return nil, sync.ErrUnavailable
+	}
+	s.mu.Lock()
+	sec := s.secrets
+	s.mu.Unlock()
+	dev, ok := s.matchBundleToken(ost, sec, tok)
+	if !ok {
+		return nil, sync.ErrUnauthorized
+	}
+	return dev, nil
+}
+
+func (s *Server) authenticateRequestWithDevice(r *http.Request, allowBearer bool) (sync.Caller, *deviceAuth, error) {
 	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
 		leaf := r.TLS.PeerCertificates[0]
 		edPub, ok := leaf.PublicKey.(ed25519.PublicKey)
 		if !ok || len(edPub) != ed25519.PublicKeySize {
-			return sync.Caller{}, sync.ErrUnauthorized
+			return sync.Caller{}, nil, sync.ErrUnauthorized
 		}
 		kid := chain.KeyIDOf(chain.KeyTypeEd25519, edPub)
 
 		if head, hasHead := s.cfg.Store.ChainHead(); hasHead {
 			if cs, ok := s.cfg.Store.ChainState(head); ok {
 				if _, rev := cs.Revoked(kid); rev {
-					return sync.Caller{}, sync.ErrForbidden
+					return sync.Caller{}, nil, sync.ErrForbidden
 				}
 				if _, active := cs.Key(kid); active {
-					return sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(kid[:])}, nil
+					return sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(kid[:])}, nil, nil
 				}
 			}
 		}
@@ -873,7 +1072,7 @@ func (s *Server) authenticateRequest(r *http.Request, allowBearer bool) (sync.Ca
 		if ost, err := s.oplogState(); err == nil && ost != nil {
 			if derivedID, dErr := creds.NodeID(edPub); dErr == nil {
 				if ost.Revoked[oplog.EntityKey{Type: oplog.EntityNode, ID: string(derivedID)}] {
-					return sync.Caller{}, sync.ErrForbidden
+					return sync.Caller{}, nil, sync.ErrForbidden
 				}
 			}
 			for ek, fields := range ost.Entities {
@@ -898,43 +1097,34 @@ func (s *Server) authenticateRequest(r *http.Request, allowBearer bool) (sync.Ca
 							}
 						}
 					}
-					return sync.Caller{Role: role, ID: hex.EncodeToString([]byte(ek.ID))}, nil
+					return sync.Caller{Role: role, ID: hex.EncodeToString([]byte(ek.ID))}, nil, nil
 				}
 			}
 		}
-		return sync.Caller{Role: sync.CallerAnonymous, ID: "ip:" + remoteHost(r.RemoteAddr)}, sync.ErrUnauthorized
+		return sync.Caller{Role: sync.CallerAnonymous, ID: "ip:" + remoteHost(r.RemoteAddr)}, nil, sync.ErrUnauthorized
 	}
 
 	if allowBearer {
 		if tok := parseBearerToken(r.Header.Get("Authorization")); tok != "" {
 			ost, err := s.oplogState()
 			if err != nil {
-				return sync.Caller{}, sync.ErrUnavailable
+				return sync.Caller{}, nil, sync.ErrUnavailable
 			}
 			s.mu.Lock()
 			sec := s.secrets
 			s.mu.Unlock()
-			devID, status, ok := s.matchBundleToken(ost, sec, tok)
-			if status == tokenRevoked {
-				return sync.Caller{}, sync.ErrForbidden
-			}
+			dev, ok := s.matchBundleToken(ost, sec, tok)
 			if !ok {
-				return sync.Caller{}, sync.ErrUnauthorized
+				return sync.Caller{}, nil, sync.ErrUnauthorized
 			}
-			return sync.Caller{Role: sync.CallerDevice, ID: hex.EncodeToString(devID)}, nil
+			return sync.Caller{Role: sync.CallerDevice, ID: hex.EncodeToString(dev.deviceID)}, dev, nil
 		}
 	}
 
-	return sync.Caller{Role: sync.CallerAnonymous, ID: "ip:" + remoteHost(r.RemoteAddr)}, nil
+	return sync.Caller{Role: sync.CallerAnonymous, ID: "ip:" + remoteHost(r.RemoteAddr)}, nil, nil
 }
 
-type tokenStatus int
-
-const (
-	tokenUnknown tokenStatus = iota
-	tokenValid
-	tokenRevoked
-)
+const bundleTokenEncodedLen = 32 // base64url_nopad of 24-byte token (§5.4)
 
 func (s *Server) activeSubSecrets(sec SecretsSnapshot) [][]byte {
 	var list [][]byte
@@ -942,7 +1132,11 @@ func (s *Server) activeSubSecrets(sec SecretsSnapshot) [][]byte {
 		list = append(list, sec.SubSecret[:])
 	}
 	if sec.PrevSubSecret != nil && sec.SecretGen >= 1 {
-		nowSec := uint64(max(0, s.cfg.Clock.Now()/1000))
+		nowMs := s.cfg.Clock.Now()
+		var nowSec uint64
+		if nowMs > 0 {
+			nowSec = uint64(nowMs / 1000)
+		}
 		if nowSec < sec.GRotatedAtUnix+sec.GGraceSec {
 			list = append(list, sec.PrevSubSecret[:])
 		}
@@ -950,11 +1144,20 @@ func (s *Server) activeSubSecrets(sec SecretsSnapshot) [][]byte {
 	return list
 }
 
-func (s *Server) matchBundleToken(st *oplog.State, sec SecretsSnapshot, tok string) ([]byte, tokenStatus, bool) {
+// matchBundleToken scans every device entity without early exit and compares
+// tokens in constant time. Unknown, revoked-device, and suspended-user tokens
+// all yield (nil, false) so callers cannot distinguish whether a token or
+// device exists.
+func (s *Server) matchBundleToken(st *oplog.State, sec SecretsSnapshot, tok string) (*deviceAuth, bool) {
+	if len(tok) != bundleTokenEncodedLen {
+		return nil, false
+	}
 	secrets := s.activeSubSecrets(sec)
 	if len(secrets) == 0 {
-		return nil, tokenUnknown, false
+		return nil, false
 	}
+	tokBytes := []byte(tok)
+	var matched *deviceAuth
 	for ek, fields := range st.Entities {
 		if ek.Type != oplog.EntityDevice {
 			continue
@@ -969,30 +1172,43 @@ func (s *Server) matchBundleToken(st *oplog.State, sec SecretsSnapshot, tok stri
 		devID := []byte(ek.ID)
 		for _, ss := range secrets {
 			_, candidate, err := sync.BundleToken(ss, userID, devID)
-			if err != nil {
+			if err != nil || len(candidate) != bundleTokenEncodedLen {
 				continue
 			}
-			if len(candidate) == len(tok) && subtle.ConstantTimeCompare([]byte(candidate), []byte(tok)) == 1 {
-				uKey := oplog.EntityKey{Type: oplog.EntityUser, ID: string(userID)}
-				if st.Revoked[ek] || st.Revoked[uKey] {
-					return nil, tokenRevoked, false
-				}
-				uf, uok := st.Entities[uKey]
-				if !uok {
-					return nil, tokenUnknown, false
-				}
-				var status uint64 = 1
-				if rawS, hasS := uf[oplog.UserStatus]; hasS {
-					_ = cbor.Unmarshal(rawS, &status)
-				}
-				if status != 1 {
-					return nil, tokenRevoked, false
-				}
-				return devID, tokenValid, true
+			if subtle.ConstantTimeCompare([]byte(candidate), tokBytes) != 1 {
+				continue
+			}
+			uKey := oplog.EntityKey{Type: oplog.EntityUser, ID: string(userID)}
+			if st.Revoked[ek] || st.Revoked[uKey] {
+				continue
+			}
+			uf, uok := st.Entities[uKey]
+			if !uok {
+				continue
+			}
+			var status uint64 = 1
+			if rawS, hasS := uf[oplog.UserStatus]; hasS {
+				_ = cbor.Unmarshal(rawS, &status)
+			}
+			if status != 1 {
+				continue
+			}
+			var manual bool
+			if rawM, hasM := fields[oplog.DeviceManual]; hasM {
+				_ = cbor.Unmarshal(rawM, &manual)
+			}
+			var boxKey []byte
+			if rawB, hasB := fields[oplog.DeviceBoxKey]; hasB {
+				_ = cbor.Unmarshal(rawB, &boxKey)
+			}
+			matched = &deviceAuth{
+				deviceID: bytes.Clone(devID),
+				manual:   manual,
+				boxKey:   bytes.Clone(boxKey),
 			}
 		}
 	}
-	return nil, tokenUnknown, false
+	return matched, matched != nil
 }
 
 func (s *Server) matchSubToken(st *oplog.State, sec SecretsSnapshot, tok string) (userID, devID []byte, ok bool) {

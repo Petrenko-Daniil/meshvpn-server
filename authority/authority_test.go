@@ -22,6 +22,7 @@ import (
 	"meshvpn.local/core/env"
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/oplog"
+	"meshvpn.local/core/pop"
 	"meshvpn.local/core/sync"
 	"meshvpn.local/server/config"
 	"meshvpn.local/server/keys"
@@ -501,15 +502,73 @@ func TestAuthorityEndpointsHealthBundleAndSub(t *testing.T) {
 		t.Fatalf("conditional GetBundle = (%+v, %v), want not_modified", gbResp2, err)
 	}
 
-	// 5. Device GetBundle with bundle_token.
+	// 5. Device GetBundle requires PoP (ADR-0036): omitting Pop returns 401 pop_required,
+	// then GetBundleChallenge + BundlePop succeeds and returns a sealed view.
 	_, bTok, err := sync.BundleToken(tn.secrets.SubSecret[:], tn.userID, tn.deviceID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	devReqNoPop := &sync.GetBundleRequest{
+		Version:   1,
+		NetworkID: tn.netID[:],
+		Audience:  sync.Audience{Kind: sync.AudienceDevice, ID: tn.deviceID},
+	}
+	devRawNoPop, _ := devReqNoPop.Encode()
+	httpReqNoPop, _ := http.NewRequest(http.MethodPost, baseURL+sync.PathGetBundle, bytes.NewReader(devRawNoPop))
+	httpReqNoPop.Header.Set("Content-Type", "application/cbor")
+	httpReqNoPop.Header.Set("Authorization", "Bearer "+bTok)
+	resp, err = anonClient.Do(httpReqNoPop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	errBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("device GetBundle without Pop status = %d, want 401", resp.StatusCode)
+	}
+	if er, err := sync.DecodeErrorResponse(errBody); err != nil || er.Code != sync.CodePopRequired {
+		t.Fatalf("device GetBundle without Pop error = (%+v, %v), want pop_required", er, err)
+	}
+
+	chReq := &sync.GetBundleChallengeRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: tn.netID[:],
+		DeviceID:  tn.deviceID,
+	}
+	chRaw, _ := chReq.Encode()
+	httpChReq, _ := http.NewRequest(http.MethodPost, baseURL+sync.PathGetBundleChallenge, bytes.NewReader(chRaw))
+	httpChReq.Header.Set("Content-Type", "application/cbor")
+	httpChReq.Header.Set("Authorization", "Bearer "+bTok)
+	resp, err = anonClient.Do(httpChReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GetBundleChallenge status = %d, want 200", resp.StatusCode)
+	}
+	chResp, err := sync.DecodeGetBundleChallengeResponse(chBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proof, err := pop.BuildProof(tn.deviceBoxSK[:], chResp.Box, chResp.ChallengeID, chResp.ExpiresAt, pop.RequestBinding{
+		NetworkID:    tn.netID[:],
+		AudienceKind: sync.AudienceDevice,
+		AudienceID:   tn.deviceID,
+	})
+	if err != nil {
+		t.Fatalf("pop.BuildProof: %v", err)
 	}
 	devReq := &sync.GetBundleRequest{
 		Version:   1,
 		NetworkID: tn.netID[:],
 		Audience:  sync.Audience{Kind: sync.AudienceDevice, ID: tn.deviceID},
+		Pop: &sync.BundlePop{
+			ChallengeID: chResp.ChallengeID,
+			Proof:       proof[:],
+		},
 	}
 	devRaw, _ := devReq.Encode()
 	httpReq, _ := http.NewRequest(http.MethodPost, baseURL+sync.PathGetBundle, bytes.NewReader(devRaw))
@@ -528,13 +587,17 @@ func TestAuthorityEndpointsHealthBundleAndSub(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := bundle.Verify(devResp.Bundle, bundle.Recipient{
+	vbDev, err := bundle.Verify(devResp.Bundle, bundle.Recipient{
 		NetworkID: tn.netID[:],
 		Kind:      bundle.AudienceDevice,
 		ID:        tn.deviceID,
 		BoxKey:    tn.deviceBoxSK[:],
-	}, nil, hlc.New(clk.Now(), 0).Uint64()); err != nil {
+	}, nil, hlc.New(clk.Now(), 0).Uint64())
+	if err != nil {
 		t.Fatalf("bundle.Verify(device): %v", err)
+	}
+	if vbDev.View == nil {
+		t.Fatal("bundle.Verify(device) returned nil View")
 	}
 
 	// 6. GetSubscription with sub_token.

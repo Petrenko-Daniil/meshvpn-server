@@ -202,11 +202,18 @@ func (c *DefaultCompiler) compileDeviceBundle(req BundleRequest) (*bundle.Networ
 		return nil, errors.New("authority: device not found in state")
 	}
 	var boxPubRaw, userID []byte
+	var manual bool
 	if raw, has := fields[oplog.DeviceBoxKey]; has {
 		_ = cbor.Unmarshal(raw, &boxPubRaw)
 	}
 	if raw, has := fields[oplog.DeviceUser]; has {
 		_ = cbor.Unmarshal(raw, &userID)
+	}
+	if raw, has := fields[oplog.DeviceManual]; has {
+		_ = cbor.Unmarshal(raw, &manual)
+	}
+	if manual {
+		return nil, errors.New("authority: manual device cannot receive device bundle")
 	}
 	if len(boxPubRaw) != crypto.BoxKeySize {
 		return nil, errors.New("authority: device missing valid box_key")
@@ -237,7 +244,11 @@ func (c *DefaultCompiler) compileDeviceBundle(req BundleRequest) (*bundle.Networ
 		}
 		dc.BundleToken = tokRaw
 	}
-	sealed, err := bundle.SealDeviceCreds(c.Rand, boxPK, req.NetworkID[:], req.Seq, dc)
+	sealedView, err := bundle.SealDeviceView(c.Rand, boxPK, req.NetworkID[:], req.Seq, view)
+	if err != nil {
+		return nil, err
+	}
+	sealedCreds, err := bundle.SealDeviceCreds(c.Rand, boxPK, req.NetworkID[:], req.Seq, dc)
 	if err != nil {
 		return nil, err
 	}
@@ -250,8 +261,8 @@ func (c *DefaultCompiler) compileDeviceBundle(req BundleRequest) (*bundle.Networ
 		NotAfter:    req.NotAfter,
 		Chain:       req.Chain,
 		ChainHead:   bytes.Clone(req.ChainHead[:]),
-		View:        view,
-		DeviceCreds: sealed,
+		SealedView:  sealedView,
+		DeviceCreds: sealedCreds,
 	}, nil
 }
 
