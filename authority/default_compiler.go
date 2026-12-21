@@ -169,8 +169,14 @@ func (c *DefaultCompiler) compileNodeBundle(req BundleRequest) (*bundle.NetworkB
 	}, nil
 }
 
-// filterNodeOps redacts EntityUser and EntityDevice ops (which carry user_id)
-// and strips AwgLease ops belonging to other nodes.
+// filterNodeOps builds the op list sent to a node. It drops:
+//   - EntityUser and EntityDevice ops (they carry user_id);
+//   - resource-layer ops (EntityResource, EntitySeatLease, EntityResourcePolicy,
+//     EntityQuotaPool, EntityGroup), which carry user or device identities
+//     (ResourceOwnerUser, SeatHolderID, ...). Nodes learn users only via
+//     NodeSlots and ext creds via NodeExtCreds, and never read these
+//     entities from ops;
+//   - AwgLease ops belonging to other nodes.
 func filterNodeOps(nodeID []byte, rawOps [][]byte) [][]byte {
 	var nodeOps [][]byte
 	for _, raw := range rawOps {
@@ -178,7 +184,10 @@ func filterNodeOps(nodeID []byte, rawOps [][]byte) [][]byte {
 		if err != nil {
 			continue
 		}
-		if op.Body.Entity.Type == oplog.EntityUser || op.Body.Entity.Type == oplog.EntityDevice {
+		switch op.Body.Entity.Type {
+		case oplog.EntityUser, oplog.EntityDevice,
+			oplog.EntityResource, oplog.EntitySeatLease, oplog.EntityResourcePolicy,
+			oplog.EntityQuotaPool, oplog.EntityGroup:
 			continue
 		}
 		if op.Body.Entity.Type == oplog.EntityAwgLease {
