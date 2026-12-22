@@ -398,6 +398,7 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 	tlsCfg := &tls.Config{
 		MinVersion:     tls.VersionTLS13,
+		NextProtos:     []string{"h2", "http/1.1"},
 		GetCertificate: leafReloader.GetCertificate,
 		ClientAuth:     tls.RequestClientCert,
 	}
@@ -454,11 +455,13 @@ func (s *Server) startPublicSubListener(leafReloader *ed25519CertReloader) error
 		}
 		pubTLSCfg = &tls.Config{
 			MinVersion:     tls.VersionTLS13,
+			NextProtos:     []string{"h2", "http/1.1"},
 			GetCertificate: reloader.GetCertificate,
 		}
 	} else {
 		pubTLSCfg = &tls.Config{
 			MinVersion:     tls.VersionTLS13,
+			NextProtos:     []string{"h2", "http/1.1"},
 			GetCertificate: leafReloader.GetCertificate,
 		}
 	}
@@ -533,21 +536,14 @@ func (s *Server) handleNotFound(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleSubmitOp(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed, Detail: "method must be POST"})
-		return
-	}
-	if !hasSingleCBORContentType(r.Header) {
-		writeCBORError(w, &sync.Error{Code: sync.CodeUnsupportedMediaType, HTTPStatus: sync.HTTPStatusUnsupportedMediaType, Detail: "expected application/cbor"})
-		return
-	}
 	caller, authErr := s.authenticateRequest(r, false)
 	if authErr != nil && !errors.Is(authErr, sync.ErrUnauthorized) {
 		writeCBORError(w, authErr)
 		return
 	}
-	// Reject unauthenticated/unauthorized callers before reading the body;
-	// bootstrap is only possible with an mTLS cert while the store has no head.
+	// Reject unauthenticated/unauthorized callers before revealing accepted
+	// method/content-type or reading the body; bootstrap is only possible
+	// with an mTLS cert while the store has no head.
 	if authErr == nil {
 		switch caller.Role {
 		case sync.CallerAdmin, sync.CallerPeerAuthority:
@@ -560,6 +556,14 @@ func (s *Server) handleSubmitOp(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if _, hasHead := s.cfg.Store.ChainHead(); hasHead || r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
 		writeCBORError(w, authErr)
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed})
+		return
+	}
+	if !hasSingleCBORContentType(r.Header) {
+		writeCBORError(w, &sync.Error{Code: sync.CodeUnsupportedMediaType, HTTPStatus: sync.HTTPStatusUnsupportedMediaType})
 		return
 	}
 	body, err := readLimitedBody(w, r, sync.MaxSubmitOpRequestBytes)
@@ -648,7 +652,7 @@ func (s *Server) handleSyncOps(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed, Detail: "method must be GET"})
+		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed})
 		return
 	}
 	caller, _ := s.authenticateRequest(r, false)
@@ -658,14 +662,6 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCBORPost(w http.ResponseWriter, r *http.Request, maxBytes int, fn func(sync.Caller, []byte) sync.RawResult) {
-	if r.Method != http.MethodPost {
-		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed, Detail: "method must be POST"})
-		return
-	}
-	if !hasSingleCBORContentType(r.Header) {
-		writeCBORError(w, &sync.Error{Code: sync.CodeUnsupportedMediaType, HTTPStatus: sync.HTTPStatusUnsupportedMediaType, Detail: "expected application/cbor"})
-		return
-	}
 	caller, authErr := s.authenticateRequest(r, false)
 	if authErr != nil {
 		writeCBORError(w, authErr)
@@ -678,6 +674,14 @@ func (s *Server) handleCBORPost(w http.ResponseWriter, r *http.Request, maxBytes
 		return
 	default:
 		writeCBORError(w, sync.ErrForbidden)
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed})
+		return
+	}
+	if !hasSingleCBORContentType(r.Header) {
+		writeCBORError(w, &sync.Error{Code: sync.CodeUnsupportedMediaType, HTTPStatus: sync.HTTPStatusUnsupportedMediaType})
 		return
 	}
 	body, err := readLimitedBody(w, r, maxBytes)
@@ -699,14 +703,6 @@ func setRetryAfter(w http.ResponseWriter, status, retryAfter int) {
 }
 
 func (s *Server) handleGetBundleChallenge(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed, Detail: "method must be POST"})
-		return
-	}
-	if !hasSingleCBORContentType(r.Header) {
-		writeCBORError(w, &sync.Error{Code: sync.CodeUnsupportedMediaType, HTTPStatus: sync.HTTPStatusUnsupportedMediaType, Detail: "expected application/cbor"})
-		return
-	}
 	// Pre-auth per-source-IP guard (§6.2) runs before token HMAC scanning or
 	// challenge allocation so unauthenticated floods cannot exhaust CPU or memory.
 	if s.cfg.RateLimiter != nil {
@@ -729,6 +725,14 @@ func (s *Server) handleGetBundleChallenge(w http.ResponseWriter, r *http.Request
 			writeCBORError(w, &sync.Error{Code: sync.CodeRateLimited, HTTPStatus: sync.HTTPStatusTooManyRequests, RetryAfter: retry})
 			return
 		}
+	}
+	if r.Method != http.MethodPost {
+		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed})
+		return
+	}
+	if !hasSingleCBORContentType(r.Header) {
+		writeCBORError(w, &sync.Error{Code: sync.CodeUnsupportedMediaType, HTTPStatus: sync.HTTPStatusUnsupportedMediaType})
+		return
 	}
 
 	raw, err := readLimitedBody(w, r, sync.MaxGetBundleChallengeRequestBytes)
@@ -785,14 +789,6 @@ func (s *Server) handleGetBundleChallenge(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed, Detail: "method must be POST"})
-		return
-	}
-	if !hasSingleCBORContentType(r.Header) {
-		writeCBORError(w, &sync.Error{Code: sync.CodeUnsupportedMediaType, HTTPStatus: sync.HTTPStatusUnsupportedMediaType, Detail: "expected application/cbor"})
-		return
-	}
 	// Pre-auth per-source-IP guard runs before authenticating client certs or
 	// bearer tokens so unknown-cert floods cannot trigger repeated state scans.
 	if s.cfg.RateLimiter != nil {
@@ -822,6 +818,14 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 			writeCBORError(w, &sync.Error{Code: sync.CodeRateLimited, HTTPStatus: sync.HTTPStatusTooManyRequests, RetryAfter: retry})
 			return
 		}
+	}
+	if r.Method != http.MethodPost {
+		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed})
+		return
+	}
+	if !hasSingleCBORContentType(r.Header) {
+		writeCBORError(w, &sync.Error{Code: sync.CodeUnsupportedMediaType, HTTPStatus: sync.HTTPStatusUnsupportedMediaType})
+		return
 	}
 
 	raw, err := readLimitedBody(w, r, sync.MaxGetBundleRequestBytes)
@@ -1151,7 +1155,7 @@ func (s *Server) rejectSubscription(w http.ResponseWriter, r *http.Request, code
 
 func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		s.rejectSubscription(w, r, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
 	// The per-IP budget is charged only by requests that do not end in a valid
@@ -1164,17 +1168,6 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 	}
 	if token == "" {
 		s.rejectSubscription(w, r, http.StatusUnauthorized, "missing token")
-		return
-	}
-
-	format := r.URL.Query().Get("format")
-	if format == "" {
-		format = "links"
-	}
-	switch format {
-	case "links", "xray", "singbox", "clash", "awg":
-	default:
-		s.rejectSubscription(w, r, http.StatusBadRequest, "unknown format")
 		return
 	}
 
@@ -1231,6 +1224,19 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 	}
 	if !verified {
 		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	// Validate format only after confirming a valid active token so
+	// unauthenticated requests cannot distinguish valid format names.
+	format := r.URL.Query().Get("format")
+	if format == "" {
+		format = "links"
+	}
+	switch format {
+	case "links", "xray", "singbox", "clash", "awg":
+	default:
+		http.Error(w, "unknown format", http.StatusBadRequest)
 		return
 	}
 
@@ -1605,7 +1611,9 @@ func parseBearerToken(authHdr string) string {
 
 func readLimitedBody(w http.ResponseWriter, r *http.Request, maxBytes int) ([]byte, error) {
 	if r.ContentLength > int64(maxBytes) {
-		w.Header().Set("Connection", "close")
+		if r.ProtoMajor < 2 {
+			w.Header().Set("Connection", "close")
+		}
 		return nil, sync.ErrPayloadTooLarge
 	}
 	if r.Body == nil {

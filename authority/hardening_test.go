@@ -108,6 +108,25 @@ func assertCBORErrorCode(t *testing.T, resp *http.Response, wantStatus int, want
 	}
 }
 
+func assertCBORErrorCodeDetail(t *testing.T, resp *http.Response, wantStatus int, wantCode, wantDetail string) {
+	t.Helper()
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read error body: %v", err)
+	}
+	if resp.StatusCode != wantStatus {
+		t.Fatalf("status = %d, want %d (body=%x)", resp.StatusCode, wantStatus, body)
+	}
+	er, err := sync.DecodeErrorResponse(body)
+	if err != nil {
+		t.Fatalf("decode ErrorResponse: %v (status=%d)", err, resp.StatusCode)
+	}
+	if er.Code != wantCode || er.Detail != wantDetail {
+		t.Fatalf("error = (code=%q, detail=%q), want (%q, %q)", er.Code, er.Detail, wantCode, wantDetail)
+	}
+}
+
 func TestAuthorityHTTPServerTimeoutDefaultsAndEnforcement(t *testing.T) {
 	t.Parallel()
 	tn := newTestNet(t)
@@ -268,6 +287,11 @@ func TestAuthorityMethodAndContentTypeChecks(t *testing.T) {
 	tn, _, baseURL := newHardeningServer(t, nil, nil, nil)
 	authPub := tn.auth1Sign.Public()
 	adminClient := mTLSClient(t, tn.admin, ed25519.PublicKey(authPub[:]))
+	anonClient := mTLSClient(t, crypto.PrivateKey{}, ed25519.PublicKey(authPub[:]))
+	_, devTok, err := sync.BundleToken(tn.secrets.SubSecret[:], tn.userID, tn.deviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	postPaths := []string{
 		sync.PathSubmitOp,
@@ -277,18 +301,38 @@ func TestAuthorityMethodAndContentTypeChecks(t *testing.T) {
 		sync.PathGetBundleChallenge,
 	}
 	for _, p := range postPaths {
-		// Wrong method -> 405.
+		client := adminClient
+		bearer := ""
+		if p == sync.PathGetBundleChallenge {
+			client = anonClient
+			bearer = devTok
+		}
+		// Wrong method -> 405 with empty Detail.
 		req, err := http.NewRequest(http.MethodGet, baseURL+p, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, err := adminClient.Do(req)
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
-		assertCBORErrorCode(t, resp, http.StatusMethodNotAllowed, sync.CodeBadFormat)
+		assertCBORErrorCodeDetail(t, resp, http.StatusMethodNotAllowed, sync.CodeBadFormat, "")
 
-		// Missing, wrong, malformed, and duplicate Content-Type -> 415.
+		// Unauthenticated wrong method / missing Content-Type -> 401 with empty Detail.
+		unauthReq, err := http.NewRequest(http.MethodGet, baseURL+p, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		unauthResp, err := anonClient.Do(unauthReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertCBORErrorCodeDetail(t, unauthResp, http.StatusUnauthorized, sync.CodeUnauthorized, "")
+
+		// Missing, wrong, malformed, and duplicate Content-Type -> 415 with empty Detail.
 		for name, cts := range map[string][]string{
 			"missing":   nil,
 			"json":      {"application/json"},
@@ -300,25 +344,28 @@ func TestAuthorityMethodAndContentTypeChecks(t *testing.T) {
 				if rErr != nil {
 					t.Fatal(rErr)
 				}
+				if bearer != "" {
+					r.Header.Set("Authorization", "Bearer "+bearer)
+				}
 				for _, ct := range cts {
 					r.Header.Add("Content-Type", ct)
 				}
-				rsp, doErr := adminClient.Do(r)
+				rsp, doErr := client.Do(r)
 				if doErr != nil {
 					t.Fatal(doErr)
 				}
-				assertCBORErrorCode(t, rsp, sync.HTTPStatusUnsupportedMediaType, sync.CodeUnsupportedMediaType)
+				assertCBORErrorCodeDetail(t, rsp, sync.HTTPStatusUnsupportedMediaType, sync.CodeUnsupportedMediaType, "")
 			})
 		}
 	}
 
-	// GET-only endpoints reject POST with 405.
+	// GET-only endpoints reject POST with 405 (and empty Detail for CBOR Health).
 	req, _ := http.NewRequest(http.MethodPost, baseURL+sync.PathHealth, bytes.NewReader([]byte{0xa0}))
 	resp, err := adminClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertCBORErrorCode(t, resp, http.StatusMethodNotAllowed, sync.CodeBadFormat)
+	assertCBORErrorCodeDetail(t, resp, http.StatusMethodNotAllowed, sync.CodeBadFormat, "")
 
 	req, _ = http.NewRequest(http.MethodPost, baseURL+sync.PathGetSubscription+"/tok", bytes.NewReader([]byte{0xa0}))
 	resp, err = adminClient.Do(req)
@@ -603,5 +650,79 @@ func TestAuthoritySubscriptionValidTokenNotChargedToIPBudget(t *testing.T) {
 		if got := get(validTok); got != http.StatusOK {
 			t.Fatalf("valid token %d behind exhausted IP budget status = %d, want 200", i, got)
 		}
+	}
+}
+
+func TestAuthorityTLSALPNAndSubscriptionFormatOrder(t *testing.T) {
+	t.Parallel()
+	clk := newFixedClock(time.Now().UnixMilli())
+	limits := sync.DefaultRateLimits()
+	limits.GetSubscription = sync.RateLimitRule{RatePerMin: 1, Burst: 3}
+	rl := sync.NewRateLimiter(clk, limits)
+
+	tn, srv, baseURL := newHardeningServer(t, nil, nil, rl)
+	authPub := tn.auth1Sign.Public()
+	client := mTLSClient(t, crypto.PrivateKey{}, ed25519.PublicKey(authPub[:]))
+
+	// Both authority and public subscription listeners negotiate h2 and http/1.1.
+	for name, addr := range map[string]string{
+		"authority": srv.Addr(),
+		"pubSub":    srv.pubLn.Addr().String(),
+	} {
+		for _, tc := range []struct {
+			offer []string
+			want  string
+		}{
+			{[]string{"h2", "http/1.1"}, "h2"},
+			{[]string{"http/1.1"}, "http/1.1"},
+		} {
+			conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", addr, &tls.Config{
+				MinVersion:         tls.VersionTLS13,
+				NextProtos:         tc.offer,
+				InsecureSkipVerify: true, //nolint:gosec // loopback test
+			})
+			if err != nil {
+				t.Fatalf("%s dial (%v): %v", name, tc.offer, err)
+			}
+			got := conn.ConnectionState().NegotiatedProtocol
+			_ = conn.Close()
+			if got != tc.want {
+				t.Fatalf("%s ALPN for offer %v = %q, want %q", name, tc.offer, got, tc.want)
+			}
+		}
+	}
+
+	// Unknown/short tokens with bogus ?format= return 404 (not 400).
+	bogusTok := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x02}, 24))
+	for _, tok := range []string{"short", bogusTok} {
+		resp, err := client.Get(baseURL + sync.PathGetSubscription + "/" + tok + "?format=bogus")
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound || string(body) != "not found\n" {
+			t.Fatalf("token %q with bogus format = (%d, %q), want (404, \"not found\\n\")", tok, resp.StatusCode, body)
+		}
+	}
+
+	// Wrong-method requests also consume the per-IP rate limit budget.
+	req, _ := http.NewRequest(http.MethodPost, baseURL+sync.PathGetSubscription+"/tok", nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("first POST /v1/sub status = %d, want 405", resp.StatusCode)
+	}
+	req2, _ := http.NewRequest(http.MethodPost, baseURL+sync.PathGetSubscription+"/tok", nil)
+	resp2, err := client.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("POST /v1/sub past per-IP burst status = %d, want 429", resp2.StatusCode)
 	}
 }
