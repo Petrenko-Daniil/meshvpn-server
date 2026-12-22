@@ -169,36 +169,54 @@ func (c *DefaultCompiler) compileNodeBundle(req BundleRequest) (*bundle.NetworkB
 	}, nil
 }
 
-// filterNodeOps builds the op list sent to a node. It drops:
-//   - EntityUser and EntityDevice ops (they carry user_id);
-//   - resource-layer ops (EntityResource, EntitySeatLease, EntityResourcePolicy,
-//     EntityQuotaPool, EntityGroup), which carry user or device identities
-//     (ResourceOwnerUser, SeatHolderID, ...). Nodes learn users only via
-//     NodeSlots and ext creds via NodeExtCreds, and never read these
-//     entities from ops;
-//   - AwgLease ops belonging to other nodes.
+// filterNodeOps builds the op list sent to a node using a strict allowlist:
+// only EntityNetwork, EntityNode, EntityTransportProfile, and EntityAwgLease
+// ops belonging to nodeID are kept. All other entity types (including
+// EntityUser, EntityDevice, resource-layer entities, and any future unknown
+// entity types) are dropped so user identities can never leak into node
+// bundles. Nodes learn users only via NodeSlots and ext creds via
+// NodeExtCreds.
 func filterNodeOps(nodeID []byte, rawOps [][]byte) [][]byte {
-	var nodeOps [][]byte
+	type parsedOp struct {
+		raw []byte
+		op  *oplog.Op
+	}
+	ops := make([]parsedOp, 0, len(rawOps))
+	ownLeases := make(map[string]bool)
 	for _, raw := range rawOps {
 		op, err := oplog.Decode(raw)
 		if err != nil {
 			continue
 		}
-		switch op.Body.Entity.Type {
-		case oplog.EntityUser, oplog.EntityDevice,
-			oplog.EntityResource, oplog.EntitySeatLease, oplog.EntityResourcePolicy,
-			oplog.EntityQuotaPool, oplog.EntityGroup:
-			continue
-		}
-		if op.Body.Entity.Type == oplog.EntityAwgLease {
+		if op.Body.Entity.Type == oplog.EntityAwgLease && op.Body.Action == oplog.ActionPut {
 			if leaseNode, has := op.Body.Fields[oplog.AwgLeaseNode]; has {
 				var ln []byte
-				if cbor.Unmarshal(leaseNode, &ln) == nil && !bytes.Equal(ln, nodeID) {
-					continue
+				if cbor.Unmarshal(leaseNode, &ln) == nil && bytes.Equal(ln, nodeID) {
+					ownLeases[string(op.Body.Entity.ID)] = true
 				}
 			}
 		}
-		nodeOps = append(nodeOps, raw)
+		ops = append(ops, parsedOp{raw: raw, op: op})
+	}
+	var nodeOps [][]byte
+	for _, p := range ops {
+		switch p.op.Body.Entity.Type {
+		case oplog.EntityNetwork, oplog.EntityNode, oplog.EntityTransportProfile:
+			nodeOps = append(nodeOps, p.raw)
+		case oplog.EntityAwgLease:
+			if p.op.Body.Action == oplog.ActionTombstone {
+				if ownLeases[string(p.op.Body.Entity.ID)] {
+					nodeOps = append(nodeOps, p.raw)
+				}
+				continue
+			}
+			if leaseNode, has := p.op.Body.Fields[oplog.AwgLeaseNode]; has {
+				var ln []byte
+				if cbor.Unmarshal(leaseNode, &ln) == nil && bytes.Equal(ln, nodeID) {
+					nodeOps = append(nodeOps, p.raw)
+				}
+			}
+		}
 	}
 	return nodeOps
 }
