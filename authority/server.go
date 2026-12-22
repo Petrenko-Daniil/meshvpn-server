@@ -132,10 +132,13 @@ type Server struct {
 	persistedVer        uint64
 
 	// snap caches compiled compile.State and O(1) token indexes; never
-	// acquire mu while holding snapMu.
-	indexKey [32]byte
-	snapMu   gosync.RWMutex
-	snap     *authoritySnapshot
+	// acquire mu while holding snapMu or snapFlightMu. Lock order:
+	// snapFlightMu -> snapMu.
+	indexKey     [32]byte
+	snapMu       gosync.RWMutex
+	snap         *authoritySnapshot
+	snapFlightMu gosync.Mutex
+	snapFlights  map[snapshotKey]*snapshotFlight
 
 	// nodeOpCache caches op entity classification for DefaultCompiler node
 	// bundles so node sync does not re-decode user/device ops on every fetch;

@@ -58,6 +58,13 @@ type authoritySnapshot struct {
 	subTokens     map[[32]byte][]subTokenEntry
 }
 
+type snapshotFlight struct {
+	done  chan struct{}
+	snap  *authoritySnapshot
+	retry bool
+	err   error
+}
+
 func tokenDigest(key [32]byte, tok string) [32]byte {
 	var buf [64]byte
 	copy(buf[:32], key[:])
@@ -329,9 +336,12 @@ func (s *Server) snapshotMatchesKey(key snapshotKey, nowMs int64) bool {
 
 // snapshot returns the cached authoritySnapshot if its key still matches the
 // current chain head, oplog digest, state digest at nowMs, secret version, and
-// g_grace state; otherwise it lazily rebuilds and caches a fresh snapshot.
-// Under sustained concurrent mutations it fails closed with sync.ErrUnavailable
-// rather than caching or serving an unverified snapshot.
+// g_grace state; otherwise it lazily rebuilds and caches a fresh snapshot,
+// deduplicating concurrent builds for the same snapshotKey. Waiters re-check
+// the live key after the flight completes so a stale snapshot is never served
+// after a concurrent mutation, revocation, or secret rotation. Under sustained
+// concurrent mutations it fails closed with sync.ErrUnavailable rather than
+// caching or serving an unverified snapshot.
 func (s *Server) snapshot(nowMs int64) (*authoritySnapshot, error) {
 	for range maxSnapshotRetries {
 		sec, secVer := s.currentSecrets()
@@ -350,40 +360,101 @@ func (s *Server) snapshot(nowMs int64) (*authoritySnapshot, error) {
 			return cached, nil
 		}
 
-		ost, err := s.cfg.Store.OplogStateSnapshot(hlc.New(nowMs, 0))
-		if err != nil {
+		s.snapFlightMu.Lock()
+		if flight, ok := s.snapFlights[keyBefore]; ok {
+			s.snapFlightMu.Unlock()
+			<-flight.done
+			if flight.snap != nil && flight.err == nil {
+				if !s.snapshotMatchesKey(flight.snap.key, nowMs) {
+					continue
+				}
+				return flight.snap, nil
+			}
+			if flight.retry {
+				continue
+			}
+			if flight.err != nil {
+				return nil, flight.err
+			}
 			return nil, sync.ErrUnavailable
 		}
-		secAfter, secVerAfter := s.currentSecrets()
-		keyAfter, err := s.snapshotKey(secAfter, secVerAfter, nowMs)
+		// Re-check cache under snapFlightMu so callers racing a just-finished
+		// flight reuse the installed snapshot instead of rebuilding it again.
+		s.snapMu.RLock()
+		cached = s.snap
+		s.snapMu.RUnlock()
+		if cached != nil && cached.key == keyBefore {
+			s.snapFlightMu.Unlock()
+			if !s.snapshotMatchesKey(cached.key, nowMs) {
+				continue
+			}
+			return cached, nil
+		}
+		if s.snapFlights == nil {
+			s.snapFlights = make(map[snapshotKey]*snapshotFlight)
+		}
+		flight := &snapshotFlight{done: make(chan struct{})}
+		s.snapFlights[keyBefore] = flight
+		s.snapFlightMu.Unlock()
+
+		built, retry, err := s.runSnapshotFlight(keyBefore, flight, nowMs)
+		if built != nil && err == nil {
+			return built, nil
+		}
+		if retry {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
-		if keyAfter != keyBefore {
-			continue
-		}
-
-		built := buildAuthoritySnapshot(keyAfter, s.indexKey, ost, secAfter, nowMs)
-		if !s.snapshotMatchesKey(keyAfter, nowMs) {
-			continue
-		}
-		s.snapMu.Lock()
-		if s.secretsVerAtomic.Load() != keyAfter.secretsVer {
-			s.snapMu.Unlock()
-			continue
-		}
-		s.snap = built
-		s.snapMu.Unlock()
-		if !s.snapshotMatchesKey(keyAfter, nowMs) {
-			s.snapMu.Lock()
-			if s.snap == built {
-				s.snap = nil
-			}
-			s.snapMu.Unlock()
-			continue
-		}
-		return built, nil
+		return nil, sync.ErrUnavailable
 	}
 
 	return nil, sync.ErrUnavailable
+}
+
+func (s *Server) runSnapshotFlight(keyBefore snapshotKey, flight *snapshotFlight, nowMs int64) (built *authoritySnapshot, retry bool, err error) {
+	defer func() {
+		s.snapFlightMu.Lock()
+		flight.snap = built
+		flight.retry = retry
+		flight.err = err
+		delete(s.snapFlights, keyBefore)
+		close(flight.done)
+		s.snapFlightMu.Unlock()
+	}()
+
+	ost, err := s.cfg.Store.OplogStateSnapshot(hlc.New(nowMs, 0))
+	if err != nil {
+		return nil, false, sync.ErrUnavailable
+	}
+	secAfter, secVerAfter := s.currentSecrets()
+	keyAfter, err := s.snapshotKey(secAfter, secVerAfter, nowMs)
+	if err != nil {
+		return nil, false, err
+	}
+	if keyAfter != keyBefore {
+		return nil, true, nil
+	}
+
+	built = buildAuthoritySnapshot(keyAfter, s.indexKey, ost, secAfter, nowMs)
+	if !s.snapshotMatchesKey(keyAfter, nowMs) {
+		return nil, true, nil
+	}
+	s.snapMu.Lock()
+	if s.secretsVerAtomic.Load() != keyAfter.secretsVer {
+		s.snapMu.Unlock()
+		return nil, true, nil
+	}
+	s.snap = built
+	s.snapMu.Unlock()
+	if !s.snapshotMatchesKey(keyAfter, nowMs) {
+		s.snapMu.Lock()
+		if s.snap == built {
+			s.snap = nil
+		}
+		s.snapMu.Unlock()
+		return nil, true, nil
+	}
+	return built, false, nil
 }
