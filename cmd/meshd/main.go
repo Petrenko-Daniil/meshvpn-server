@@ -232,8 +232,9 @@ func runDaemonWithOptions(ctx context.Context, cfg *config.Config, stderr io.Wri
 	var authSrv *authority.Server
 	if cfg.HasRole(config.RoleAuthority) {
 		var store sync.Store
+		var authDir string
 		if cfg.DataDir != "" {
-			authDir := filepath.Join(cfg.DataDir, "authority")
+			authDir = filepath.Join(cfg.DataDir, "authority")
 			st, err := storage.Open(filepath.Join(authDir, "state.db"))
 			if err != nil {
 				return err
@@ -316,6 +317,7 @@ func runDaemonWithOptions(ctx context.Context, cfg *config.Config, stderr io.Wri
 			Clock:               clk,
 			Rand:                rnd,
 			Secrets:             sec,
+			DataDir:             authDir,
 			Logger:              log.With("role", "authority"),
 			OnOpAccepted:        onOpAccepted,
 		})

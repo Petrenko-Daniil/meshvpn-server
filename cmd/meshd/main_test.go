@@ -679,6 +679,14 @@ func TestAuthorityExtsubFetchAndGatewayBundle(t *testing.T) {
 	if !slices.Equal(hosts, []string{"198.51.100.10", "203.0.113.20"}) {
 		t.Fatalf("opened endpoint hosts = %v, want [198.51.100.10 203.0.113.20]", hosts)
 	}
+	firstSeqPath := filepath.Join(dataDir, "authority", "first_seq.json")
+	fsInfo, err := os.Stat(firstSeqPath)
+	if err != nil {
+		t.Fatalf("expected authority first_seq.json at %s: %v", firstSeqPath, err)
+	}
+	if mode := fsInfo.Mode().Perm(); mode != 0o600 {
+		t.Fatalf("first_seq.json mode = %04o, want 0600", mode)
+	}
 
 	// 9. Clean shutdown and verify no secret leaked into logs.
 	cancel()
