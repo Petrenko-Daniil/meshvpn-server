@@ -17,6 +17,7 @@ import (
 	"math"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	gosync "sync"
 	"time"
@@ -86,7 +87,16 @@ type Daemon struct {
 	hasLastGood     bool
 	nextChangeUnix  int64
 	recomputeFailed bool
+
+	rateLimitStreak  int
+	rateLimitBackoff time.Duration
+	rateLimitUntilMs int64
 }
+
+const (
+	minRateLimitRetry   = time.Second
+	maxRateLimitBackoff = 5 * time.Minute
+)
 
 // NewDaemon constructs a node Daemon.
 func NewDaemon(cfg Config) (*Daemon, error) {
@@ -219,9 +229,10 @@ func (d *Daemon) nextWakeDelay() time.Duration {
 	d.mu.Lock()
 	nextUnix := d.nextChangeUnix
 	skipNext := d.recomputeFailed || d.closed
+	retryUntilMs := d.rateLimitUntilMs
 	d.mu.Unlock()
+	nowMs := d.cfg.Clock.Now()
 	if !skipNext && nextUnix > 0 && nextUnix <= math.MaxInt64/1000 {
-		nowMs := d.cfg.Clock.Now()
 		untilMs := nextUnix*1000 - nowMs
 		if untilMs < 10 {
 			untilMs = 10
@@ -230,7 +241,91 @@ func (d *Daemon) nextWakeDelay() time.Duration {
 			delay = time.Duration(untilMs) * time.Millisecond
 		}
 	}
+	if retryUntilMs > nowMs {
+		untilMs := retryUntilMs - nowMs
+		if rlDelay := time.Duration(untilMs) * time.Millisecond; rlDelay > delay {
+			delay = rlDelay
+		}
+	}
 	return delay
+}
+
+func (d *Daemon) recordSyncOutcome(err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err == nil {
+		d.rateLimitStreak = 0
+		d.rateLimitBackoff = 0
+		d.rateLimitUntilMs = 0
+		return
+	}
+	retryAfter, rateLimited := rateLimitRetryAfter(err)
+	if !rateLimited {
+		return
+	}
+	base := max(time.Duration(retryAfter)*time.Second, minRateLimitRetry)
+	pause := base
+	if d.rateLimitBackoff > 0 {
+		if d.rateLimitBackoff > maxRateLimitBackoff/2 {
+			pause = maxRateLimitBackoff
+		} else if doubled := d.rateLimitBackoff * 2; doubled > pause {
+			pause = doubled
+		}
+	}
+	if pause > maxRateLimitBackoff {
+		pause = maxRateLimitBackoff
+	}
+	d.rateLimitStreak++
+	d.rateLimitBackoff = pause
+	nowMs := d.cfg.Clock.Now()
+	pauseMs := pause.Milliseconds()
+	if nowMs > math.MaxInt64-pauseMs {
+		d.rateLimitUntilMs = math.MaxInt64
+	} else {
+		d.rateLimitUntilMs = nowMs + pauseMs
+	}
+}
+
+func rateLimitRetryAfter(err error) (int, bool) {
+	if err == nil {
+		return 0, false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		found := false
+		minRetry := 0
+		for _, sub := range joined.Unwrap() {
+			r, rl := rateLimitRetryAfter(sub)
+			if !rl {
+				continue
+			}
+			if !found || (r > 0 && (minRetry == 0 || r < minRetry)) {
+				minRetry = r
+			}
+			found = true
+		}
+		return minRetry, found
+	}
+	var se *sync.Error
+	if errors.As(err, &se) && se.Code == sync.CodeRateLimited {
+		return se.RetryAfter, true
+	}
+	return 0, false
+}
+
+func parseRetryAfter(raw string) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	sec, err := strconv.Atoi(raw)
+	if err != nil || sec <= 0 {
+		return 0
+	}
+	maxSec := int(maxRateLimitBackoff / time.Second)
+	if sec > maxSec {
+		return maxSec
+	}
+	return sec
 }
 
 // SyncOnce executes one poll/reconcile pass against authorities and applies any
@@ -289,22 +384,27 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("node: authority %s reported stale", peer.URL))
 			continue
 		case sync.BundleNotModified:
-			return d.recomputeIfDue(ctx)
+			err := d.recomputeIfDue(ctx)
+			d.recordSyncOutcome(err)
+			return err
 		case sync.BundleOK:
 			if err := d.processBundle(ctx, resp); err != nil {
 				errs = append(errs, fmt.Errorf("node: bundle from %s: %w", peer.URL, err))
 				continue
 			}
+			d.recordSyncOutcome(nil)
 			return nil
 		default:
 			errs = append(errs, fmt.Errorf("node: unexpected GetBundle status %d from %s", resp.Status, peer.URL))
 		}
 	}
+	joined := errors.Join(errs...)
+	d.recordSyncOutcome(joined)
 	// Even if all authorities are unreachable, enforce local K_N[g-1] and window expiry.
 	if err := d.recomputeIfDue(ctx); err != nil {
 		return err
 	}
-	return errors.Join(errs...)
+	return joined
 }
 
 func (d *Daemon) processBundle(ctx context.Context, resp *sync.GetBundleResponse) error {
@@ -520,7 +620,10 @@ func zeroKeyMap(m map[uint64][bundle.NodeKeySize]byte) {
 }
 
 func computeNextChangeUnix(ns *bundle.NodeSlots, compilerNext, nowSec int64) int64 {
-	best := compilerNext
+	var best int64
+	if compilerNext > nowSec {
+		best = compilerNext
+	}
 	if ns != nil && ns.SecretGen >= 1 && ns.GGrace > 0 && ns.GRotatedAt <= math.MaxUint64-ns.GGrace {
 		sum := ns.GRotatedAt + ns.GGrace
 		if sum <= math.MaxInt64 {
@@ -577,8 +680,12 @@ func (d *Daemon) fetchBundle(ctx context.Context, peer config.AuthorityPeer, req
 		return nil, sync.ErrPayloadTooLarge
 	}
 	if resp.StatusCode != http.StatusOK {
+		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
 		if er, derr := sync.DecodeErrorResponse(body); derr == nil {
-			return nil, &sync.Error{Code: er.Code, Detail: er.Detail, HTTPStatus: resp.StatusCode}
+			return nil, &sync.Error{Code: er.Code, Detail: er.Detail, HTTPStatus: resp.StatusCode, RetryAfter: retryAfter}
+		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return nil, &sync.Error{Code: sync.CodeRateLimited, HTTPStatus: resp.StatusCode, RetryAfter: retryAfter}
 		}
 		return nil, fmt.Errorf("node: authority HTTP %d", resp.StatusCode)
 	}
