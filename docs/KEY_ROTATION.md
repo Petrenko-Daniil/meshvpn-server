@@ -55,7 +55,7 @@ Move `$TLS_CERT.bak` and `$TLS_KEY.bak` back into place (ensure `mtime` or `size
 
 ## 2. Control-plane Ed25519 TLS leaf cert
 
-When `authority.listen_addr` serves TLS (and `authority.public_sub_listen_addr` when `tls_cert_path`/`tls_key_path` are empty), `ed25519CertReloader` builds a self-signed X.509 certificate in memory from the `sign.key` loaded at startup. It is valid from `now - 1h` to `now + 365d` and is automatically reissued in memory once within 30 days of `NotAfter`.
+When `authority.listen_addr` serves TLS (and a loopback `authority.public_sub_listen_addr` when `tls_cert_path`/`tls_key_path` are empty; non-loopback `authority.public_sub_listen_addr` requires both files), `ed25519CertReloader` builds a self-signed X.509 certificate in memory from the `sign.key` loaded at startup. It is valid from `now - 1h` to `now + 365d` and is automatically reissued in memory once within 30 days of `NotAfter`.
 
 No files on disk are read or written, and no operator action is needed for leaf renewal. Replacing `sign.key` on disk does **not** trigger reissue; see section 5.
 
