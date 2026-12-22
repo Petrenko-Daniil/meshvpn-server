@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	gosync "sync"
 	"sync/atomic"
@@ -84,7 +85,12 @@ type ServerConfig struct {
 	// compile inputs do not force every device to recompile its bundle.
 	// When empty, firstSeq is kept in memory only.
 	DataDir string
+	// SubscriptionUpdateIntervalHours sets the profile-update-interval header
+	// returned by handleGetSubscription; <= 0 defaults to 12 hours.
+	SubscriptionUpdateIntervalHours int
 }
+
+const defaultSubUpdateIntervalHours = 12
 
 // Server serves the six v1 authority endpoints over HTTPS/TLS 1.3 and runs
 // periodic and triggered anti-entropy sync against peer authorities.
@@ -167,6 +173,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	if cfg.BundleTTL <= 0 {
 		cfg.BundleTTL = DefaultBundleTTL
+	}
+	if cfg.SubscriptionUpdateIntervalHours <= 0 {
+		cfg.SubscriptionUpdateIntervalHours = defaultSubUpdateIntervalHours
 	}
 	if cfg.LeaseInterval == 0 {
 		cfg.LeaseInterval = DefaultLeaseInterval
@@ -1107,11 +1116,70 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", ct)
+	etag := subscriptionETag(body)
+	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Vary", "Authorization")
+	w.Header().Set("Profile-Update-Interval", strconv.Itoa(s.cfg.SubscriptionUpdateIntervalHours))
+	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", ct)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
+}
+
+func subscriptionETag(body []byte) string {
+	sum := sha256.Sum256(body)
+	return `"` + hex.EncodeToString(sum[:]) + `"`
+}
+
+// ifNoneMatchMatches implements RFC 9110 §13.1.2 weak comparison for
+// If-None-Match headers, supporting "*", single tags, weak tags, and
+// comma-separated tag lists.
+func ifNoneMatchMatches(header, etag string) bool {
+	if header == "" {
+		return false
+	}
+	target := strings.TrimPrefix(etag, "W/")
+	for header != "" {
+		header = strings.TrimLeft(header, " \t,")
+		if header == "" {
+			return false
+		}
+		if header[0] == '*' && (len(header) == 1 || header[1] == ' ' || header[1] == '\t' || header[1] == ',') {
+			return true
+		}
+		if strings.HasPrefix(header, "W/") {
+			header = header[2:]
+			if !strings.HasPrefix(header, `"`) {
+				return false
+			}
+		}
+		var cand string
+		if strings.HasPrefix(header, `"`) {
+			end := strings.IndexByte(header[1:], '"')
+			if end < 0 {
+				return false
+			}
+			cand = header[:end+2]
+			header = header[end+2:]
+		} else {
+			comma := strings.IndexByte(header, ',')
+			if comma < 0 {
+				cand = strings.TrimSpace(header)
+				header = ""
+			} else {
+				cand = strings.TrimSpace(header[:comma])
+				header = header[comma+1:]
+			}
+		}
+		if cand == target {
+			return true
+		}
+	}
+	return false
 }
 
 type deviceAuth struct {
