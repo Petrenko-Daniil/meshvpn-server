@@ -1,6 +1,7 @@
 package keys
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
@@ -11,6 +12,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -387,4 +389,252 @@ func readHy2Cert(t *testing.T, dir string) *x509.Certificate {
 		t.Fatal(err)
 	}
 	return cert
+}
+
+type deterministicRand struct {
+	state uint64
+}
+
+func (d *deterministicRand) Read(p []byte) (int, error) {
+	for i := range p {
+		// SplitMix64 step for reproducible pseudo-random bytes.
+		d.state += 0x9e3779b97f4a7c15
+		z := d.state
+		z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+		z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+		p[i] = byte((z ^ (z >> 31)) & 0xff) //nolint:gosec // masked to byte
+	}
+	return len(p), nil
+}
+
+var validDNSNameRE = regexp.MustCompile(`^[a-z][a-z0-9]*(?:-[a-z0-9]+)*(?:\.[a-z][a-z0-9]*(?:-[a-z0-9]+)*)*$`)
+
+func TestGeneratedCertsVaryShapeAndDropECDSAKeyEncipherment(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1_700_000_000, 0).UTC()
+	nowFn := func() int64 { return now.UnixMilli() }
+
+	const samples = 48
+	hy2Names := make(map[string]struct{}, samples)
+	hy2Suffixes := make(map[string]struct{})
+	hy2Backdates := make(map[time.Duration]struct{}, samples)
+	hy2Lives := make(map[time.Duration]struct{}, samples)
+	hasDot, noDot := false, false
+	sawHy2DigitName := false
+
+	for i := range samples {
+		dir := t.TempDir()
+		rng := &deterministicRand{state: uint64(i + 1)}
+		if _, err := InitKeys(dir, InitOptions{Rand: rng, Now: nowFn}); err != nil {
+			t.Fatalf("InitKeys(%d): %v", i, err)
+		}
+		cert := readHy2Cert(t, dir)
+		if len(cert.DNSNames) != 1 || cert.Subject.CommonName != cert.DNSNames[0] {
+			t.Fatalf("sample %d: CN=%q DNSNames=%v, want single matching DNS SAN", i, cert.Subject.CommonName, cert.DNSNames)
+		}
+		name := cert.DNSNames[0]
+		assertNeutralCertName(t, name)
+		if !validDNSNameRE.MatchString(name) || len(name) > 253 {
+			t.Fatalf("sample %d: invalid DNS name %q", i, name)
+		}
+		if err := cert.VerifyHostname(name); err != nil {
+			t.Fatalf("sample %d: VerifyHostname(%q): %v", i, name, err)
+		}
+		hy2Names[name] = struct{}{}
+		if dot := strings.IndexByte(name, '.'); dot >= 0 {
+			hasDot = true
+			hy2Suffixes[name[strings.LastIndexByte(name, '.'):]] = struct{}{}
+		} else {
+			noDot = true
+		}
+		if strings.ContainsAny(name, "0123456789") && strings.Contains(name, "-") {
+			sawHy2DigitName = true
+		}
+
+		backdate := now.Sub(cert.NotBefore)
+		life := cert.NotAfter.Sub(now)
+		if backdate < minCertBackdate || backdate > maxCertBackdate {
+			t.Fatalf("sample %d: hy2 backdate %v out of [%v, %v]", i, backdate, minCertBackdate, maxCertBackdate)
+		}
+		if life < minHy2CertLife || life > maxHy2CertLife {
+			t.Fatalf("sample %d: hy2 lifetime %v out of [%v, %v]", i, life, minHy2CertLife, maxHy2CertLife)
+		}
+		hy2Backdates[backdate] = struct{}{}
+		hy2Lives[life] = struct{}{}
+
+		if cert.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
+			t.Fatalf("sample %d: hy2 missing KeyUsageDigitalSignature", i)
+		}
+		if cert.KeyUsage&x509.KeyUsageKeyEncipherment != 0 {
+			t.Fatalf("sample %d: hy2 ECDSA cert unexpectedly sets KeyUsageKeyEncipherment", i)
+		}
+		if !slices.Equal(cert.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}) {
+			t.Fatalf("sample %d: hy2 ExtKeyUsage = %v, want [ServerAuth]", i, cert.ExtKeyUsage)
+		}
+	}
+
+	if len(hy2Names) != samples {
+		t.Fatalf("got %d distinct hy2 names across %d samples", len(hy2Names), samples)
+	}
+	if !hasDot || !noDot || len(hy2Suffixes) < 3 || !sawHy2DigitName {
+		t.Fatalf("insufficient name shape variety: hasDot=%t noDot=%t suffixes=%v sawHy2DigitName=%t",
+			hasDot, noDot, hy2Suffixes, sawHy2DigitName)
+	}
+	if len(hy2Backdates) < samples/2 || len(hy2Lives) < samples/2 {
+		t.Fatalf("insufficient validity variation: backdates=%d lives=%d", len(hy2Backdates), len(hy2Lives))
+	}
+
+	// Verify Ed25519 leaf certificates also vary names and validity bounds and keep mTLS EKUs.
+	dir := t.TempDir()
+	if _, err := InitKeys(dir, InitOptions{Rand: &deterministicRand{state: 999}, Now: nowFn}); err != nil {
+		t.Fatalf("InitKeys: %v", err)
+	}
+	ks, err := LoadKeys(dir)
+	if err != nil {
+		t.Fatalf("LoadKeys: %v", err)
+	}
+	defer ks.Close()
+
+	edNames := make(map[string]struct{}, samples)
+	edBackdates := make(map[time.Duration]struct{}, samples)
+	edLives := make(map[time.Duration]struct{}, samples)
+	for i := range samples {
+		tc, err := Ed25519LeafCert(ks.SignKey, &deterministicRand{state: uint64(1000 + i)}, now)
+		if err != nil {
+			t.Fatalf("Ed25519LeafCert(%d): %v", i, err)
+		}
+		xc, err := x509.ParseCertificate(tc.Certificate[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertNeutralCertName(t, xc.Subject.CommonName)
+		if !validDNSNameRE.MatchString(xc.Subject.CommonName) {
+			t.Fatalf("sample %d: invalid Ed25519 CN %q", i, xc.Subject.CommonName)
+		}
+		backdate := now.Sub(xc.NotBefore)
+		life := xc.NotAfter.Sub(now)
+		if backdate < minCertBackdate || backdate > maxCertBackdate {
+			t.Fatalf("sample %d: ed25519 backdate %v out of [%v, %v]", i, backdate, minCertBackdate, maxCertBackdate)
+		}
+		if life < minEd25519LeafLife || life > maxEd25519LeafLife {
+			t.Fatalf("sample %d: ed25519 lifetime %v out of [%v, %v]", i, life, minEd25519LeafLife, maxEd25519LeafLife)
+		}
+		if xc.KeyUsage != x509.KeyUsageDigitalSignature {
+			t.Fatalf("sample %d: ed25519 KeyUsage = %v, want DigitalSignature only", i, xc.KeyUsage)
+		}
+		if !slices.Equal(xc.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}) {
+			t.Fatalf("sample %d: ed25519 ExtKeyUsage = %v, want [ServerAuth ClientAuth]", i, xc.ExtKeyUsage)
+		}
+		edNames[xc.Subject.CommonName] = struct{}{}
+		edBackdates[backdate] = struct{}{}
+		edLives[life] = struct{}{}
+	}
+	if len(edNames) != samples || len(edBackdates) < samples/2 || len(edLives) < samples/2 {
+		t.Fatalf("insufficient ed25519 variety: names=%d backdates=%d lives=%d", len(edNames), len(edBackdates), len(edLives))
+	}
+}
+
+func TestCertGenerationDeterministicWithInjectedRandAndTime(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1_700_000_000, 0).UTC()
+	nowFn := func() int64 { return now.UnixMilli() }
+
+	// Helpers must be completely deterministic for injected Rand and Now.
+	name1, err := randomNeutralServerName(&deterministicRand{state: 42})
+	if err != nil {
+		t.Fatalf("randomNeutralServerName(1): %v", err)
+	}
+	name2, err := randomNeutralServerName(&deterministicRand{state: 42})
+	if err != nil {
+		t.Fatalf("randomNeutralServerName(2): %v", err)
+	}
+	if name1 != name2 {
+		t.Fatalf("randomNeutralServerName differed with identical Rand: %q vs %q", name1, name2)
+	}
+	nb1, na1, err := randomCertValidity(&deterministicRand{state: 42}, now, minHy2CertLife, maxHy2CertLife)
+	if err != nil {
+		t.Fatalf("randomCertValidity(1): %v", err)
+	}
+	nb2, na2, err := randomCertValidity(&deterministicRand{state: 42}, now, minHy2CertLife, maxHy2CertLife)
+	if err != nil {
+		t.Fatalf("randomCertValidity(2): %v", err)
+	}
+	if !nb1.Equal(nb2) || !na1.Equal(na2) {
+		t.Fatalf("randomCertValidity differed with identical Rand/Now: (%v,%v) vs (%v,%v)", nb1, na1, nb2, na2)
+	}
+
+	// Note: stdlib crypto/ecdsa.GenerateKey calls randutil.MaybeReadByte internally,
+	// so InitKeys is not asserted byte-identical across runs; Ed25519LeafCert is.
+	dir := t.TempDir()
+	if _, err := InitKeys(dir, InitOptions{Rand: &deterministicRand{state: 42}, Now: nowFn}); err != nil {
+		t.Fatalf("InitKeys: %v", err)
+	}
+	ks, err := LoadKeys(dir)
+	if err != nil {
+		t.Fatalf("LoadKeys: %v", err)
+	}
+	defer ks.Close()
+	c1, err := Ed25519LeafCert(ks.SignKey, &deterministicRand{state: 77}, now)
+	if err != nil {
+		t.Fatalf("Ed25519LeafCert(1): %v", err)
+	}
+	c2, err := Ed25519LeafCert(ks.SignKey, &deterministicRand{state: 77}, now)
+	if err != nil {
+		t.Fatalf("Ed25519LeafCert(2): %v", err)
+	}
+	if !bytes.Equal(c1.Certificate[0], c2.Certificate[0]) {
+		t.Fatal("Ed25519LeafCert DER differed with identical Rand/Now")
+	}
+}
+
+func TestRenewHy2CertKeepsExistingNeutralInternalCert(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	info, err := InitKeys(dir, InitOptions{Rand: rand.Reader, Now: func() int64 { return 1_700_000_000_000 }})
+	if err != nil {
+		t.Fatalf("InitKeys: %v", err)
+	}
+	keyRaw, err := os.ReadFile(filepath.Join(dir, fileHy2Key)) //nolint:gosec // test temp dir
+	if err != nil {
+		t.Fatal(err)
+	}
+	kb, _ := pem.Decode(keyRaw)
+	key, err := x509.ParseECPrivateKey(kb.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an existing install generated before these shape changes:
+	// 16-hex .internal CN/SAN and KeyUsageKeyEncipherment.
+	const legacyName = "abcdef0123456789.internal"
+	now := time.Unix(1_700_000_000, 0).UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(11),
+		Subject:      pkix.Name{CommonName: legacyName},
+		DNSNames:     []string{legacyName},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(3650 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, fileHy2Cert), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil { //nolint:gosec // test cert
+		t.Fatal(err)
+	}
+	wantSHA := sha256.Sum256(der)
+	ri, err := RenewHy2Cert(dir, rand.Reader, now, false)
+	if err != nil {
+		t.Fatalf("RenewHy2Cert: %v", err)
+	}
+	if ri.Renewed {
+		t.Fatal("RenewHy2Cert renewed existing non-legacy SAN certificate without --force")
+	}
+	if ri.Hy2CertSHA256 != hex.EncodeToString(wantSHA[:]) {
+		t.Fatalf("Hy2CertSHA256 = %s, want %x", ri.Hy2CertSHA256, wantSHA)
+	}
+	if ri.Hy2SPKISHA256 != info.Hy2SPKISHA256 {
+		t.Fatalf("Hy2SPKISHA256 = %s, want %s", ri.Hy2SPKISHA256, info.Hy2SPKISHA256)
+	}
 }

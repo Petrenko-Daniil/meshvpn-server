@@ -99,11 +99,11 @@ func leafSerial(t *testing.T, c *tls.Certificate) *big.Int {
 	return parsed.SerialNumber
 }
 
-func dialTLSSerial(t *testing.T, addr string) *big.Int {
+func dialTLSLeaf(t *testing.T, addr string) *x509.Certificate {
 	t.Helper()
 	conn, err := tls.Dial("tcp", addr, &tls.Config{
 		MinVersion:         tls.VersionTLS13,
-		InsecureSkipVerify: true, //nolint:gosec // test inspects self-signed leaf serial
+		InsecureSkipVerify: true, //nolint:gosec // test inspects self-signed leaf certificate
 	})
 	if err != nil {
 		t.Fatalf("tls dial %s: %v", addr, err)
@@ -113,7 +113,12 @@ func dialTLSSerial(t *testing.T, addr string) *big.Int {
 	if len(state.PeerCertificates) == 0 {
 		t.Fatal("server presented no peer certificates")
 	}
-	return state.PeerCertificates[0].SerialNumber
+	return state.PeerCertificates[0]
+}
+
+func dialTLSSerial(t *testing.T, addr string) *big.Int {
+	t.Helper()
+	return dialTLSLeaf(t, addr).SerialNumber
 }
 
 func TestFileCertReloaderHotReloadAndCorruptFallback(t *testing.T) {
@@ -223,8 +228,9 @@ func TestEd25519CertReloaderAutoReissue(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Well before renewal window (365 - 30 = 335 days): cert is unchanged.
-	clk.Advance(334 * 24 * time.Hour)
+	// Before renewal window: cert is unchanged.
+	untilRenew := p1.NotAfter.Add(-defaultEd25519RenewBefore).Sub(base)
+	clk.Advance(untilRenew - time.Hour)
 	c2, err := r.GetCertificate(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -235,7 +241,7 @@ func TestEd25519CertReloaderAutoReissue(t *testing.T) {
 
 	// Entering renewal window with transient RNG failure keeps previous cert.
 	rng.fail.Store(true)
-	clk.Advance(24 * time.Hour)
+	clk.Advance(2 * time.Hour)
 	cFail, err := r.GetCertificate(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -313,7 +319,7 @@ func TestServerTLSRotatesWithoutRestart(t *testing.T) {
 	if got := dialTLSSerial(t, pubAddr).Int64(); got != 10 {
 		t.Fatalf("initial public sub serial = %d, want 10", got)
 	}
-	leaf1 := dialTLSSerial(t, mainAddr)
+	leaf1 := dialTLSLeaf(t, mainAddr)
 
 	// Hot-swap disk pair to serial 20 without restarting server.
 	writeTestCertPair(t, certPath, keyPath, 20, base)
@@ -334,9 +340,10 @@ func TestServerTLSRotatesWithoutRestart(t *testing.T) {
 	}
 
 	// Advance fake clock into Ed25519 renewal window: primary listener rotates leaf.
-	clk.Advance(336 * 24 * time.Hour)
+	untilRenew := leaf1.NotAfter.Add(-defaultEd25519RenewBefore).Sub(base)
+	clk.Advance(untilRenew + time.Hour)
 	leaf2 := dialTLSSerial(t, mainAddr)
-	if leaf2.Cmp(leaf1) == 0 {
+	if leaf2.Cmp(leaf1.SerialNumber) == 0 {
 		t.Fatal("primary listener did not reissue Ed25519 leaf cert after clock advance")
 	}
 }

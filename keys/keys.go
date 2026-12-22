@@ -13,6 +13,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -49,6 +50,31 @@ const (
 // New self-signed Hysteria2 certificates no longer use this constant; each
 // install generates its own neutral DNS name for Common Name and DNS SAN.
 const Hy2ServerName = "www.example.com"
+
+const (
+	minCertBackdate = 5 * time.Minute
+	maxCertBackdate = 14 * 24 * time.Hour
+
+	minEd25519LeafLife = 180 * 24 * time.Hour
+	maxEd25519LeafLife = 825 * 24 * time.Hour
+
+	minHy2CertLife = 365 * 24 * time.Hour
+	maxHy2CertLife = 3650 * 24 * time.Hour
+)
+
+var (
+	neutralHostPrefixes = []string{
+		"api", "app", "dev", "gw", "host", "lb", "log",
+		"mon", "mx", "ns", "ops", "srv", "svc", "vm", "vps", "web",
+	}
+	neutralDNSSuffixes = []string{
+		".internal",
+		".local",
+		".lan",
+		".localdomain",
+		".home.arpa",
+	}
+)
 
 // InitOptions configures key generation in InitKeys.
 type InitOptions struct {
@@ -490,11 +516,15 @@ func Ed25519LeafCert(priv crypto.PrivateKey, rand io.Reader, now time.Time) (tls
 	if err != nil {
 		return tls.Certificate{}, err
 	}
+	notBefore, notAfter, err := randomCertValidity(rand, now, minEd25519LeafLife, maxEd25519LeafLife)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: cn},
-		NotBefore:    now.Add(-1 * time.Hour),
-		NotAfter:     now.Add(365 * 24 * time.Hour),
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 	}
@@ -593,16 +623,37 @@ func issueHy2Cert(rand io.Reader, key *ecdsa.PrivateKey, now time.Time) ([]byte,
 	if err != nil {
 		return nil, err
 	}
+	notBefore, notAfter, err := randomCertValidity(rand, now, minHy2CertLife, maxHy2CertLife)
+	if err != nil {
+		return nil, err
+	}
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: name},
 		DNSNames:     []string{name},
-		NotBefore:    now.Add(-1 * time.Hour),
-		NotAfter:     now.Add(3650 * 24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	return x509.CreateCertificate(rand, tmpl, tmpl, &key.PublicKey, key)
+}
+
+func randomCertValidity(rand io.Reader, now time.Time, minLife, maxLife time.Duration) (notBefore, notAfter time.Time, err error) {
+	backdateSpan := int64((maxCertBackdate - minCertBackdate) / time.Second)
+	backdateOff, err := randIntn(rand, backdateSpan+1)
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	lifeSpan := int64((maxLife - minLife) / time.Second)
+	lifeOff, err := randIntn(rand, lifeSpan+1)
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	base := now.UTC().Truncate(time.Second)
+	notBefore = base.Add(-(minCertBackdate + time.Duration(backdateOff)*time.Second))
+	notAfter = base.Add(minLife + time.Duration(lifeOff)*time.Second)
+	return notBefore, notAfter, nil
 }
 
 func certHasLegacyName(cert *x509.Certificate) bool {
@@ -619,19 +670,182 @@ func isLegacyCertName(name string) bool {
 		strings.Contains(lower, "meshd")
 }
 
-// randomNeutralServerName returns a per-install RFC 952/1123 DNS name using
-// only lowercase hex characters (with digits 0-9 mapped to a-j for the leading
-// character) so it cannot carry project or protocol identifiers.
+// randomNeutralServerName returns a per-install RFC 952/1123 DNS name chosen
+// from several neutral hostname shapes so self-signed certificates do not share
+// a fixed recognizable pattern or carry project identifiers.
 func randomNeutralServerName(rand io.Reader) (string, error) {
-	var b [8]byte
-	if _, err := io.ReadFull(rand, b[:]); err != nil {
+	for range 8 {
+		name, err := generateNeutralServerName(rand)
+		if err != nil {
+			return "", err
+		}
+		if !isLegacyCertName(name) && !strings.Contains(name, "vpn") && !strings.Contains(name, "hy2") {
+			return name, nil
+		}
+	}
+	return generateNeutralHexName(rand)
+}
+
+func generateNeutralServerName(rand io.Reader) (string, error) {
+	shape, err := randIntn(rand, 5)
+	if err != nil {
 		return "", err
 	}
-	s := hex.EncodeToString(b[:])
-	if s[0] < 'a' {
-		return string('a'+(s[0]-'0')) + s[1:] + ".internal", nil
+	switch shape {
+	case 0:
+		label, err := randomAlnumLabel(rand, 6, 12)
+		if err != nil {
+			return "", err
+		}
+		suffix, err := pickString(rand, neutralDNSSuffixes)
+		if err != nil {
+			return "", err
+		}
+		return label + suffix, nil
+	case 1:
+		prefix, err := pickString(rand, neutralHostPrefixes)
+		if err != nil {
+			return "", err
+		}
+		hexLen, err := randIntn(rand, 3) // 3..5 bytes -> 6..10 hex chars
+		if err != nil {
+			return "", err
+		}
+		id, err := randomHexString(rand, int(3+hexLen))
+		if err != nil {
+			return "", err
+		}
+		suffix, err := pickString(rand, neutralDNSSuffixes)
+		if err != nil {
+			return "", err
+		}
+		return prefix + "-" + id + suffix, nil
+	case 2:
+		prefix, err := pickString(rand, neutralHostPrefixes)
+		if err != nil {
+			return "", err
+		}
+		digits, err := randomDigits(rand, 6, 8)
+		if err != nil {
+			return "", err
+		}
+		suffix, err := pickString(rand, neutralDNSSuffixes)
+		if err != nil {
+			return "", err
+		}
+		return prefix + "-" + digits + suffix, nil
+	case 3:
+		prefix, err := pickString(rand, neutralHostPrefixes)
+		if err != nil {
+			return "", err
+		}
+		hexLen, err := randIntn(rand, 2) // 3..4 bytes -> 6..8 hex chars
+		if err != nil {
+			return "", err
+		}
+		id, err := randomHexString(rand, int(3+hexLen))
+		if err != nil {
+			return "", err
+		}
+		return prefix + id, nil
+	default:
+		label, err := randomAlnumLabel(rand, 5, 9)
+		if err != nil {
+			return "", err
+		}
+		prefix, err := pickString(rand, neutralHostPrefixes)
+		if err != nil {
+			return "", err
+		}
+		digits, err := randomDigits(rand, 2, 4)
+		if err != nil {
+			return "", err
+		}
+		suffix, err := pickString(rand, neutralDNSSuffixes)
+		if err != nil {
+			return "", err
+		}
+		return label + "." + prefix + "-" + digits + suffix, nil
 	}
-	return s + ".internal", nil
+}
+
+func generateNeutralHexName(rand io.Reader) (string, error) {
+	id, err := randomHexString(rand, 6)
+	if err != nil {
+		return "", err
+	}
+	if id[0] < 'a' {
+		id = string('a'+(id[0]-'0')) + id[1:]
+	}
+	suffix, err := pickString(rand, neutralDNSSuffixes)
+	if err != nil {
+		return "", err
+	}
+	return id + suffix, nil
+}
+
+func randIntn(rand io.Reader, n int64) (int64, error) {
+	if n <= 1 {
+		return 0, nil
+	}
+	var b [8]byte
+	if _, err := io.ReadFull(rand, b[:]); err != nil {
+		return 0, err
+	}
+	return int64(binary.BigEndian.Uint64(b[:]) % uint64(n)), nil //nolint:gosec // n is a small positive bound
+}
+
+func pickString(rand io.Reader, items []string) (string, error) {
+	idx, err := randIntn(rand, int64(len(items)))
+	if err != nil {
+		return "", err
+	}
+	return items[idx], nil
+}
+
+func randomHexString(rand io.Reader, nBytes int) (string, error) {
+	b := make([]byte, nBytes)
+	if _, err := io.ReadFull(rand, b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func randomAlnumLabel(rand io.Reader, minLen, maxLen int) (string, error) {
+	const letters = "abcdefghijklmnopqrstuvwxyz"
+	const alnum = "abcdefghijklmnopqrstuvwxyz0123456789"
+	span := int64(maxLen - minLen + 1)
+	extra, err := randIntn(rand, span)
+	if err != nil {
+		return "", err
+	}
+	length := minLen + int(extra)
+	buf := make([]byte, length)
+	if _, err := io.ReadFull(rand, buf); err != nil {
+		return "", err
+	}
+	buf[0] = letters[int(buf[0])%len(letters)]
+	for i := 1; i < length; i++ {
+		buf[i] = alnum[int(buf[i])%len(alnum)]
+	}
+	return string(buf), nil
+}
+
+func randomDigits(rand io.Reader, minLen, maxLen int) (string, error) {
+	span := int64(maxLen - minLen + 1)
+	extra, err := randIntn(rand, span)
+	if err != nil {
+		return "", err
+	}
+	length := minLen + int(extra)
+	buf := make([]byte, length)
+	if _, err := io.ReadFull(rand, buf); err != nil {
+		return "", err
+	}
+	for i := range buf {
+		buf[i] = '0' + buf[i]%10
+	}
+	return string(buf), nil
 }
 
 func randomSerial(rand io.Reader) (*big.Int, error) {

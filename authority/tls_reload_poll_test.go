@@ -287,8 +287,10 @@ func TestHotTLSReloadWhileClientsPollConcurrently(t *testing.T) {
 	waitFor(saw300.Load, "pollers never saw recovered cert serial 300")
 
 	// 4. Advance injected clock into Ed25519 leaf renewal window while node pollers run.
-	firstLeaf := <-leafSerials
-	clk.Advance(336 * 24 * time.Hour)
+	firstCert := dialTLSLeaf(t, mainAddr)
+	firstLeaf := firstCert.SerialNumber.Int64()
+	untilRenew := firstCert.NotAfter.Add(-defaultEd25519RenewBefore).Sub(base)
+	clk.Advance(untilRenew + time.Hour)
 	waitFor(func() bool {
 		for {
 			select {
