@@ -1328,6 +1328,45 @@ func TestDefaultCompilerBundleCompilerCache(t *testing.T) {
 		t.Fatal("expected cached BundleCompiler to rebuild on ProbeSink change")
 	}
 
+	// Mutating Overlay.Chains in place (slice replacement and byte mutation)
+	// invalidates the cached BundleCompiler instead of keying only on pointer identity.
+	entryID := bytes.Repeat([]byte{0x01}, 32)
+	exitID := bytes.Repeat([]byte{0x02}, 32)
+	ov := &compile.Overlay{Chains: []compile.Chain{{Entry: entryID, Exit: exitID}}}
+	compiler.Overlay = ov
+	callOv := func(seq uint64) *cachedBundleCompiler {
+		t.Helper()
+		if _, err := compiler.CompileBundle(ctx, BundleRequest{
+			NetworkID:     fx.tn.netID,
+			Audience:      bundle.Audience{Kind: bundle.AudienceDevice, ID: fx.devices[2]},
+			Seq:           seq,
+			NowHLC:        hlc.New(fx.clk.Now(), 0).Uint64(),
+			OplogState:    ost2,
+			CompiledState: snap2.compiledState,
+			Secrets:       rotSec,
+		}); err != nil {
+			t.Fatalf("CompileBundle(overlay seq=%d): %v", seq, err)
+		}
+		return compiler.cachedBC.Load()
+	}
+	bcOv1 := callOv(101)
+	if bcOv1 == nil || bcOv1 == bc4 {
+		t.Fatal("expected cached BundleCompiler to rebuild when Overlay is set")
+	}
+	if bcOv1Again := callOv(102); bcOv1Again != bcOv1 {
+		t.Fatal("expected unchanged Overlay to reuse cached BundleCompiler")
+	}
+	ov.Chains[0].Exit[0] ^= 0xff // in-place byte mutation with same Overlay pointer
+	bcOv2 := callOv(103)
+	if bcOv2 == nil || bcOv2 == bcOv1 {
+		t.Fatal("expected cached BundleCompiler to rebuild on in-place Overlay.Chains byte mutation")
+	}
+	ov.Chains = nil // in-place slice clear with same Overlay pointer
+	bcOv3 := callOv(104)
+	if bcOv3 == nil || bcOv3 == bcOv2 {
+		t.Fatal("expected cached BundleCompiler to rebuild on in-place Overlay.Chains clear")
+	}
+
 	// Timer plans reuse within the same Unix second and rebuild on the next second.
 	timerState := *snap2.compiledState
 	timerState.Users = slices.Clone(timerState.Users)

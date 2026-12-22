@@ -42,7 +42,6 @@ type DefaultCompiler struct {
 
 type bundleCompilerKey struct {
 	state           *compile.State
-	overlay         *compile.Overlay
 	secretGen       uint64
 	hasCredSecret   bool
 	credSecret      [32]byte
@@ -52,6 +51,7 @@ type bundleCompilerKey struct {
 
 type cachedBundleCompiler struct {
 	key          bundleCompilerKey
+	chains       []compile.Chain // cloned snapshot of Overlay.Chains (only field read by compile.ChainPaths)
 	probeSink    *bundle.ProbeSink
 	hasTimerPlan bool
 	nowUnixSec   int64
@@ -59,9 +59,10 @@ type cachedBundleCompiler struct {
 	bc           *compile.BundleCompiler
 }
 
-func (e *cachedBundleCompiler) matches(key bundleCompilerKey, sink *bundle.ProbeSink, nowUnixSec int64) bool {
+func (e *cachedBundleCompiler) matches(key bundleCompilerKey, ov *compile.Overlay, sink *bundle.ProbeSink, nowUnixSec int64) bool {
 	return e != nil &&
 		e.key == key &&
+		overlayChainsEqual(e.chains, ov) &&
 		probeSinkEqual(e.probeSink, sink) &&
 		(!e.hasTimerPlan || e.nowUnixSec == nowUnixSec)
 }
@@ -70,6 +71,35 @@ func (e *cachedBundleCompiler) compile(devID []byte) (*bundle.ClientView, *bundl
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.bc.Compile(devID)
+}
+
+func cloneOverlayChains(ov *compile.Overlay) []compile.Chain {
+	if ov == nil || len(ov.Chains) == 0 {
+		return nil
+	}
+	out := make([]compile.Chain, len(ov.Chains))
+	for i, ch := range ov.Chains {
+		out[i] = compile.Chain{
+			Entry: bytes.Clone(ch.Entry),
+			Exit:  bytes.Clone(ch.Exit),
+		}
+	}
+	return out
+}
+
+func overlayChainsEqual(cloned []compile.Chain, ov *compile.Overlay) bool {
+	if ov == nil {
+		return len(cloned) == 0
+	}
+	if len(cloned) != len(ov.Chains) {
+		return false
+	}
+	for i, ch := range ov.Chains {
+		if !bytes.Equal(cloned[i].Entry, ch.Entry) || !bytes.Equal(cloned[i].Exit, ch.Exit) {
+			return false
+		}
+	}
+	return true
 }
 
 func probeSinkEqual(a, b *bundle.ProbeSink) bool {
@@ -91,21 +121,21 @@ func hasTimerPlan(st *compile.State) bool {
 func (c *DefaultCompiler) bundleCompiler(st *compile.State, sec SecretsSnapshot, nowMs, nowUnixSec int64) (*cachedBundleCompiler, error) {
 	key := bundleCompilerKey{
 		state:           st,
-		overlay:         c.Overlay,
 		secretGen:       sec.SecretGen,
 		hasCredSecret:   sec.HasCredSecret,
 		credSecret:      sec.CredSecret,
 		hasPseudoSecret: sec.HasPseudoSecret,
 		pseudoSecret:    sec.PseudoSecret,
 	}
-	if entry := c.cachedBC.Load(); entry.matches(key, c.ProbeSink, nowUnixSec) {
+	if entry := c.cachedBC.Load(); entry.matches(key, c.Overlay, c.ProbeSink, nowUnixSec) {
 		return entry, nil
 	}
 	c.buildMu.Lock()
 	defer c.buildMu.Unlock()
-	if entry := c.cachedBC.Load(); entry.matches(key, c.ProbeSink, nowUnixSec) {
+	if entry := c.cachedBC.Load(); entry.matches(key, c.Overlay, c.ProbeSink, nowUnixSec) {
 		return entry, nil
 	}
+	chains := cloneOverlayChains(c.Overlay)
 	vin, err := c.viewInput(st, bundle.VariantLogical)
 	if err != nil {
 		return nil, err
@@ -116,6 +146,7 @@ func (c *DefaultCompiler) bundleCompiler(st *compile.State, sec SecretsSnapshot,
 	}
 	entry := &cachedBundleCompiler{
 		key:          key,
+		chains:       chains,
 		probeSink:    vin.ProbeSink,
 		hasTimerPlan: hasTimerPlan(st),
 		nowUnixSec:   nowUnixSec,
