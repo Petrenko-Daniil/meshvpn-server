@@ -56,6 +56,7 @@ type Config struct {
 	PollJitter   time.Duration
 	OverlayAddr  *netip.Addr
 	ProbeSink    config.ProbeSinkConfig
+	StateDir     string
 	Engine       corenode.ServerEngine
 	Compiler     Compiler
 	Clock        env.Clock
@@ -71,6 +72,8 @@ type Daemon struct {
 	probeSrv *probesink.Server
 
 	mu             gosync.Mutex
+	stateMu        gosync.Mutex
+	lastSavedSeq   uint64
 	closed         bool
 	local          *bundle.Local
 	knownOpsDigest []byte
@@ -166,6 +169,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 			_ = d.probeSrv.Close()
 		}
 	}()
+
+	if err := d.restoreState(ctx); err != nil {
+		d.log.Warn("failed to restore persisted node state", "err", err)
+	}
 
 	if err := d.SyncOnce(ctx); err != nil {
 		d.log.Warn("initial node sync failed", "err", err)
@@ -341,15 +348,21 @@ func (d *Daemon) processBundle(ctx context.Context, resp *sync.GetBundleResponse
 	}
 
 	d.mu.Lock()
-	d.local = &bundle.Local{
+	local := &bundle.Local{
 		Seq:        ver.Bundle.Seq,
 		BundleHash: ver.BundleHash,
 		Chain:      append([]bundle.Hash(nil), ver.ChainPath...),
 	}
+	d.local = local
 	d.knownOpsDigest = bytes.Clone(resp.OpsDigest)
+	knownOpCount := d.knownOpCount
 	d.lastVerified = ver
 	d.nextChangeUnix = computeNextChangeUnix(ver.Bundle.NodeSlots, res.NextChangeUnix, nowSec)
 	d.mu.Unlock()
+
+	if err := d.saveState(resp.Bundle, local, resp.OpsDigest, knownOpCount); err != nil {
+		d.log.Warn("failed to persist node state", "err", err)
+	}
 	return nil
 }
 

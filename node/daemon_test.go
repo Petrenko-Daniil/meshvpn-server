@@ -6,13 +6,17 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"strings"
+	gosync "sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -951,5 +955,652 @@ func TestDefaultCompilerOfflineGraceExpiry(t *testing.T) {
 	}
 	if got := len(me.applied[1].Inbounds[0].Users[0].Creds); got != 1 {
 		t.Fatalf("creds after grace expiry = %d, want 1", got)
+	}
+}
+
+type nodePersistenceFixture struct {
+	clk       *testClock
+	netID     chain.Hash
+	nodeID    [32]byte
+	nodeSign  crypto.PrivateKey
+	nodeBoxSK crypto.BoxPrivateKey
+	authID    [32]byte
+	authSign  crypto.PrivateKey
+	authPub   crypto.PublicKey
+	admin     crypto.PrivateKey
+	admKID    chain.KeyID
+	head      chain.Hash
+	st        *sync.MemStore
+	authSrv   *authority.Server
+	userID    []byte
+	pseudoSec []byte
+
+	opSeq  uint64
+	prevOp []byte
+}
+
+func newNodePersistenceFixture(t *testing.T, seedBase byte) *nodePersistenceFixture {
+	t.Helper()
+	clk := &testClock{}
+	root := makeSeedKey(t, seedBase)
+	issuer := makeSeedKey(t, seedBase+1)
+	admin := makeSeedKey(t, seedBase+2)
+	authSign := makeSeedKey(t, seedBase+3)
+	nodeSign := makeSeedKey(t, seedBase+4)
+	var boxSK crypto.BoxPrivateKey
+	copy(boxSK[:], bytes.Repeat([]byte{seedBase + 5}, 32))
+	boxPK := boxSK.Public()
+
+	nodePub := nodeSign.Public()
+	nodeIDBytes, _ := creds.NodeID(nodePub[:])
+	var nodeID [32]byte
+	copy(nodeID[:], nodeIDBytes)
+
+	authPub := authSign.Public()
+	authIDBytes, _ := creds.NodeID(authPub[:])
+	var authID [32]byte
+	copy(authID[:], authIDBytes)
+
+	mkDef := func(k crypto.PrivateKey, role uint8, weight uint16, scopes ...string) *chain.KeyDef {
+		pub := k.Public()
+		return &chain.KeyDef{Type: chain.KeyTypeEd25519, Public: pub[:], Role: role, Weight: weight, Scopes: scopes}
+	}
+	gen := &chain.AUM{Version: 1, Kind: chain.KindGenesis, Key: mkDef(root, chain.RoleRoot, 100, chain.ScopeChain), Params: &chain.Params{NetworkName: "persist", ChainThreshold: 100}, Created: 1000}
+	_ = gen.Sign(root)
+	genRaw, _ := gen.Encode()
+	netID, _ := gen.Hash()
+
+	addIss := &chain.AUM{Version: 1, Kind: chain.KindAddKey, Prev: netID[:], Key: mkDef(issuer, chain.RoleService, 0, "awg:lease", "bundle:issue"), Created: 1001}
+	_ = addIss.Sign(root)
+	addIssRaw, _ := addIss.Encode()
+	h1, _ := addIss.Hash()
+
+	addAdm := &chain.AUM{Version: 1, Kind: chain.KindAddKey, Prev: h1[:], Key: mkDef(admin, chain.RoleAdmin, 10, "nodes:write", "users:write"), Created: 1002}
+	_ = addAdm.Sign(root)
+	addAdmRaw, _ := addAdm.Encode()
+	head, _ := addAdm.Hash()
+
+	st := sync.NewMemStore()
+	_, _, _ = st.AddAUM(genRaw)
+	_, _, _ = st.AddAUM(addIssRaw)
+	_, _, _ = st.AddAUM(addAdmRaw)
+
+	admPub := admin.Public()
+	admKID := chain.KeyIDOf(chain.KeyTypeEd25519, admPub[:])
+
+	master := bytes.Repeat([]byte{seedBase + 6}, 32)
+	credSec, _ := creds.CredSecret(master, netID[:], 1)
+	pseudoSec, _ := creds.PseudoSecret(master, netID[:])
+	var sec authority.SecretsSnapshot
+	sec.SecretGen = 1
+	sec.HasCredSecret = true
+	sec.HasPseudoSecret = true
+	copy(sec.CredSecret[:], credSec)
+	copy(sec.PseudoSecret[:], pseudoSec)
+
+	f := &nodePersistenceFixture{
+		clk:       clk,
+		netID:     netID,
+		nodeID:    nodeID,
+		nodeSign:  nodeSign,
+		nodeBoxSK: boxSK,
+		authID:    authID,
+		authSign:  authSign,
+		authPub:   authPub,
+		admin:     admin,
+		admKID:    admKID,
+		head:      head,
+		st:        st,
+		userID:    bytes.Repeat([]byte{seedBase + 7}, 16),
+		pseudoSec: pseudoSec,
+	}
+	var devBoxPK crypto.BoxPublicKey
+	copy(devBoxPK[:], bytes.Repeat([]byte{seedBase + 8}, 32))
+	f.addOp(t, oplog.EntityNode, nodeID[:], oplog.ActionPut, map[uint64]any{
+		oplog.NodeSignKey: nodePub[:],
+		oplog.NodeBoxKey:  boxPK[:],
+	})
+	f.addOp(t, oplog.EntityUser, f.userID, oplog.ActionPut, map[uint64]any{
+		oplog.UserStatus:  uint64(1),
+		oplog.UserCredGen: uint64(0),
+	})
+	f.addOp(t, oplog.EntityDevice, []byte("dev-persist-0"), oplog.ActionPut, map[uint64]any{
+		oplog.DeviceUser:    f.userID,
+		oplog.DeviceBoxKey:  devBoxPK[:],
+		oplog.DeviceKind:    uint64(3),
+		oplog.DeviceSlot:    uint64(0),
+		oplog.DeviceSlotGen: uint64(0),
+	})
+
+	authSrv, err := authority.NewServer(authority.ServerConfig{
+		NetworkID:   netID,
+		AuthorityID: authID,
+		SignKey:     authSign,
+		IssuerKey:   issuer,
+		ListenAddr:  "127.0.0.1:0",
+		Store:       st,
+		Clock:       clk,
+		Rand:        testRand{},
+		Secrets:     sec,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := authSrv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = authSrv.Close() })
+	f.authSrv = authSrv
+	return f
+}
+
+func (f *nodePersistenceFixture) addOp(t *testing.T, entType uint8, entID []byte, action uint8, fields map[uint64]any) {
+	t.Helper()
+	f.opSeq++
+	var encoded map[uint64]cbor.RawMessage
+	if fields != nil {
+		encoded = make(map[uint64]cbor.RawMessage, len(fields))
+		for k, v := range fields {
+			b, err := cbor.Marshal(v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			encoded[k] = b
+		}
+	}
+	op := &oplog.Op{
+		Version: 1, Network: f.netID[:], Author: oplog.SignerID{Key: f.admKID[:], Incarnation: 1}, Seq: f.opSeq,
+		PrevByAuthor: f.prevOp,
+		TrustHead:    f.head[:], Time: hlc.New(f.clk.Now()+int64(f.opSeq), 0).Uint64(), //nolint:gosec // small test seq
+		Body: oplog.OpBody{Entity: oplog.EntityRef{Type: entType, ID: entID}, Action: action, Fields: encoded},
+	}
+	if err := op.Sign(f.admin); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := op.Encode()
+	h, _ := op.Hash()
+	f.prevOp = h[:]
+	res, err := f.st.IngestOp(f.netID, raw)
+	if err != nil || res.RejectReason != "" {
+		t.Fatalf("IngestOp: res=%+v err=%v", res, err)
+	}
+}
+
+func (f *nodePersistenceFixture) stubCompiler() *srvnode.StubCompiler {
+	return &srvnode.StubCompiler{
+		Inbounds: []srvnode.InboundTemplate{{
+			Tag:        "hy2",
+			Transport:  corenode.Hysteria2,
+			ListenAddr: netip.MustParseAddr("127.0.0.1"),
+			ListenPort: 3443,
+			Params:     corenode.TransportParams{Hysteria2: &corenode.Hysteria2Params{Cert: "hy2/tls"}},
+		}},
+	}
+}
+
+func (f *nodePersistenceFixture) newDaemon(t *testing.T, stateDir, authURL string, eng corenode.ServerEngine, logger *slog.Logger) *srvnode.Daemon {
+	t.Helper()
+	nd, err := srvnode.NewDaemon(srvnode.Config{
+		NetworkID:    f.netID,
+		NodeID:       f.nodeID,
+		SignKey:      f.nodeSign,
+		BoxKey:       f.nodeBoxSK,
+		Authorities:  []config.AuthorityPeer{{URL: authURL, SignKey: hex.EncodeToString(f.authPub[:])}},
+		PollInterval: time.Hour,
+		StateDir:     stateDir,
+		Engine:       eng,
+		Compiler:     f.stubCompiler(),
+		Clock:        f.clk,
+		Rand:         testRand{},
+		Logger:       logger,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return nd
+}
+
+type syncBuffer struct {
+	mu  gosync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type syncMockEngine struct {
+	mu      gosync.Mutex
+	applied []corenode.DesiredNode
+	notify  chan corenode.DesiredNode
+}
+
+func newSyncMockEngine() *syncMockEngine {
+	return &syncMockEngine{notify: make(chan corenode.DesiredNode, 8)}
+}
+
+func (m *syncMockEngine) Apply(_ context.Context, d corenode.DesiredNode) error {
+	cp := d.Clone()
+	m.mu.Lock()
+	m.applied = append(m.applied, cp)
+	m.mu.Unlock()
+	select {
+	case m.notify <- cp:
+	default:
+	}
+	return nil
+}
+func (m *syncMockEngine) KillSessions(context.Context, string) (int, error) { return 0, nil }
+func (m *syncMockEngine) Sessions(context.Context) ([]corenode.SessionInfo, error) {
+	return nil, nil
+}
+func (m *syncMockEngine) Close() error { return nil }
+
+func (m *syncMockEngine) count() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.applied)
+}
+
+func (m *syncMockEngine) waitApplied(t *testing.T, timeout time.Duration) corenode.DesiredNode {
+	t.Helper()
+	select {
+	case d := <-m.notify:
+		return d
+	case <-time.After(timeout):
+		t.Fatal("timed out waiting for Engine.Apply")
+		return corenode.DesiredNode{}
+	}
+}
+
+func TestNodePersistsStateAndStartsOffline(t *testing.T) {
+	t.Parallel()
+	f := newNodePersistenceFixture(t, 0x50)
+	stateDir := filepath.Join(t.TempDir(), "node-state")
+	stateFile := filepath.Join(stateDir, "state.json")
+
+	// First run fetches and persists the verified bundle and d.local.
+	eng1 := newSyncMockEngine()
+	nd1 := f.newDaemon(t, stateDir, "https://"+f.authSrv.Addr(), eng1, nil)
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan error, 1)
+	go func() { done1 <- nd1.Run(ctx1) }()
+	first := eng1.waitApplied(t, 5*time.Second)
+	cancel1()
+	if err := <-done1; err != nil {
+		t.Fatalf("nd1.Run: %v", err)
+	}
+	_ = nd1.Close()
+
+	if len(first.Inbounds) != 1 || len(first.Inbounds[0].Users) != 1 {
+		t.Fatalf("nd1 applied unexpected state: %+v", first)
+	}
+	wantUID, _ := creds.UID(f.pseudoSec, f.nodeID[:], f.userID)
+	wantKey := hex.EncodeToString(wantUID) + ":0"
+	if first.Inbounds[0].Users[0].Key != wantKey {
+		t.Fatalf("nd1 user key = %q, want %q", first.Inbounds[0].Users[0].Key, wantKey)
+	}
+
+	// File must be written atomically with mode 0600 and no leftover temp files.
+	info, err := os.Stat(stateFile)
+	if err != nil {
+		t.Fatalf("stat state.json: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("state.json mode = %04o, want 0600", perm)
+	}
+	entries, err := os.ReadDir(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "state.json" {
+		t.Fatalf("unexpected files in state dir: %v", entries)
+	}
+
+	// State file must not store decrypted K_N keys separately.
+	rawState, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(rawState, &fields); err != nil {
+		t.Fatalf("unmarshal state.json: %v", err)
+	}
+	if _, ok := fields["node_keys"]; ok {
+		t.Fatal("state.json must not persist decrypted node_keys")
+	}
+
+	// Stop authority completely and restart node offline.
+	_ = f.authSrv.Close()
+
+	eng2 := newSyncMockEngine()
+	nd2 := f.newDaemon(t, stateDir, "https://127.0.0.1:1", eng2, nil)
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan error, 1)
+	go func() { done2 <- nd2.Run(ctx2) }()
+	restored := eng2.waitApplied(t, 5*time.Second)
+	cancel2()
+	if err := <-done2; err != nil {
+		t.Fatalf("nd2.Run: %v", err)
+	}
+	_ = nd2.Close()
+
+	if len(restored.Inbounds) != 1 || len(restored.Inbounds[0].Users) != 1 {
+		t.Fatalf("offline restart applied unexpected state: %+v", restored)
+	}
+	if restored.Inbounds[0].Users[0].Key != wantKey {
+		t.Fatalf("offline restart user key = %q, want %q", restored.Inbounds[0].Users[0].Key, wantKey)
+	}
+
+	// Past NotAfter (BundleTTL = 24h), an already-persisted bundle must still start offline.
+	f.clk.offset.Store((25 * time.Hour).Milliseconds())
+	var logBuf syncBuffer
+	eng3 := newSyncMockEngine()
+	nd3 := f.newDaemon(t, stateDir, "https://127.0.0.1:1", eng3, slog.New(slog.NewTextHandler(&logBuf, nil)))
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	done3 := make(chan error, 1)
+	go func() { done3 <- nd3.Run(ctx3) }()
+	restoredExpired := eng3.waitApplied(t, 5*time.Second)
+	cancel3()
+	if err := <-done3; err != nil {
+		t.Fatalf("nd3.Run: %v", err)
+	}
+	_ = nd3.Close()
+
+	if len(restoredExpired.Inbounds) != 1 || len(restoredExpired.Inbounds[0].Users) != 1 {
+		t.Fatalf("expired offline restart applied unexpected state: %+v", restoredExpired)
+	}
+	if restoredExpired.Inbounds[0].Users[0].Key != wantKey {
+		t.Fatalf("expired offline restart user key = %q, want %q", restoredExpired.Inbounds[0].Users[0].Key, wantKey)
+	}
+	if !strings.Contains(logBuf.String(), "not_after") {
+		t.Fatalf("expected warning about expired persisted bundle, got logs: %s", logBuf.String())
+	}
+}
+
+func TestNodeAntiRollbackAcrossRestart(t *testing.T) {
+	t.Parallel()
+	f := newNodePersistenceFixture(t, 0x60)
+	stateDir := filepath.Join(t.TempDir(), "node-state")
+	stateFile := filepath.Join(stateDir, "state.json")
+
+	// Capture the signed Seq=1 GetBundleResponse from the real authority.
+	var capturedSeq1 atomic.Value
+	var lastKnownSeq atomic.Uint64
+	replayed := make(chan struct{}, 4)
+
+	authCert, err := keys.Ed25519LeafCert(f.authSign, rand.Reader, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replayMode atomic.Bool
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{authCert},
+		ClientAuth:   tls.RequestClientCert,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reqBody, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if gbr, err := sync.DecodeGetBundleRequest(reqBody); err == nil {
+				lastKnownSeq.Store(gbr.KnownSeq)
+			}
+			if replayMode.Load() {
+				respBody := capturedSeq1.Load().([]byte)
+				w.Header().Set("Content-Type", "application/cbor")
+				_, _ = w.Write(respBody)
+				select {
+				case replayed <- struct{}{}:
+				default:
+				}
+				return
+			}
+			// Forward to real authority using node mTLS cert.
+			nodeCert, err := keys.Ed25519LeafCert(f.nodeSign, rand.Reader, time.Now())
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			fwdClient := &http.Client{
+				Transport: &http.Transport{
+					TLSClientConfig: &tls.Config{
+						MinVersion:         tls.VersionTLS13,
+						Certificates:       []tls.Certificate{nodeCert},
+						InsecureSkipVerify: true, //nolint:gosec // loopback test
+					},
+				},
+			}
+			defer fwdClient.CloseIdleConnections()
+			resp, err := fwdClient.Post("https://"+f.authSrv.Addr()+r.URL.Path, "application/cbor", bytes.NewReader(reqBody))
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			defer func() { _ = resp.Body.Close() }()
+			respBody, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode == http.StatusOK && capturedSeq1.Load() == nil {
+				capturedSeq1.Store(bytes.Clone(respBody))
+			}
+			w.Header().Set("Content-Type", "application/cbor")
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(respBody)
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+
+	proxyURL := "https://" + ln.Addr().String()
+
+	// Node #1 fetches Seq=1, then after an oplog update fetches Seq=2.
+	eng1 := newSyncMockEngine()
+	nd1 := f.newDaemon(t, stateDir, proxyURL, eng1, nil)
+	if err := nd1.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce(1): %v", err)
+	}
+	if capturedSeq1.Load() == nil {
+		t.Fatal("did not capture Seq=1 response")
+	}
+
+	// Add a second user+device so Seq=2 has 2 active users.
+	user2 := bytes.Repeat([]byte{0x6f}, 16)
+	var dev2BoxPK crypto.BoxPublicKey
+	copy(dev2BoxPK[:], bytes.Repeat([]byte{0x6e}, 32))
+	f.addOp(t, oplog.EntityUser, user2, oplog.ActionPut, map[uint64]any{
+		oplog.UserStatus:  uint64(1),
+		oplog.UserCredGen: uint64(0),
+	})
+	f.addOp(t, oplog.EntityDevice, []byte("dev-persist-1"), oplog.ActionPut, map[uint64]any{
+		oplog.DeviceUser:    user2,
+		oplog.DeviceBoxKey:  dev2BoxPK[:],
+		oplog.DeviceKind:    uint64(3),
+		oplog.DeviceSlot:    uint64(0),
+		oplog.DeviceSlotGen: uint64(0),
+	})
+	if err := nd1.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce(2): %v", err)
+	}
+	_ = nd1.Close()
+
+	// Confirm persisted Seq is 2.
+	readSeq := func() uint64 {
+		raw, err := os.ReadFile(stateFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var st struct {
+			Seq uint64 `json:"seq"`
+		}
+		if err := json.Unmarshal(raw, &st); err != nil {
+			t.Fatal(err)
+		}
+		return st.Seq
+	}
+	if got := readSeq(); got != 2 {
+		t.Fatalf("persisted seq before restart = %d, want 2", got)
+	}
+
+	// Switch proxy to replay Seq=1 and restart node #2 with the persisted StateDir.
+	replayMode.Store(true)
+	var logBuf syncBuffer
+	eng2 := newSyncMockEngine()
+	nd2 := f.newDaemon(t, stateDir, proxyURL, eng2, slog.New(slog.NewTextHandler(&logBuf, nil)))
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan error, 1)
+	go func() { done2 <- nd2.Run(ctx2) }()
+
+	restored := eng2.waitApplied(t, 5*time.Second)
+	select {
+	case <-replayed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for replay authority hit")
+	}
+	// Give SyncOnce a moment to finish rejecting the replayed bundle and logging.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !strings.Contains(logBuf.String(), bundle.CodeRollback) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel2()
+	if err := <-done2; err != nil {
+		t.Fatalf("nd2.Run: %v", err)
+	}
+	_ = nd2.Close()
+
+	if got := lastKnownSeq.Load(); got != 2 {
+		t.Fatalf("restarted node sent KnownSeq = %d, want 2", got)
+	}
+	if !strings.Contains(logBuf.String(), bundle.CodeRollback) {
+		t.Fatalf("expected rollback rejection log, got: %s", logBuf.String())
+	}
+	if got := len(restored.Inbounds[0].Users); got != 2 {
+		t.Fatalf("restored users = %d, want 2", got)
+	}
+	if got := eng2.count(); got != 1 {
+		t.Fatalf("replayed Seq=1 must not overwrite engine state, apply count = %d, want 1", got)
+	}
+	if got := readSeq(); got != 2 {
+		t.Fatalf("persisted seq after replay attempt = %d, want 2", got)
+	}
+}
+
+func TestNodeCorruptOrMissingStateStartsAndSyncs(t *testing.T) {
+	t.Parallel()
+	f := newNodePersistenceFixture(t, 0x70)
+	wantUID, _ := creds.UID(f.pseudoSec, f.nodeID[:], f.userID)
+	wantKey := hex.EncodeToString(wantUID) + ":0"
+
+	// Build a valid state.json once so tamper cases can mutate it.
+	seedDir := filepath.Join(t.TempDir(), "seed-state")
+	seedEng := newSyncMockEngine()
+	seedND := f.newDaemon(t, seedDir, "https://"+f.authSrv.Addr(), seedEng, nil)
+	if err := seedND.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("seed SyncOnce: %v", err)
+	}
+	_ = seedND.Close()
+	validState, err := os.ReadFile(filepath.Join(seedDir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var tamperedSeq map[string]any
+	if err := json.Unmarshal(validState, &tamperedSeq); err != nil {
+		t.Fatal(err)
+	}
+	tamperedSeq["seq"] = float64(99)
+	tamperedSeqRaw, err := json.Marshal(tamperedSeq)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var tamperedBundle struct {
+		Version        int      `json:"version"`
+		Bundle         []byte   `json:"bundle"`
+		Seq            uint64   `json:"seq"`
+		BundleHash     []byte   `json:"bundle_hash"`
+		Chain          [][]byte `json:"chain"`
+		KnownOpsDigest []byte   `json:"known_ops_digest,omitempty"`
+		KnownOpCount   uint64   `json:"known_op_count,omitempty"`
+	}
+	if err := json.Unmarshal(validState, &tamperedBundle); err != nil {
+		t.Fatal(err)
+	}
+	tamperedBundle.Bundle[len(tamperedBundle.Bundle)/2] ^= 0xff
+	tamperedBundleRaw, err := json.Marshal(tamperedBundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name    string
+		content []byte
+		wantLog string
+	}{
+		{name: "missing"},
+		{name: "corrupt_json", content: []byte("{not-json"), wantLog: "failed to restore persisted node state"},
+		{name: "tampered_seq", content: tamperedSeqRaw, wantLog: "persisted seq 99 does not match"},
+		{name: "tampered_bundle", content: tamperedBundleRaw, wantLog: "failed to restore persisted node state"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := filepath.Join(t.TempDir(), "node-state")
+			stateFile := filepath.Join(stateDir, "state.json")
+			if tc.content != nil {
+				if err := os.MkdirAll(stateDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(stateFile, tc.content, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var logBuf syncBuffer
+			eng := newSyncMockEngine()
+			nd := f.newDaemon(t, stateDir, "https://"+f.authSrv.Addr(), eng, slog.New(slog.NewTextHandler(&logBuf, nil)))
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- nd.Run(ctx) }()
+			applied := eng.waitApplied(t, 5*time.Second)
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatalf("nd.Run: %v", err)
+			}
+			_ = nd.Close()
+
+			if len(applied.Inbounds) != 1 || len(applied.Inbounds[0].Users) != 1 {
+				t.Fatalf("unexpected applied state: %+v", applied)
+			}
+			if applied.Inbounds[0].Users[0].Key != wantKey {
+				t.Fatalf("user key = %q, want %q", applied.Inbounds[0].Users[0].Key, wantKey)
+			}
+			if tc.wantLog != "" && !strings.Contains(logBuf.String(), tc.wantLog) {
+				t.Fatalf("expected log containing %q, got: %s", tc.wantLog, logBuf.String())
+			}
+			info, err := os.Stat(stateFile)
+			if err != nil {
+				t.Fatalf("expected state.json to be written after sync: %v", err)
+			}
+			if perm := info.Mode().Perm(); perm != 0o600 {
+				t.Fatalf("state.json mode = %04o, want 0600", perm)
+			}
+		})
 	}
 }
