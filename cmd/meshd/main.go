@@ -235,7 +235,8 @@ func runDaemonWithOptions(ctx context.Context, cfg *config.Config, stderr io.Wri
 		var authDir string
 		if cfg.DataDir != "" {
 			authDir = filepath.Join(cfg.DataDir, "authority")
-			st, err := storage.Open(filepath.Join(authDir, "state.db"))
+			dbPath := filepath.Join(authDir, "state.db")
+			st, err := storage.Open(dbPath)
 			if err != nil {
 				return err
 			}
@@ -245,7 +246,7 @@ func runDaemonWithOptions(ctx context.Context, cfg *config.Config, stderr io.Wri
 			}
 			ms, err := sync.OpenStorageStore(st)
 			if err != nil {
-				return err
+				return fmt.Errorf("authority: load state from %s (%w); refusing to overwrite — preserve the file and restore from a verified backup", dbPath, err)
 			}
 			store = ms
 		} else {

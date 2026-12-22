@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -19,7 +20,7 @@ import (
 func importLegacyDirStorage(dir string, st *storage.SQLite) error {
 	empty, err := st.IsEmpty()
 	if err != nil {
-		return err
+		return fmt.Errorf("authority: check state store before legacy import from %s: %w", dir, err)
 	}
 	if !empty {
 		return nil
@@ -29,7 +30,7 @@ func importLegacyDirStorage(dir string, st *storage.SQLite) error {
 		return nil
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("authority: read legacy state dir %s: %w", dir, err)
 	}
 	var b env.Batch
 	for _, e := range entries {
@@ -42,7 +43,7 @@ func importLegacyDirStorage(dir string, st *storage.SQLite) error {
 		}
 		val, err := os.ReadFile(filepath.Join(dir, e.Name())) //nolint:gosec // G304: e.Name() is a hex-decoded entry from ReadDir(dir)
 		if err != nil {
-			return err
+			return fmt.Errorf("authority: read legacy state file in %s (fix permissions or restore backup; no data was imported): %w", dir, err)
 		}
 		b.Put(string(rawKey), val)
 	}
@@ -50,10 +51,10 @@ func importLegacyDirStorage(dir string, st *storage.SQLite) error {
 		return nil
 	}
 	if err := st.Apply(&b); err != nil {
-		return err
+		return fmt.Errorf("authority: legacy state import from %s failed and was rolled back (legacy files preserved): %w", dir, err)
 	}
 	if err := st.Sync(); err != nil {
-		return err
+		return fmt.Errorf("authority: sync after legacy state import from %s failed: %w", dir, err)
 	}
 	slog.Info("authority: imported legacy state files", "count", b.Len(), "dir", dir)
 	return nil

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"meshvpn.local/core/env"
@@ -61,15 +62,87 @@ func Open(path string) (*SQLite, error) {
 	// statement, including each Apply transaction, serialized.
 	db.SetMaxOpenConns(1)
 
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v BLOB NOT NULL)`); err != nil {
+	if err := checkIntegrity(db, path); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("storage: create table: %w", err)
+		return nil, err
+	}
+	if err := ensureKVTable(db, path); err != nil {
+		_ = db.Close()
+		return nil, err
 	}
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("storage: open %s: %w", path, err)
 	}
 	return &SQLite{db: db}, nil
+}
+
+func checkIntegrity(db *sql.DB, path string) error {
+	rows, err := db.Query(`PRAGMA integrity_check(5)`)
+	if err != nil {
+		return fmt.Errorf("storage: %s is corrupt or unreadable (%w); refusing to overwrite — preserve the file and restore from a verified backup", path, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var problems []string
+	for rows.Next() {
+		var msg string
+		if err := rows.Scan(&msg); err != nil {
+			return fmt.Errorf("storage: %s integrity check scan failed (%w); refusing to overwrite — preserve the file and restore from a verified backup", path, err)
+		}
+		if msg != "ok" {
+			problems = append(problems, msg)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("storage: %s is corrupt or unreadable (%w); refusing to overwrite — preserve the file and restore from a verified backup", path, err)
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("storage: %s failed SQLite integrity check (%s); refusing to overwrite — preserve the file and restore from a verified backup", path, strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+func ensureKVTable(db *sql.DB, path string) error {
+	rows, err := db.Query(`PRAGMA table_info(kv)`)
+	if err != nil {
+		return fmt.Errorf("storage: inspect schema of %s (%w); refusing to overwrite — preserve the file and restore from a verified backup", path, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	type col struct {
+		name string
+		typ  string
+		pk   int
+	}
+	var cols []col
+	for rows.Next() {
+		var (
+			cid     int
+			c       col
+			notNull int
+			dflt    sql.NullString
+		)
+		if err := rows.Scan(&cid, &c.name, &c.typ, &notNull, &dflt, &c.pk); err != nil {
+			return fmt.Errorf("storage: inspect schema of %s (%w); refusing to overwrite — preserve the file and restore from a verified backup", path, err)
+		}
+		cols = append(cols, c)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("storage: inspect schema of %s (%w); refusing to overwrite — preserve the file and restore from a verified backup", path, err)
+	}
+	if len(cols) == 0 {
+		if _, err := db.Exec(`CREATE TABLE kv (k TEXT PRIMARY KEY, v BLOB NOT NULL)`); err != nil {
+			return fmt.Errorf("storage: initialize %s (%w); refusing to overwrite — preserve the file and restore from a verified backup", path, err)
+		}
+		return nil
+	}
+	if len(cols) != 2 ||
+		cols[0].name != "k" || !strings.EqualFold(cols[0].typ, "TEXT") || cols[0].pk != 1 ||
+		cols[1].name != "v" || !strings.EqualFold(cols[1].typ, "BLOB") || cols[1].pk != 0 {
+		return fmt.Errorf("storage: %s has incompatible kv table schema (found %d columns); refusing to modify — verify the database version or restore from a verified backup", path, len(cols))
+	}
+	return nil
 }
 
 // Close releases the database. The store must not be used afterwards.

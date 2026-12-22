@@ -1,9 +1,12 @@
 package storage
 
 import (
+	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"meshvpn.local/core/env"
@@ -180,5 +183,150 @@ func TestOpenStorageStoreIntegration(t *testing.T) {
 	defer func() { _ = r.Close() }()
 	if _, err := sync.OpenStorageStore(r); err != nil {
 		t.Fatalf("OpenStorageStore after reopen: %v", err)
+	}
+}
+
+func TestOpenRejectsGarbageFileWithoutReplacing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	orig := []byte("not a sqlite database file\x00\x01\x02\x03")
+	if err := os.WriteFile(path, orig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path)
+	if err == nil {
+		_ = s.Close()
+		t.Fatal("Open succeeded on garbage file")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, path) {
+		t.Errorf("error %q does not include database path %q", msg, path)
+	}
+	if !strings.Contains(strings.ToLower(msg), "restore") && !strings.Contains(strings.ToLower(msg), "backup") {
+		t.Errorf("error %q is not actionable (expected backup/restore guidance)", msg)
+	}
+	got, err := os.ReadFile(path) //nolint:gosec // test temp file
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, orig) {
+		t.Fatalf("corrupt file was modified: len %d -> %d", len(orig), len(got))
+	}
+}
+
+func TestOpenRejectsTruncatedDBWithoutReplacing(t *testing.T) {
+	s, path := openTemp(t)
+	s.Put("aum/1", bytes.Repeat([]byte("A"), 4096))
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	full, err := os.ReadFile(path) //nolint:gosec // test temp file
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(full) <= 512 {
+		t.Fatalf("expected db > 512 bytes, got %d", len(full))
+	}
+	truncated := full[:512]
+	if err := os.WriteFile(path, truncated, 0o600); err != nil { //nolint:gosec // test temp file
+		t.Fatal(err)
+	}
+
+	r, err := Open(path)
+	if err == nil {
+		_ = r.Close()
+		t.Fatal("Open succeeded on truncated database")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, path) {
+		t.Errorf("error %q does not include database path %q", msg, path)
+	}
+	got, err := os.ReadFile(path) //nolint:gosec // test temp file
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, truncated) {
+		t.Fatalf("truncated file was modified: len %d -> %d", len(truncated), len(got))
+	}
+}
+
+func TestOpenRejectsCorruptDataPage(t *testing.T) {
+	s, path := openTemp(t)
+	for i := range 200 {
+		s.Put(fmt.Sprintf("aum/%04d", i), bytes.Repeat([]byte{byte(i)}, 1024))
+	}
+	if _, err := s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path) //nolint:gosec // test temp file
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pageSize int
+	pageSize = int(raw[16])<<8 | int(raw[17])
+	if pageSize == 1 {
+		pageSize = 65536
+	}
+	if len(raw) < pageSize*4 {
+		t.Fatalf("expected at least 4 pages, got %d bytes (pageSize=%d)", len(raw), pageSize)
+	}
+	// Corrupt bytes well inside a later data page while leaving the header
+	// and sqlite_master (page 1) intact.
+	corrupted := bytes.Clone(raw)
+	for i := pageSize * 3; i < pageSize*4; i++ {
+		corrupted[i] ^= 0xFF
+	}
+	if err := os.WriteFile(path, corrupted, 0o600); err != nil { //nolint:gosec // test temp file
+		t.Fatal(err)
+	}
+
+	r, err := Open(path)
+	if err == nil {
+		keys := r.Keys("aum/")
+		_ = r.Close()
+		t.Fatalf("Open succeeded on database with corrupt data page (Keys returned %d entries)", len(keys))
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, path) {
+		t.Errorf("error %q does not include database path %q", msg, path)
+	}
+	if !strings.Contains(strings.ToLower(msg), "corrupt") && !strings.Contains(strings.ToLower(msg), "integrity") {
+		t.Errorf("error %q does not explain corruption", msg)
+	}
+	got, err := os.ReadFile(path) //nolint:gosec // test temp file
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, corrupted) {
+		t.Fatalf("corrupt database file was modified on failed Open")
+	}
+}
+
+func TestOpenRejectsIncompatibleKVSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wrong-schema.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`DROP TABLE kv; CREATE TABLE kv (id INTEGER PRIMARY KEY, payload TEXT); INSERT INTO kv VALUES (1, 'keep-me');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := Open(path)
+	if err == nil {
+		_ = r.Close()
+		t.Fatal("Open succeeded on incompatible kv schema")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, path) {
+		t.Errorf("error %q does not include database path %q", msg, path)
+	}
+	if !strings.Contains(strings.ToLower(msg), "schema") {
+		t.Errorf("error %q does not mention schema mismatch", msg)
 	}
 }
