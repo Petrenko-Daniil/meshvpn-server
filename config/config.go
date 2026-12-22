@@ -597,6 +597,9 @@ func (p *ProbeSinkConfig) validate(overlayAddr string) error {
 }
 
 func (p *AuthorityPeer) validate() error {
+	if p.NodeID == "" && p.SignKey == "" {
+		return errors.New("authority peer must pin node_id or sign_key")
+	}
 	if p.NodeID != "" {
 		if _, err := parseHash32(p.NodeID); err != nil {
 			return fmt.Errorf("node_id: %w", err)

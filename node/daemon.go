@@ -546,7 +546,8 @@ func verifyAuthorityConn(cs tls.ConnectionState, peer config.AuthorityPeer) erro
 		}
 		return nil
 	}
-	return nil
+	// Fail closed: an unpinned authority must never be accepted.
+	return errors.New("node: authority is not pinned (node_id or sign_key required)")
 }
 
 // Close zeroizes held node keys, stops the probe sink, and closes the engine.

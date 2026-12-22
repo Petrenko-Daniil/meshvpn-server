@@ -19,12 +19,12 @@ func validDualConfigJSON() string {
 		"key_dir": "/tmp/meshd-keys",
 		"authority": {
 			"listen_addr": "127.0.0.1:8443",
-			"peers": [{"url": "https://127.0.0.1:8444"}]
+			"peers": [{"node_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "url": "https://127.0.0.1:8444"}]
 		},
 		"node": {
 			"is_entry": true,
 			"overlay_addr": "10.250.0.1",
-			"authorities": [{"url": "https://127.0.0.1:8443"}],
+			"authorities": [{"node_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "url": "https://127.0.0.1:8443"}],
 			"allow_private_egress": true,
 			"local_addrs": ["198.51.100.7", "2001:db8::7"],
 			"probe_sink": {
@@ -73,7 +73,11 @@ func TestConfigValidationRejectsInvalid(t *testing.T) {
 		},
 		{
 			name: "duplicate role",
-			json: `{"roles": ["node", "node"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "node": {"authorities": [{"url": "https://127.0.0.1:8443"}]}}`,
+			json: `{"roles": ["node", "node"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "node": {"authorities": [{"node_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "url": "https://127.0.0.1:8443"}]}}`,
+		},
+		{
+			name: "unpinned authority",
+			json: `{"roles": ["node"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "node": {"authorities": [{"url": "https://127.0.0.1:8443"}]}}`,
 		},
 		{
 			name: "bad network_id",
@@ -101,11 +105,11 @@ func TestConfigValidationRejectsInvalid(t *testing.T) {
 		},
 		{
 			name: "entry authority bound to public address",
-			json: `{"roles": ["authority", "node"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "authority": {"listen_addr": "192.0.2.10:8443"}, "node": {"is_entry": true, "overlay_addr": "10.250.0.1", "authorities": [{"url": "https://127.0.0.1:8443"}]}}`,
+			json: `{"roles": ["authority", "node"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "authority": {"listen_addr": "192.0.2.10:8443"}, "node": {"is_entry": true, "overlay_addr": "10.250.0.1", "authorities": [{"node_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "url": "https://127.0.0.1:8443"}]}}`,
 		},
 		{
 			name: "entry authority with public_sub_listen_addr",
-			json: `{"roles": ["authority", "node"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "authority": {"listen_addr": "127.0.0.1:8443", "public_sub_listen_addr": "192.0.2.10:8444"}, "node": {"is_entry": true, "authorities": [{"url": "https://127.0.0.1:8443"}]}}`,
+			json: `{"roles": ["authority", "node"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "authority": {"listen_addr": "127.0.0.1:8443", "public_sub_listen_addr": "192.0.2.10:8444"}, "node": {"is_entry": true, "authorities": [{"node_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "url": "https://127.0.0.1:8443"}]}}`,
 		},
 		{
 			name: "node non-https authority url",
@@ -117,23 +121,23 @@ func TestConfigValidationRejectsInvalid(t *testing.T) {
 		},
 		{
 			name: "probe sink public addr",
-			json: `{"roles": ["node"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "node": {"authorities": [{"url": "https://127.0.0.1:8443"}], "probe_sink": {"enabled": true, "listen_addr": "192.0.2.1:18480"}}}`,
+			json: `{"roles": ["node"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "node": {"authorities": [{"node_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "url": "https://127.0.0.1:8443"}], "probe_sink": {"enabled": true, "listen_addr": "192.0.2.1:18480"}}}`,
 		},
 		{
 			name: "probe sink unknown path",
-			json: `{"roles": ["node"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "node": {"authorities": [{"url": "https://127.0.0.1:8443"}], "probe_sink": {"enabled": true, "port": 18480, "paths": ["/admin"]}}}`,
+			json: `{"roles": ["node"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "node": {"authorities": [{"node_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "url": "https://127.0.0.1:8443"}], "probe_sink": {"enabled": true, "port": 18480, "paths": ["/admin"]}}}`,
 		},
 		{
 			name: "disabled probe sink with settings",
-			json: `{"roles": ["node"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "node": {"authorities": [{"url": "https://127.0.0.1:8443"}], "probe_sink": {"enabled": false, "port": 18480}}}`,
+			json: `{"roles": ["node"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "node": {"authorities": [{"node_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "url": "https://127.0.0.1:8443"}], "probe_sink": {"enabled": false, "port": 18480}}}`,
 		},
 		{
 			name: "invalid local addr",
-			json: `{"roles": ["node"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "node": {"authorities": [{"url": "https://127.0.0.1:8443"}], "local_addrs": ["198.51.100.300"]}}`,
+			json: `{"roles": ["node"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "node": {"authorities": [{"node_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "url": "https://127.0.0.1:8443"}], "local_addrs": ["198.51.100.300"]}}`,
 		},
 		{
 			name: "poll jitter exceeds interval",
-			json: `{"roles": ["node"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "node": {"authorities": [{"url": "https://127.0.0.1:8443"}], "poll_interval": "5s", "poll_jitter": "10s"}}`,
+			json: `{"roles": ["node"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "node": {"authorities": [{"node_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "url": "https://127.0.0.1:8443"}], "poll_interval": "5s", "poll_jitter": "10s"}}`,
 		},
 		{
 			name: "missing network_id and network_id_file",

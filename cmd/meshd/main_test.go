@@ -87,6 +87,12 @@ func TestRunDualRoleLoopback(t *testing.T) {
 	if _, err := keys.InitKeys(dir, keys.InitOptions{WithAuthority: true, Rand: realRand{}}); err != nil {
 		t.Fatal(err)
 	}
+	ks, err := keys.LoadKeys(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authSignPub := ks.SignKey.Public()
+	ks.Close()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -105,7 +111,7 @@ func TestRunDualRoleLoopback(t *testing.T) {
 		},
 		"node": {
 			"is_entry": true,
-			"authorities": [{"url": "https://` + addr + `"}],
+			"authorities": [{"sign_key": "` + hex.EncodeToString(authSignPub[:]) + `", "url": "https://` + addr + `"}],
 			"poll_interval": "50ms",
 			"poll_jitter": "0s",
 			"log_level": "error"
@@ -130,6 +136,12 @@ func TestRunPendingNetworkIDFileAndSecretsFile(t *testing.T) {
 	if _, err := keys.InitKeys(keyDir, keys.InitOptions{WithAuthority: true, Rand: realRand{}}); err != nil {
 		t.Fatal(err)
 	}
+	ks, err := keys.LoadKeys(keyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authSignPub := ks.SignKey.Public()
+	ks.Close()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -164,7 +176,7 @@ func TestRunPendingNetworkIDFileAndSecretsFile(t *testing.T) {
 		},
 		"node": {
 			"is_entry": true,
-			"authorities": [{"url": "https://` + addr + `"}],
+			"authorities": [{"sign_key": "` + hex.EncodeToString(authSignPub[:]) + `", "url": "https://` + addr + `"}],
 			"poll_interval": "50ms",
 			"poll_jitter": "0s",
 			"log_level": "error"
