@@ -43,8 +43,12 @@ type DefaultCompiler struct {
 type bundleCompilerKey struct {
 	state           *compile.State
 	secretGen       uint64
+	gRotatedAtUnix  uint64
+	gGraceSec       uint64
 	hasCredSecret   bool
 	credSecret      [32]byte
+	prevCredActive  bool
+	prevCredSecret  [32]byte
 	hasPseudoSecret bool
 	pseudoSecret    [32]byte
 }
@@ -119,11 +123,21 @@ func hasTimerPlan(st *compile.State) bool {
 }
 
 func (c *DefaultCompiler) bundleCompiler(st *compile.State, sec SecretsSnapshot, nowMs, nowUnixSec int64) (*cachedBundleCompiler, error) {
+	prevCredActive := sec.HasCredSecret && isPrevCredSecretActive(sec, nowMs)
+	var prevCred [32]byte
+	if prevCredActive {
+		prevCred = *sec.PrevCredSecret
+		sec.PrevCredSecret = &prevCred
+	}
 	key := bundleCompilerKey{
 		state:           st,
 		secretGen:       sec.SecretGen,
+		gRotatedAtUnix:  sec.GRotatedAtUnix,
+		gGraceSec:       sec.GGraceSec,
 		hasCredSecret:   sec.HasCredSecret,
 		credSecret:      sec.CredSecret,
+		prevCredActive:  prevCredActive,
+		prevCredSecret:  prevCred,
 		hasPseudoSecret: sec.HasPseudoSecret,
 		pseudoSecret:    sec.PseudoSecret,
 	}

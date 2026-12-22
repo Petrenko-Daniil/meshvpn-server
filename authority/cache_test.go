@@ -1777,3 +1777,132 @@ func TestNodeCandidateOpsIncrementalAndMatchesFilter(t *testing.T) {
 		t.Fatalf("concurrent node serveGetBundle: %v", err)
 	}
 }
+
+func TestDefaultCompilerBundleCompilerGraceExpiry(t *testing.T) {
+	t.Parallel()
+	fx := newScaledFixture(t, 2)
+	baseSec := fx.clk.Now() / 1000
+	fx.clk.Set(baseSec * 1000)
+
+	compiler := &DefaultCompiler{Rand: realRand{}}
+	fx.srv.cfg.Compiler = compiler
+	snap, err := fx.srv.snapshot(fx.clk.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasTimerPlan(snap.compiledState) {
+		t.Fatal("expected fixture state without timer plans")
+	}
+	ost, err := fx.store.OplogState(hlc.New(fx.clk.Now(), 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	master := bytes.Repeat([]byte{0x55}, 32)
+	prevCred, err := creds.CredSecret(master, fx.tn.netID[:], 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	curCred, err := creds.CredSecret(master, fx.tn.netID[:], 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prevArr [32]byte
+	copy(prevArr[:], prevCred)
+
+	rotated := fx.tn.secrets
+	rotated.SecretGen = 2
+	rotated.HasCredSecret = true
+	rotated.PrevCredSecret = &prevArr
+	copy(rotated.CredSecret[:], curCred)
+	rotated.GRotatedAtUnix = uint64(baseSec) //nolint:gosec // test unix seconds
+	rotated.GGraceSec = 60
+
+	ctx := context.Background()
+	var seq uint64
+	compileAt := func(atSec int64, sec SecretsSnapshot) *cachedBundleCompiler {
+		t.Helper()
+		fx.clk.Set(atSec * 1000)
+		seq++
+		if _, err := compiler.CompileBundle(ctx, BundleRequest{
+			NetworkID:     fx.tn.netID,
+			Audience:      bundle.Audience{Kind: bundle.AudienceDevice, ID: fx.devices[0]},
+			Seq:           seq,
+			NowHLC:        hlc.New(fx.clk.Now(), 0).Uint64(),
+			OplogState:    ost,
+			CompiledState: snap.compiledState,
+			Secrets:       sec,
+		}); err != nil {
+			t.Fatalf("CompileBundle(at=%d): %v", atSec, err)
+		}
+		return compiler.cachedBC.Load()
+	}
+
+	// Before expiry: compiles and caches without timer plans.
+	bcBefore := compileAt(baseSec+1, rotated)
+	if bcBefore == nil {
+		t.Fatal("expected cached BundleCompiler")
+	}
+	if bcBefore.hasTimerPlan {
+		t.Fatal("expected hasTimerPlan=false")
+	}
+	// Last active second still within grace: reuses cached compiler.
+	if got := compileAt(baseSec+59, rotated); got != bcBefore {
+		t.Fatal("expected cached BundleCompiler reuse while g_grace is still active")
+	}
+
+	// Exact expiry with the same state and SecretsSnapshot must rebuild.
+	bcExpired := compileAt(baseSec+60, rotated)
+	if bcExpired == bcBefore {
+		t.Fatal("expected cached BundleCompiler rebuild once g_grace expired")
+	}
+	// Subsequent calls after expiry reuse the rebuilt compiler.
+	if got := compileAt(baseSec+120, rotated); got != bcExpired {
+		t.Fatal("expected cached BundleCompiler reuse after g_grace expiry")
+	}
+
+	// Changing PrevCredSecret while active invalidates the cache.
+	bcActive2 := compileAt(baseSec+1, rotated)
+	if bcActive2 == bcExpired {
+		t.Fatal("expected cached BundleCompiler rebuild when clock returns inside g_grace")
+	}
+	prevArr2 := prevArr
+	prevArr2[0] ^= 0xff
+	rotPrev := rotated
+	rotPrev.PrevCredSecret = &prevArr2
+	bcPrevChanged := compileAt(baseSec+1, rotPrev)
+	if bcPrevChanged == bcActive2 {
+		t.Fatal("expected cached BundleCompiler rebuild when PrevCredSecret changes")
+	}
+
+	// Mutating the bytes behind the same PrevCredSecret pointer also invalidates.
+	prevArr2[0] ^= 0x55
+	bcPrevInPlace := compileAt(baseSec+1, rotPrev)
+	if bcPrevInPlace == bcPrevChanged {
+		t.Fatal("expected cached BundleCompiler rebuild on in-place PrevCredSecret mutation")
+	}
+
+	// Changing GRotatedAtUnix while still active invalidates the cache.
+	rotAt := rotPrev
+	rotAt.GRotatedAtUnix = uint64(baseSec + 1) //nolint:gosec // test unix seconds
+	bcRotAt := compileAt(baseSec+1, rotAt)
+	if bcRotAt == bcPrevInPlace {
+		t.Fatal("expected cached BundleCompiler rebuild when GRotatedAtUnix changes")
+	}
+
+	// Changing GGraceSec while still active invalidates the cache.
+	rotGrace := rotAt
+	rotGrace.GGraceSec = 120
+	bcGrace := compileAt(baseSec+1, rotGrace)
+	if bcGrace == bcRotAt {
+		t.Fatal("expected cached BundleCompiler rebuild when GGraceSec changes")
+	}
+
+	// Setting GGraceSec to 0 expires immediately and invalidates the cache.
+	rotZero := rotGrace
+	rotZero.GGraceSec = 0
+	bcZero := compileAt(baseSec+1, rotZero)
+	if bcZero == bcGrace {
+		t.Fatal("expected cached BundleCompiler rebuild when GGraceSec becomes 0")
+	}
+}
