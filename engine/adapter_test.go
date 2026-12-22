@@ -29,8 +29,8 @@ var (
 	usedTestPortsMu sync.Mutex
 	nextTestTCPPort uint16 = testPortMin
 	nextTestUDPPort uint16 = testPortMin
-	usedTestTCP     = map[uint16]bool{}
-	usedTestUDP     = map[uint16]bool{}
+	usedTestTCP            = map[uint16]bool{}
+	usedTestUDP            = map[uint16]bool{}
 )
 
 // freeTCPPort reserves a free loopback TCP port outside the kernel's ephemeral
