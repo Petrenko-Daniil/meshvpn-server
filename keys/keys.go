@@ -22,6 +22,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -658,7 +659,9 @@ func readSecretFileBytes(path string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("keys: stat %s: %w", path, err)
 	}
-	if info.Mode().Perm()&0o077 != 0 {
+	// On Windows, Go's os.Stat synthesizes 0666/0444 mode bits (ACLs govern
+	// access instead of POSIX mode bits), so only enforce 0600 on Unix.
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("keys: %s has insecure permissions %04o (want 0600)", path, info.Mode().Perm())
 	}
 	raw, err := os.ReadFile(path) //nolint:gosec // key directory path
