@@ -7,16 +7,21 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"mime"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	gosync "sync"
 	"time"
@@ -73,6 +78,11 @@ type ServerConfig struct {
 	// accepted by the authority, e.g. to wake background loops such as the
 	// external subscription fetcher.
 	OnOpAccepted func()
+	// DataDir optionally persists authority-local metadata (per-audience
+	// firstSeq thresholds) in an atomic file so restarts with unchanged
+	// compile inputs do not force every device to recompile its bundle.
+	// When empty, firstSeq is kept in memory only.
+	DataDir string
 }
 
 // Server serves the six v1 authority endpoints over HTTPS/TLS 1.3 and runs
@@ -92,7 +102,14 @@ type Server struct {
 	// audience. Compile inputs outside the log (overlay, chains, probe
 	// sink: meshd config) are fixed for the process, so only a bundle with
 	// Seq >= firstSeq is known to reflect them (issue #22).
-	firstSeq map[string]uint64
+	firstSeq    map[string]uint64
+	firstSeqVer uint64
+
+	// metaMu serializes atomic firstSeq file writes; never acquire mu while
+	// holding metaMu.
+	compileConfigDigest string
+	metaMu              gosync.Mutex
+	persistedVer        uint64
 
 	// snap caches compiled compile.State and O(1) token indexes; never
 	// acquire mu while holding snapMu.
@@ -187,18 +204,25 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		return nil, fmt.Errorf("authority: token index key: %w", err)
 	}
 
+	cfgDigest := compileConfigDigest(cfg.Compiler)
+	firstSeq := make(map[string]uint64)
+	if cfg.DataDir != "" {
+		firstSeq = loadFirstSeqFile(filepath.Join(cfg.DataDir, firstSeqFileName), cfg.NetworkID, cfgDigest, cfg.Logger)
+	}
+
 	s := &Server{
-		cfg:      cfg,
-		hlcClock: hlc.NewClock(cfg.Clock.Now),
-		popStore: popStore,
-		log:      cfg.Logger,
-		secrets:  cfg.Secrets,
-		lastSeq:  make(map[string]uint64),
-		firstSeq: make(map[string]uint64),
-		indexKey: indexKey,
-		syncCh:   make(chan struct{}, 1),
-		inFlight: make(map[string]bool),
-		leaseCh:  make(chan struct{}, 1),
+		cfg:                 cfg,
+		hlcClock:            hlc.NewClock(cfg.Clock.Now),
+		popStore:            popStore,
+		log:                 cfg.Logger,
+		secrets:             cfg.Secrets,
+		lastSeq:             make(map[string]uint64),
+		firstSeq:            firstSeq,
+		compileConfigDigest: cfgDigest,
+		indexKey:            indexKey,
+		syncCh:              make(chan struct{}, 1),
+		inFlight:            make(map[string]bool),
+		leaseCh:             make(chan struct{}, 1),
 	}
 	s.auth = sync.NewAuthority(sync.AuthorityConfig{
 		NetworkID:   cfg.NetworkID,
@@ -253,7 +277,15 @@ func (s *Server) ExtsubSecret(g uint64) ([]byte, error) {
 func (s *Server) InvalidateBundles() {
 	s.mu.Lock()
 	s.firstSeq = make(map[string]uint64)
+	var ver uint64
+	if s.cfg.DataDir != "" {
+		s.firstSeqVer++
+		ver = s.firstSeqVer
+	}
 	s.mu.Unlock()
+	if s.cfg.DataDir != "" {
+		s.persistFirstSeq(ver, map[string]uint64{})
+	}
 }
 
 // Addr returns the primary HTTPS listener address, or "" if not started.
@@ -896,10 +928,22 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 		return nil, err
 	}
 	s.mu.Lock()
+	changed := false
 	if _, ok := s.firstSeq[audKey]; !ok {
 		s.firstSeq[audKey] = seq
+		changed = true
+	}
+	var ver uint64
+	var firstSeqSnap map[string]uint64
+	if changed && s.cfg.DataDir != "" {
+		s.firstSeqVer++
+		ver = s.firstSeqVer
+		firstSeqSnap = maps.Clone(s.firstSeq)
 	}
 	s.mu.Unlock()
+	if changed && s.cfg.DataDir != "" {
+		s.persistFirstSeq(ver, firstSeqSnap)
+	}
 	return &sync.GetBundleResponse{
 		Version:   sync.ProtocolVersion,
 		Status:    sync.BundleOK,
@@ -1259,4 +1303,153 @@ func writeCBORError(w http.ResponseWriter, err error) {
 		return
 	}
 	writeCBORRaw(w, status, b)
+}
+
+const (
+	firstSeqFileName    = "first_seq.json"
+	firstSeqFileVersion = 1
+	maxFirstSeqFileSize = 16 << 20
+)
+
+type persistedFirstSeq struct {
+	Version      int               `json:"version"`
+	NetworkID    string            `json:"network_id"`
+	ConfigDigest string            `json:"config_digest,omitempty"`
+	FirstSeq     map[string]uint64 `json:"first_seq"`
+}
+
+func compileConfigDigest(c Compiler) string {
+	dc, ok := c.(*DefaultCompiler)
+	if !ok || dc == nil {
+		return ""
+	}
+	payload := struct {
+		HasSnapshots bool              `json:"has_snapshots"`
+		ProbeSink    *bundle.ProbeSink `json:"probe_sink,omitempty"`
+		Overlay      any               `json:"overlay,omitempty"`
+	}{
+		HasSnapshots: dc.Snapshots != nil,
+		ProbeSink:    dc.ProbeSink,
+		Overlay:      dc.Overlay,
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return "default:" + hex.EncodeToString(sum[:])
+}
+
+func loadFirstSeqFile(path string, netID chain.Hash, cfgDigest string, log *slog.Logger) map[string]uint64 {
+	empty := make(map[string]uint64)
+	f, err := os.Open(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Warn("authority: open first_seq file failed", "path", path, "err", err)
+		}
+		return empty
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxFirstSeqFileSize+1))
+	if err != nil {
+		log.Warn("authority: read first_seq file failed", "path", path, "err", err)
+		return empty
+	}
+	if len(data) > maxFirstSeqFileSize {
+		log.Warn("authority: first_seq file too large, ignoring", "path", path)
+		return empty
+	}
+	var st persistedFirstSeq
+	if err := json.Unmarshal(data, &st); err != nil {
+		log.Warn("authority: decode first_seq file failed, ignoring", "path", path, "err", err)
+		return empty
+	}
+	if st.Version != firstSeqFileVersion {
+		log.Warn("authority: unexpected first_seq file version, ignoring", "path", path, "version", st.Version)
+		return empty
+	}
+	if st.NetworkID != hex.EncodeToString(netID[:]) {
+		log.Warn("authority: first_seq network_id mismatch, ignoring", "path", path)
+		return empty
+	}
+	if st.ConfigDigest != cfgDigest {
+		log.Info("authority: compile config changed, resetting persisted first_seq", "path", path)
+		return empty
+	}
+	if st.FirstSeq == nil {
+		return empty
+	}
+	return maps.Clone(st.FirstSeq)
+}
+
+func (s *Server) persistFirstSeq(ver uint64, snap map[string]uint64) {
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	if ver < s.persistedVer {
+		return
+	}
+	path := filepath.Join(s.cfg.DataDir, firstSeqFileName)
+	data, err := json.Marshal(persistedFirstSeq{
+		Version:      firstSeqFileVersion,
+		NetworkID:    hex.EncodeToString(s.cfg.NetworkID[:]),
+		ConfigDigest: s.compileConfigDigest,
+		FirstSeq:     snap,
+	})
+	if err != nil {
+		s.log.Warn("authority: marshal first_seq failed", "err", err)
+		return
+	}
+	if err := writeFileAtomic0600(path, data); err != nil {
+		s.log.Warn("authority: persist first_seq failed", "path", path, "err", err)
+		return
+	}
+	s.persistedVer = ver
+}
+
+func writeFileAtomic0600(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".first_seq-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
