@@ -159,6 +159,11 @@ type NodeConfig struct {
 	// AllowPrivateEgress lets clients reach private destinations (RFC 1918,
 	// RFC 6598, IPv6 ULA) through this node. Default false (issue #20).
 	AllowPrivateEgress bool `json:"allow_private_egress,omitempty"`
+	// LocalSocksPassword, if set (at least 16 bytes), requires SOCKS5
+	// username/password auth on the node's seat loopback inbounds. Empty
+	// (default) keeps them unauthenticated; the gateway and ext guard are
+	// unaffected.
+	LocalSocksPassword string `json:"local_socks_password,omitempty"`
 	// LocalAddrs are more of the node's own addresses that clients must not
 	// reach, e.g. a public address behind 1:1 NAT. meshd adds the host's
 	// interface addresses and the node's overlay endpoint by itself.
@@ -498,6 +503,9 @@ func (s *AuthoritySecrets) validate() error {
 }
 
 func (n *NodeConfig) validate() error {
+	if n.LocalSocksPassword != "" && len(n.LocalSocksPassword) < 16 {
+		return errors.New("config: node.local_socks_password must be at least 16 bytes")
+	}
 	if n.OverlayAddr != "" {
 		addr, err := netip.ParseAddr(n.OverlayAddr)
 		if err != nil || addr.Is4In6() || addr.Zone() != "" {

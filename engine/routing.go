@@ -99,6 +99,9 @@ type boxPlan struct {
 	seatEngineTags        map[string]string
 	seatOutboundsRendered []map[string]any
 	omitSeatInbounds      bool
+	// seatPassword, when set, makes the seat SOCKS5 inbounds require the
+	// username seatSocksUser and this password (Options.LocalSocksPassword).
+	seatPassword string
 }
 
 // placeholderKey returns a throwaway WireGuard private key for the
@@ -175,6 +178,7 @@ func (p boxPlan) empty() bool {
 func planFor(desired node.DesiredNode, opts Options) (boxPlan, error) {
 	sink := opts.ProbeSinkTarget
 	var p boxPlan
+	p.seatPassword = opts.LocalSocksPassword
 	ov := desired.Overlay
 	ovTag := ""
 	var ovNets []string
@@ -435,9 +439,13 @@ func (p boxPlan) rawConfig(logLevel string, gwPort uint16) (json.RawMessage, err
 	}
 	if !p.omitSeatInbounds {
 		for _, s := range p.Seats {
-			inbounds = append(inbounds, map[string]any{
+			ib := map[string]any{
 				"type": "socks", "tag": s.Inbound, "listen": "127.0.0.1", "listen_port": p.seatPorts[s.Inbound],
-			})
+			}
+			if p.seatPassword != "" {
+				ib["users"] = seatSocksUsers(p.seatPassword)
+			}
+			inbounds = append(inbounds, ib)
 		}
 	}
 	if inbounds != nil {

@@ -166,13 +166,25 @@ func (s extSeatSpec) renderOutbounds(gen uint64) (topTag string, removeOrder []s
 	return topTag, removeOrder, outbounds
 }
 
-func seatInboundSpec(tag string, port uint16) (meshbox.RawInboundSpec, error) {
-	raw, err := json.Marshal(map[string]any{
+// seatSocksUser is the SOCKS5 username of seat inbounds when a password is
+// configured (Options.LocalSocksPassword).
+const seatSocksUser = "meshd"
+
+func seatSocksUsers(password string) []any {
+	return []any{map[string]any{"username": seatSocksUser, "password": password}}
+}
+
+func seatInboundSpec(tag string, port uint16, password string) (meshbox.RawInboundSpec, error) {
+	m := map[string]any{
 		"type":        "socks",
 		"tag":         tag,
 		"listen":      "127.0.0.1",
 		"listen_port": port,
-	})
+	}
+	if password != "" {
+		m["users"] = seatSocksUsers(password)
+	}
+	raw, err := json.Marshal(m)
 	if err != nil {
 		return meshbox.RawInboundSpec{}, err
 	}

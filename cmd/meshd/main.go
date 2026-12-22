@@ -439,6 +439,7 @@ func runDaemonWithOptions(ctx context.Context, cfg *config.Config, stderr io.Wri
 			LogLevel:           cfg.Node.LogLevel,
 			ProbeSinkTarget:    probeSinkTarget(cfg.Node.ProbeSink),
 			AllowPrivateEgress: cfg.Node.AllowPrivateEgress,
+			LocalSocksPassword: cfg.Node.LocalSocksPassword,
 			LocalAddrs:         nodeLocalAddrs(cfg.Node, overlay, ks.NodeID[:], hostAddrs()),
 		})
 		if err != nil {
