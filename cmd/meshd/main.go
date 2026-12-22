@@ -57,6 +57,8 @@ func usage(w io.Writer) int {
 usage:
   meshd init-keys --dir DIR [--authority] [--force] [--json]
   meshd renew-hy2-cert --dir DIR [--force] [--json]
+  meshd backup --config FILE ARCHIVE
+  meshd restore --config FILE ARCHIVE
   meshd run --config FILE
   meshd version
 `, runtime.GOOS, runtime.GOARCH)
@@ -83,6 +85,18 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 	case "renew-hy2-cert":
 		if err := cmdRenewHy2Cert(args[1:], stdout, stderr); err != nil {
 			_, _ = fmt.Fprintf(stderr, "meshd renew-hy2-cert: %v\n", err)
+			return 1
+		}
+		return 0
+	case "backup":
+		if err := cmdBackup(args[1:], stdout, stderr); err != nil {
+			_, _ = fmt.Fprintf(stderr, "meshd backup: %v\n", err)
+			return 1
+		}
+		return 0
+	case "restore":
+		if err := cmdRestore(args[1:], stdout, stderr); err != nil {
+			_, _ = fmt.Fprintf(stderr, "meshd restore: %v\n", err)
 			return 1
 		}
 		return 0
