@@ -1118,11 +1118,10 @@ func checkAudienceStatus(st *oplog.State, aud sync.Audience) error {
 	return nil
 }
 
-func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
+// rejectSubscription answers a subscription request that did not present a
+// valid token. It charges the per-IP budget first, so token guessing from one
+// address is limited strictly; it returns 429 once that budget is exhausted.
+func (s *Server) rejectSubscription(w http.ResponseWriter, r *http.Request, code int, msg string) {
 	if s.cfg.RateLimiter != nil {
 		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetSubscription, sync.CallerAnonymous, "ip:"+remoteHost(r.RemoteAddr)); !ok {
 			w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
@@ -1130,14 +1129,24 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	http.Error(w, msg, code)
+}
 
+func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	// The per-IP budget is charged only by requests that do not end in a valid
+	// token (rejectSubscription); a valid token is limited per token below, so
+	// users behind one CGNAT address do not block each other.
 	token := strings.TrimPrefix(r.URL.Path, sync.PathGetSubscription)
 	token = strings.TrimPrefix(token, "/")
 	if token == "" {
 		token = parseBearerToken(r.Header.Get("Authorization"))
 	}
 	if token == "" {
-		http.Error(w, "missing token", http.StatusUnauthorized)
+		s.rejectSubscription(w, r, http.StatusUnauthorized, "missing token")
 		return
 	}
 
@@ -1148,12 +1157,12 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 	switch format {
 	case "links", "xray", "singbox", "clash", "awg":
 	default:
-		http.Error(w, "unknown format", http.StatusBadRequest)
+		s.rejectSubscription(w, r, http.StatusBadRequest, "unknown format")
 		return
 	}
 
 	if len(token) != subTokenEncodedLen {
-		http.Error(w, "not found", http.StatusNotFound)
+		s.rejectSubscription(w, r, http.StatusNotFound, "not found")
 		return
 	}
 
@@ -1177,7 +1186,7 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 		var matched bool
 		userID, devID, matched = snap.matchSubToken(token)
 		if !matched {
-			http.Error(w, "not found", http.StatusNotFound)
+			s.rejectSubscription(w, r, http.StatusNotFound, "not found")
 			return
 		}
 

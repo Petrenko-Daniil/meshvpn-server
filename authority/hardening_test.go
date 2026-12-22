@@ -560,3 +560,48 @@ func TestAuthoritySubscriptionUnknownTokensDoNotGrowRateLimiter(t *testing.T) {
 		t.Fatalf("PopStore.Len = %d, want 0", srv.PopStore().Len())
 	}
 }
+
+// A valid subscription token must not be charged to the per-IP budget, so users
+// behind one CGNAT address do not block each other. Invalid tokens from the same
+// IP still exhaust the strict per-IP budget (token guessing protection).
+func TestAuthoritySubscriptionValidTokenNotChargedToIPBudget(t *testing.T) {
+	t.Parallel()
+	clk := newFixedClock(time.Now().UnixMilli())
+	limits := sync.DefaultRateLimits()
+	limits.GetSubscription = sync.RateLimitRule{RatePerMin: 1, Burst: 5}
+	rl := sync.NewRateLimiter(clk, limits)
+
+	tn, _, baseURL := newHardeningServer(t, nil, nil, rl)
+	authPub := tn.auth1Sign.Public()
+	client := mTLSClient(t, crypto.PrivateKey{}, ed25519.PublicKey(authPub[:]))
+
+	get := func(tok string) int {
+		t.Helper()
+		resp, err := client.Get(baseURL + sync.PathGetSubscription + "/" + tok)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	bogus := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x01}, 24))
+	for i := range 5 {
+		if got := get(bogus); got != http.StatusNotFound {
+			t.Fatalf("unknown token %d status = %d, want 404", i, got)
+		}
+	}
+	if got := get(bogus); got != http.StatusTooManyRequests {
+		t.Fatalf("unknown token past per-IP burst status = %d, want 429", got)
+	}
+
+	_, validTok, err := sync.SubToken(tn.secrets.SubSecret[:], tn.userID, tn.deviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if got := get(validTok); got != http.StatusOK {
+			t.Fatalf("valid token %d behind exhausted IP budget status = %d, want 200", i, got)
+		}
+	}
+}
