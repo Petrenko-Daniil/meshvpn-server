@@ -27,25 +27,26 @@ const (
 
 var (
 	usedTestPortsMu sync.Mutex
-	nextTestTCPPort uint16 = testPortMin
-	nextTestUDPPort uint16 = testPortMin
-	usedTestTCP            = map[uint16]bool{}
-	usedTestUDP            = map[uint16]bool{}
+	nextTestPort    uint16 = testPortMin
+	usedTestPorts          = map[uint16]bool{}
 )
 
-// freeTCPPort reserves a free loopback TCP port outside the kernel's ephemeral
-// outbound range (32768..60999) so parallel tests and client dials cannot steal
-// it before sing-box binds it. The reservation is released on test cleanup.
-func freeTCPPort(t *testing.T) uint16 {
+// reserveTestPort reserves a free port outside the kernel's ephemeral outbound
+// range (32768..60999) from a single pool shared across TCP and UDP callers.
+// Dual-protocol inbounds (shadowsocks, mixed) bind both TCP and UDP on the
+// port returned by freeTCPPort, so sharing the pool and probing both protocols
+// prevents freeUDPPort from handing the same port to a concurrent WireGuard or
+// Hysteria2 listener. The reservation is released on test cleanup.
+func reserveTestPort(t *testing.T) uint16 {
 	t.Helper()
 	for range testPortMax - testPortMin {
 		usedTestPortsMu.Lock()
-		p := nextTestTCPPort
-		nextTestTCPPort++
-		if nextTestTCPPort >= testPortMax {
-			nextTestTCPPort = testPortMin
+		p := nextTestPort
+		nextTestPort++
+		if nextTestPort >= testPortMax {
+			nextTestPort = testPortMin
 		}
-		if usedTestTCP[p] {
+		if usedTestPorts[p] {
 			usedTestPortsMu.Unlock()
 			continue
 		}
@@ -55,53 +56,33 @@ func freeTCPPort(t *testing.T) uint16 {
 			continue
 		}
 		_ = ln.Close()
-		usedTestTCP[p] = true
-		usedTestPortsMu.Unlock()
-		t.Cleanup(func() {
-			usedTestPortsMu.Lock()
-			delete(usedTestTCP, p)
-			usedTestPortsMu.Unlock()
-		})
-		return p
-	}
-	t.Fatal("no free TCP test port in reserved range")
-	return 0
-}
-
-// freeUDPPort reserves a free IPv4 UDP port outside the kernel's ephemeral
-// outbound range (32768..60999) so parallel tests and QUIC/WireGuard sockets
-// cannot steal it before sing-box binds it. The reservation is released on test
-// cleanup.
-func freeUDPPort(t *testing.T) uint16 {
-	t.Helper()
-	for range testPortMax - testPortMin {
-		usedTestPortsMu.Lock()
-		p := nextTestUDPPort
-		nextTestUDPPort++
-		if nextTestUDPPort >= testPortMax {
-			nextTestUDPPort = testPortMin
-		}
-		if usedTestUDP[p] {
-			usedTestPortsMu.Unlock()
-			continue
-		}
 		pc, err := net.ListenPacket("udp4", fmt.Sprintf("0.0.0.0:%d", p))
 		if err != nil {
 			usedTestPortsMu.Unlock()
 			continue
 		}
 		_ = pc.Close()
-		usedTestUDP[p] = true
+		usedTestPorts[p] = true
 		usedTestPortsMu.Unlock()
 		t.Cleanup(func() {
 			usedTestPortsMu.Lock()
-			delete(usedTestUDP, p)
+			delete(usedTestPorts, p)
 			usedTestPortsMu.Unlock()
 		})
 		return p
 	}
-	t.Fatal("no free UDP test port in reserved range")
+	t.Fatal("no free test port in reserved range")
 	return 0
+}
+
+func freeTCPPort(t *testing.T) uint16 {
+	t.Helper()
+	return reserveTestPort(t)
+}
+
+func freeUDPPort(t *testing.T) uint16 {
+	t.Helper()
+	return reserveTestPort(t)
 }
 
 func testKeySet(t *testing.T) *keys.KeySet {
