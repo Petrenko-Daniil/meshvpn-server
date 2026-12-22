@@ -50,6 +50,42 @@ func TestWriteAtomicAndRead(t *testing.T) {
 	}
 }
 
+func TestCreateExclusiveAndCheck(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "archive.tar")
+
+	f, err := CreateExclusive(path)
+	if err != nil {
+		t.Fatalf("CreateExclusive: %v", err)
+	}
+	if _, err := f.WriteString("secret-data"); err != nil {
+		_ = f.Close()
+		t.Fatalf("WriteString: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := CreateExclusive(path); err == nil {
+		t.Fatal("CreateExclusive overwrote existing file")
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %04o, want 0600", st.Mode().Perm())
+	}
+	if err := Check(path); err != nil {
+		t.Fatalf("Check(0600): %v", err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil { //nolint:gosec // testing insecure permission rejection
+		t.Fatal(err)
+	}
+	if err := Check(path); err == nil {
+		t.Fatal("Check accepted 0644 file")
+	}
+}
+
 func TestSyncDir(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

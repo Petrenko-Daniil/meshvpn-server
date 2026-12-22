@@ -38,6 +38,30 @@ const readOrEscalateMask = windows.FILE_READ_DATA |
 // read access (or WRITE_DAC/WRITE_OWNER) to anyone other than the file owner,
 // NT AUTHORITY\SYSTEM, or BUILTIN\Administrators, and returns its contents.
 func Read(path string) ([]byte, error) {
+	f, err := openAndCheck(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	return raw, nil
+}
+
+// Check opens path and verifies on the open handle that its DACL does not grant
+// read access (or WRITE_DAC/WRITE_OWNER) to anyone other than the file owner,
+// NT AUTHORITY\SYSTEM, or BUILTIN\Administrators.
+func Check(path string) error {
+	f, err := openAndCheck(path)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+func openAndCheck(path string) (*os.File, error) {
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, fmt.Errorf("stat %s: %w", path, err)
@@ -67,13 +91,7 @@ func Read(path string) ([]byte, error) {
 		_ = windows.CloseHandle(h)
 		return nil, err
 	}
-	f := os.NewFile(uintptr(h), path)
-	defer func() { _ = f.Close() }()
-	raw, err := io.ReadAll(f)
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
-	}
-	return raw, nil
+	return os.NewFile(uintptr(h), path), nil
 }
 
 func checkSecurityDescriptor(path string, sd *windows.SECURITY_DESCRIPTOR) error {
@@ -138,28 +156,33 @@ func isAllowedTrustee(sid, owner *windows.SID) bool {
 		sid.IsWellKnown(windows.WinBuiltinAdministratorsSid)
 }
 
+// CreateExclusive creates path exclusively for writing with a protected DACL
+// restricting access to SYSTEM and Administrators (plus the current user SID
+// when not running as SYSTEM or with an enabled Administrators group).
+func CreateExclusive(path string) (*os.File, error) {
+	sd, err := privateSD()
+	if err != nil {
+		return nil, err
+	}
+	defer runtime.KeepAlive(sd)
+	sa := &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})), //nolint:gosec // constant struct size
+		SecurityDescriptor: sd,
+	}
+	return createExclusiveWithSA(path, sa)
+}
+
 // WriteAtomic writes data to path atomically via a temporary file created with
 // a protected DACL restricting access to SYSTEM and Administrators (plus the
 // current user SID when not running as SYSTEM or with an enabled
 // Administrators group).
 func WriteAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	sddl, err := privateSDDL()
+	sd, err := privateSD()
 	if err != nil {
 		return err
 	}
-	sd, err := windows.SecurityDescriptorFromString(sddl)
-	if err != nil {
-		return fmt.Errorf("parse private file SDDL: %w", err)
-	}
 	defer runtime.KeepAlive(sd)
-	dacl, _, err := sd.DACL()
-	if err != nil {
-		return fmt.Errorf("private file DACL: %w", err)
-	}
-	if dacl == nil {
-		return errors.New("private file SDDL produced a null DACL")
-	}
 	sa := &windows.SecurityAttributes{
 		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})), //nolint:gosec // constant struct size
 		SecurityDescriptor: sd,
@@ -193,6 +216,45 @@ func WriteAtomic(path string, data []byte) error {
 	return nil
 }
 
+func privateSD() (*windows.SECURITY_DESCRIPTOR, error) {
+	sddl, err := privateSDDL()
+	if err != nil {
+		return nil, err
+	}
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return nil, fmt.Errorf("parse private file SDDL: %w", err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return nil, fmt.Errorf("private file DACL: %w", err)
+	}
+	if dacl == nil {
+		return nil, errors.New("private file SDDL produced a null DACL")
+	}
+	return sd, nil
+}
+
+func createExclusiveWithSA(path string, sa *windows.SecurityAttributes) (*os.File, error) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	h, err := windows.CreateFile(
+		p,
+		windows.GENERIC_WRITE,
+		windows.FILE_SHARE_READ,
+		sa,
+		windows.CREATE_NEW,
+		windows.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(h), path), nil
+}
+
 func createTempPrivateFile(dir string, sa *windows.SecurityAttributes) (*os.File, string, error) {
 	var buf [16]byte
 	for range 16 {
@@ -200,26 +262,14 @@ func createTempPrivateFile(dir string, sa *windows.SecurityAttributes) (*os.File
 			return nil, "", err
 		}
 		tmpName := filepath.Join(dir, ".tmp-"+hex.EncodeToString(buf[:]))
-		p, err := windows.UTF16PtrFromString(tmpName)
-		if err != nil {
-			return nil, "", err
-		}
-		h, err := windows.CreateFile(
-			p,
-			windows.GENERIC_WRITE,
-			windows.FILE_SHARE_READ,
-			sa,
-			windows.CREATE_NEW,
-			windows.FILE_ATTRIBUTE_NORMAL,
-			0,
-		)
+		f, err := createExclusiveWithSA(tmpName, sa)
 		if errors.Is(err, windows.ERROR_FILE_EXISTS) {
 			continue
 		}
 		if err != nil {
 			return nil, "", err
 		}
-		return os.NewFile(uintptr(h), tmpName), tmpName, nil
+		return f, tmpName, nil
 	}
 	return nil, "", errors.New("could not allocate unique temporary file name")
 }

@@ -15,23 +15,57 @@ import (
 // Read verifies that path is not accessible to group or other users (mode
 // & 0o077 == 0) on the open file descriptor, then returns its contents.
 func Read(path string) ([]byte, error) {
-	f, err := os.Open(path) //nolint:gosec // caller-supplied secret file path
+	f, err := openAndCheck(path)
 	if err != nil {
-		return nil, fmt.Errorf("stat %s: %w", path, err)
+		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat %s: %w", path, err)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return nil, fmt.Errorf("%s has insecure permissions %04o (want 0600)", path, info.Mode().Perm())
-	}
 	raw, err := io.ReadAll(f)
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
 	return raw, nil
+}
+
+// Check opens path and verifies on the open file descriptor that it is not
+// accessible to group or other users (mode & 0o077 == 0).
+func Check(path string) error {
+	f, err := openAndCheck(path)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+func openAndCheck(path string) (*os.File, error) {
+	f, err := os.Open(path) //nolint:gosec // caller-supplied secret file path
+	if err != nil {
+		return nil, fmt.Errorf("stat %s: %w", path, err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("stat %s: %w", path, err)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		_ = f.Close()
+		return nil, fmt.Errorf("%s has insecure permissions %04o (want 0600)", path, info.Mode().Perm())
+	}
+	return f, nil
+}
+
+// CreateExclusive creates path exclusively for writing with mode 0600.
+func CreateExclusive(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) //nolint:gosec // G304: caller-supplied secret file path
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return nil, err
+	}
+	return f, nil
 }
 
 // WriteAtomic writes data to path atomically with mode 0600.

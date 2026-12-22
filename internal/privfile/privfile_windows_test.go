@@ -199,6 +199,45 @@ func TestWriteAtomicAndReadWindows(t *testing.T) {
 	}
 }
 
+func TestCreateExclusiveAndCheckWindows(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "archive.tar")
+
+	f, err := CreateExclusive(path)
+	if err != nil {
+		t.Fatalf("CreateExclusive: %v", err)
+	}
+	if _, err := f.WriteString("secret-data"); err != nil {
+		_ = f.Close()
+		t.Fatalf("WriteString: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := CreateExclusive(path); err == nil {
+		t.Fatal("CreateExclusive overwrote existing file")
+	}
+	sd, err := windows.GetNamedSecurityInfo(
+		path,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
+	)
+	if err != nil {
+		t.Fatalf("GetNamedSecurityInfo: %v", err)
+	}
+	defer runtime.KeepAlive(sd)
+	ctrl, _, err := sd.Control()
+	if err != nil {
+		t.Fatalf("Control: %v", err)
+	}
+	if ctrl&windows.SE_DACL_PROTECTED == 0 {
+		t.Fatalf("DACL is not protected (control=%#x)", ctrl)
+	}
+	if err := Check(path); err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+}
+
 func TestSyncDirNoop(t *testing.T) {
 	t.Parallel()
 	if err := SyncDir(t.TempDir()); err != nil {

@@ -54,13 +54,7 @@ func TestBackupRestoreRoundTrip(t *testing.T) {
 	if code := dispatch([]string{"backup", "--config", cfgPath, archive}, &out, &errBuf); code != 0 {
 		t.Fatalf("backup = (%d, %q)", code, errBuf.String())
 	}
-	fi, err := os.Stat(archive)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fi.Mode().Perm() != 0o600 {
-		t.Fatalf("archive mode = %v, want 0600", fi.Mode().Perm())
-	}
+	assertPrivateFile(t, archive)
 	// Secrets must never be printed.
 	signKey, err := os.ReadFile(filepath.Join(keyDir, "sign.key")) //nolint:gosec // G304: test fixture path
 	if err != nil {
@@ -90,6 +84,9 @@ func TestBackupRestoreRoundTrip(t *testing.T) {
 		if !bytes.Equal(want, got) {
 			t.Fatalf("%s differs after round trip", name)
 		}
+	}
+	for _, name := range []string{"sign.key", "box.key", "issuer.key"} {
+		assertPrivateFile(t, filepath.Join(keyDir2, name))
 	}
 	st, err := storage.Open(dbPath2)
 	if err != nil {

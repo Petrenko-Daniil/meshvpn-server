@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"meshvpn.local/server/config"
+	"meshvpn.local/server/internal/privfile"
 	"meshvpn.local/server/storage"
 )
 
@@ -44,8 +45,9 @@ func loadBackupConfig(cfgPath string) (*config.Config, error) {
 }
 
 // cmdBackup writes a consistent snapshot of the authority storage and key
-// directory to a new archive file at mode 0600. An existing file is never
-// overwritten.
+// directory to a new archive file restricted to the owner (mode 0600 on Unix,
+// protected owner/SYSTEM/Administrators DACL on Windows). An existing file is
+// never overwritten.
 func cmdBackup(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -91,11 +93,11 @@ func cmdBackup(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	f, err := os.OpenFile(out+".tmp", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) //nolint:gosec // G304: operator-chosen output path
+	tmpName := out + ".tmp"
+	f, err := privfile.CreateExclusive(tmpName)
 	if err != nil {
 		return err
 	}
-	tmpName := out + ".tmp"
 	ok := false
 	defer func() {
 		if !ok {
@@ -103,9 +105,6 @@ func cmdBackup(args []string, stdout, stderr io.Writer) error {
 			_ = os.Remove(tmpName)
 		}
 	}()
-	if err := f.Chmod(0o600); err != nil {
-		return err
-	}
 	tw := tar.NewWriter(f)
 	if err := addFileToTar(tw, backupStateEntry, snap); err != nil {
 		return err
@@ -284,7 +283,7 @@ func extractBackup(in, stage string) ([]string, string, error) {
 }
 
 func writeStaged(dst string, r io.Reader) error {
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) //nolint:gosec // G304: staging path built from validated name
+	out, err := privfile.CreateExclusive(dst)
 	if err != nil {
 		return err
 	}
