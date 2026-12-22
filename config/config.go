@@ -160,11 +160,6 @@ type NodeConfig struct {
 	// AllowPrivateEgress lets clients reach private destinations (RFC 1918,
 	// RFC 6598, IPv6 ULA) through this node. Default false (issue #20).
 	AllowPrivateEgress bool `json:"allow_private_egress,omitempty"`
-	// LocalSocksPassword, if set (at least 16 bytes), requires SOCKS5
-	// username/password auth on the node's seat loopback inbounds. Empty
-	// (default) keeps them unauthenticated; the gateway and ext guard are
-	// unaffected.
-	LocalSocksPassword string `json:"local_socks_password,omitempty"`
 	// Hy2Masquerade optionally configures the HTTP/3 response served to
 	// unauthenticated probes on Hysteria2 inbounds. When omitted or disabled,
 	// probes receive the engine's default 404.
@@ -519,9 +514,6 @@ func (s *AuthoritySecrets) validate() error {
 }
 
 func (n *NodeConfig) validate() error {
-	if n.LocalSocksPassword != "" && len(n.LocalSocksPassword) < 16 {
-		return errors.New("config: node.local_socks_password must be at least 16 bytes")
-	}
 	if n.Hy2Masquerade != nil {
 		if err := n.Hy2Masquerade.validate(); err != nil {
 			return err

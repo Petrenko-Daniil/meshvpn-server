@@ -445,7 +445,6 @@ func runDaemonWithOptions(ctx context.Context, cfg *config.Config, stderr io.Wri
 			LogLevel:             cfg.Node.LogLevel,
 			ProbeSinkTarget:      probeSinkTarget(cfg.Node.ProbeSink),
 			AllowPrivateEgress:   cfg.Node.AllowPrivateEgress,
-			LocalSocksPassword:   cfg.Node.LocalSocksPassword,
 			Hy2MasqueradeEnabled: hy2MasqEnabled,
 			Hy2MasqueradeDir:     hy2MasqDir,
 			LocalAddrs:           nodeLocalAddrs(cfg.Node, overlay, ks.NodeID[:], hostAddrs()),

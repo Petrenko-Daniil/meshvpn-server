@@ -131,12 +131,6 @@ type Options struct {
 	// AllowPrivateExt lets seat outbounds dial private and loopback
 	// provider addresses (tests and labs only).
 	AllowPrivateExt bool
-	// LocalSocksPassword, when non-empty, requires SOCKS5 username/password
-	// auth (username seatSocksUser) on the seat loopback inbounds, which local
-	// processes use. Default empty: no authentication, as before. The gateway
-	// (overlay hop from other nodes) and the ext guard (internal detour)
-	// never require it.
-	LocalSocksPassword string
 	// Hy2MasqueradeEnabled serves an HTTP/3 masquerade response to
 	// unauthenticated probes on Hysteria2 inbounds instead of an empty 404.
 	// When Hy2MasqueradeDir is empty, DefaultHy2MasqueradeHTML is served.
@@ -308,7 +302,7 @@ func (a *Adapter) upsertSeatInboundWithRetryLocked(tag string, initialPort uint1
 			}
 			port = p
 		}
-		spec, err := seatInboundSpec(tag, port, a.opts.LocalSocksPassword)
+		spec, err := seatInboundSpec(tag, port)
 		if err != nil {
 			return 0, fmt.Errorf("server/engine: build seat inbound %q: %w", tag, err)
 		}
