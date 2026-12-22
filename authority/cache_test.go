@@ -28,6 +28,7 @@ import (
 	"meshvpn.local/core/creds"
 	"meshvpn.local/core/crypto"
 	"meshvpn.local/core/env"
+	"meshvpn.local/core/extsub"
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/oplog"
 	"meshvpn.local/core/sync"
@@ -56,6 +57,11 @@ type countingStore struct {
 func (s *countingStore) OplogState(now hlc.Timestamp) (*oplog.State, error) {
 	s.oplogStateCalls.Add(1)
 	return s.Store.OplogState(now)
+}
+
+func (s *countingStore) OplogStateSnapshot(now hlc.Timestamp) (*oplog.State, error) {
+	s.oplogStateCalls.Add(1)
+	return s.Store.OplogStateSnapshot(now)
 }
 
 type recordingCompiler struct {
@@ -732,6 +738,14 @@ type hookedStore struct {
 
 func (s *hookedStore) OplogState(now hlc.Timestamp) (*oplog.State, error) {
 	st, err := s.Store.OplogState(now)
+	if s.onOplogState != nil {
+		s.onOplogState()
+	}
+	return st, err
+}
+
+func (s *hookedStore) OplogStateSnapshot(now hlc.Timestamp) (*oplog.State, error) {
+	st, err := s.Store.OplogStateSnapshot(now)
 	if s.onOplogState != nil {
 		s.onOplogState()
 	}
@@ -1444,5 +1458,188 @@ func TestDefaultCompilerBundleCompilerCache(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatalf("concurrent compile error: %v", err)
+	}
+}
+
+type rawOpsCountingStore struct {
+	sync.Store
+	opHashesCalls atomic.Int64
+	getOpsCalls   atomic.Int64
+}
+
+func (s *rawOpsCountingStore) OpHashes() []oplog.Hash {
+	s.opHashesCalls.Add(1)
+	return s.Store.OpHashes()
+}
+
+func (s *rawOpsCountingStore) GetOps(h oplog.Hash) ([][]byte, bool) {
+	s.getOpsCalls.Add(1)
+	return s.Store.GetOps(h)
+}
+
+type noopSnapshotSource struct{}
+
+func (noopSnapshotSource) Snapshot([]byte) (*extsub.ExternalSubSnapshot, error) {
+	return nil, nil
+}
+
+func TestServeGetBundleSkipsRawOpsForDeviceWithoutSnapshots(t *testing.T) {
+	t.Parallel()
+	fx := newScaledFixture(t, 2)
+	cs := &rawOpsCountingStore{Store: fx.store}
+
+	// Device bundle with DefaultCompiler.Snapshots == nil skips rawOps().
+	srvNoSnap, err := NewServer(ServerConfig{
+		NetworkID:     fx.tn.netID,
+		AuthorityID:   fx.tn.auth1ID,
+		SignKey:       fx.tn.auth1Sign,
+		IssuerKey:     fx.tn.issuer1,
+		ListenAddr:    "127.0.0.1:0",
+		Store:         cs,
+		Compiler:      &DefaultCompiler{Rand: realRand{}},
+		Clock:         fx.clk,
+		Rand:          realRand{},
+		Secrets:       fx.tn.secrets,
+		LeaseInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	devID := fx.devices[0]
+	if _, err := srvNoSnap.serveGetBundle(context.Background(), &sync.GetBundleRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: fx.tn.netID[:],
+		Audience:  sync.Audience{Kind: sync.AudienceDevice, ID: devID},
+	}); err != nil {
+		t.Fatalf("device serveGetBundle (no snapshots): %v", err)
+	}
+	if cs.opHashesCalls.Load() != 0 || cs.getOpsCalls.Load() != 0 {
+		t.Fatalf("device bundle without Snapshots called OpHashes=%d GetOps=%d, want 0/0",
+			cs.opHashesCalls.Load(), cs.getOpsCalls.Load())
+	}
+
+	// Node bundle still fetches rawOps() even without Snapshots.
+	if _, err := srvNoSnap.serveGetBundle(context.Background(), &sync.GetBundleRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: fx.tn.netID[:],
+		Audience:  sync.Audience{Kind: sync.AudienceNode, ID: fx.tn.nodeID[:]},
+	}); err != nil {
+		t.Fatalf("node serveGetBundle: %v", err)
+	}
+	if cs.opHashesCalls.Load() == 0 || cs.getOpsCalls.Load() == 0 {
+		t.Fatalf("node bundle skipped rawOps: OpHashes=%d GetOps=%d",
+			cs.opHashesCalls.Load(), cs.getOpsCalls.Load())
+	}
+
+	// Device bundle WITH DefaultCompiler.Snapshots != nil still fetches rawOps().
+	cs.opHashesCalls.Store(0)
+	cs.getOpsCalls.Store(0)
+	srvWithSnap, err := NewServer(ServerConfig{
+		NetworkID:     fx.tn.netID,
+		AuthorityID:   fx.tn.auth1ID,
+		SignKey:       fx.tn.auth1Sign,
+		IssuerKey:     fx.tn.issuer1,
+		ListenAddr:    "127.0.0.1:0",
+		Store:         cs,
+		Compiler:      &DefaultCompiler{Rand: realRand{}, Snapshots: noopSnapshotSource{}},
+		Clock:         fx.clk,
+		Rand:          realRand{},
+		Secrets:       fx.tn.secrets,
+		LeaseInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srvWithSnap.serveGetBundle(context.Background(), &sync.GetBundleRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: fx.tn.netID[:],
+		Audience:  sync.Audience{Kind: sync.AudienceDevice, ID: devID},
+	}); err != nil {
+		t.Fatalf("device serveGetBundle (with snapshots): %v", err)
+	}
+	if cs.opHashesCalls.Load() == 0 || cs.getOpsCalls.Load() == 0 {
+		t.Fatalf("device bundle with Snapshots skipped rawOps: OpHashes=%d GetOps=%d",
+			cs.opHashesCalls.Load(), cs.getOpsCalls.Load())
+	}
+}
+
+func TestAuthoritySnapshotConcurrencyAndRevocation(t *testing.T) {
+	t.Parallel()
+	fx := newScaledFixture(t, 4)
+	revDev := fx.devices[0]
+	ctrlDev := fx.devices[1]
+	_, revTok, err := sync.SubToken(fx.tn.secrets.SubSecret[:], fx.devUser[string(revDev)], revDev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ctrlTok, err := sync.SubToken(fx.tn.secrets.SubSecret[:], fx.devUser[string(ctrlDev)], ctrlDev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	getSub := func(tok string) int {
+		req := httptest.NewRequest(http.MethodGet, sync.PathGetSubscription+"/"+tok+"?format=links", nil)
+		rec := httptest.NewRecorder()
+		fx.srv.handleGetSubscription(rec, req)
+		return rec.Code
+	}
+
+	done := make(chan struct{})
+	errCh := make(chan error, 8)
+	var wg gosync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				if (id+i)%2 == 0 {
+					if code := getSub(ctrlTok); code != http.StatusOK {
+						errCh <- fmt.Errorf("ctrl sub status = %d, want 200", code)
+						return
+					}
+				} else {
+					_, err := fx.srv.serveGetBundle(context.Background(), &sync.GetBundleRequest{
+						Version:   sync.ProtocolVersion,
+						NetworkID: fx.tn.netID[:],
+						Audience:  sync.Audience{Kind: sync.AudienceDevice, ID: ctrlDev},
+					})
+					if err != nil {
+						errCh <- fmt.Errorf("ctrl bundle: %w", err)
+						return
+					}
+				}
+			}
+		}(g)
+	}
+
+	// Concurrently revoke revDev.
+	fx.clk.Advance(time.Second)
+	fx.builder.ingest(t, fx.store, oplog.EntityDevice, revDev, oplog.ActionRevoke, fx.clk.Now(), nil)
+
+	// Revoked device must immediately return 404 for subscription and ErrForbidden for bundle.
+	if code := getSub(revTok); code != http.StatusNotFound {
+		close(done)
+		wg.Wait()
+		t.Fatalf("revoked sub status = %d, want 404", code)
+	}
+	if _, err := fx.srv.serveGetBundle(context.Background(), &sync.GetBundleRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: fx.tn.netID[:],
+		Audience:  sync.Audience{Kind: sync.AudienceDevice, ID: revDev},
+	}); !errors.Is(err, sync.ErrForbidden) {
+		close(done)
+		wg.Wait()
+		t.Fatalf("revoked bundle err = %v, want ErrForbidden", err)
+	}
+
+	close(done)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }

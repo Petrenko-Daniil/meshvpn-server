@@ -540,6 +540,10 @@ func (s *staleRevokedStore) OplogState(_ hlc.Timestamp) (*oplog.State, error) {
 	return s.ost, nil
 }
 
+func (s *staleRevokedStore) OplogStateSnapshot(_ hlc.Timestamp) (*oplog.State, error) {
+	return s.ost, nil
+}
+
 func TestAuthenticateAndVerifyPeerRejectRevokedEntity(t *testing.T) {
 	t.Parallel()
 	tn := newTestNet(t)

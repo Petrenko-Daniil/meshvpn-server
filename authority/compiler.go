@@ -60,14 +60,15 @@ func (s SecretsSnapshot) LookupExtsubSecret(g uint64) ([]byte, error) {
 
 // BundleRequest carries the verified chain/oplog inputs passed to Compiler.CompileBundle.
 type BundleRequest struct {
-	NetworkID     chain.Hash
-	Audience      bundle.Audience
-	Seq           uint64
-	NowHLC        uint64
-	NotAfter      uint64
-	Chain         [][]byte
-	ChainHead     chain.Hash
-	ChainState    *chain.State
+	NetworkID  chain.Hash
+	Audience   bundle.Audience
+	Seq        uint64
+	NowHLC     uint64
+	NotAfter   uint64
+	Chain      [][]byte
+	ChainHead  chain.Hash
+	ChainState *chain.State
+	// OplogState may be an immutable shared snapshot; compilers must not mutate it.
 	OplogState    *oplog.State
 	CompiledState *compile.State
 	RawOps        [][]byte
@@ -76,11 +77,12 @@ type BundleRequest struct {
 
 // SubscriptionRequest carries the inputs passed to Compiler.CompileSubscription.
 type SubscriptionRequest struct {
-	NetworkID     chain.Hash
-	UserID        []byte
-	DeviceID      []byte
-	Format        string
-	NowHLC        uint64
+	NetworkID chain.Hash
+	UserID    []byte
+	DeviceID  []byte
+	Format    string
+	NowHLC    uint64
+	// OplogState may be an immutable shared snapshot; compilers must not mutate it.
 	OplogState    *oplog.State
 	CompiledState *compile.State
 	Secrets       SecretsSnapshot

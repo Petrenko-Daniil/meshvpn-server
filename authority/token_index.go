@@ -350,7 +350,7 @@ func (s *Server) snapshot(nowMs int64) (*authoritySnapshot, error) {
 			return cached, nil
 		}
 
-		ost, err := s.cfg.Store.OplogState(hlc.New(nowMs, 0))
+		ost, err := s.cfg.Store.OplogStateSnapshot(hlc.New(nowMs, 0))
 		if err != nil {
 			return nil, sync.ErrUnavailable
 		}

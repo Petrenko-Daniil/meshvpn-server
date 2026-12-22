@@ -938,7 +938,7 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 	nowHLC := hlc.New(nowMs, 0).Uint64()
 	notAfterHLC := hlc.New(nowMs+s.cfg.BundleTTL.Milliseconds(), 0).Uint64()
 
-	ost, err := s.cfg.Store.OplogState(hlc.New(nowMs, 0))
+	ost, err := s.cfg.Store.OplogStateSnapshot(hlc.New(nowMs, 0))
 	if err != nil {
 		return nil, sync.ErrUnavailable
 	}
@@ -971,9 +971,12 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 		return nil, err
 	}
 	chainState, _ := s.cfg.Store.ChainState(head)
-	// Node bundles carry the ops; device bundles need them for the seat
-	// projection of gateway exits (ADR-0032 §6) and never include them.
-	rawOps := s.rawOps()
+	// Node bundles carry the ops; device bundles only need them for the seat
+	// projection of gateway exits (ADR-0032 §6) when a snapshot source is active.
+	var rawOps [][]byte
+	if s.needsRawOps(req.Audience.Kind) {
+		rawOps = s.rawOps()
+	}
 
 	// §4.4 rule 3: monotonic Seq across authorities.
 	s.mu.Lock()
@@ -1160,7 +1163,7 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 			rateCharged = true
 		}
 
-		ost, err = s.cfg.Store.OplogState(hlc.New(nowMs, 0))
+		ost, err = s.cfg.Store.OplogStateSnapshot(hlc.New(nowMs, 0))
 		if err != nil {
 			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 			return
@@ -1371,11 +1374,19 @@ func (s *Server) authenticateRequestWithDevice(r *http.Request, allowBearer bool
 }
 
 func (s *Server) oplogState() (*oplog.State, error) {
-	st, err := s.cfg.Store.OplogState(hlc.New(s.cfg.Clock.Now(), 0))
+	st, err := s.cfg.Store.OplogStateSnapshot(hlc.New(s.cfg.Clock.Now(), 0))
 	if err != nil {
 		return nil, sync.ErrUnavailable
 	}
 	return st, nil
+}
+
+func (s *Server) needsRawOps(kind uint8) bool {
+	if kind != sync.AudienceDevice {
+		return true
+	}
+	dc, ok := s.cfg.Compiler.(*DefaultCompiler)
+	return !ok || dc.Snapshots != nil
 }
 
 func (s *Server) rawOps() [][]byte {
