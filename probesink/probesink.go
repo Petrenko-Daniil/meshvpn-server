@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -32,10 +33,13 @@ const (
 	// MaxHoldRate caps GET /hold rate (100 MiB/s).
 	MaxHoldRate = 100 << 20
 
-	defaultHoldSeconds = 30.0
-	defaultHoldRate    = 1024
-	holdTickInterval   = 50 * time.Millisecond
-	chunkSize          = 32 * 1024
+	defaultHoldSeconds       = 30.0
+	defaultHoldRate          = 1024
+	holdTickInterval         = 50 * time.Millisecond
+	chunkSize                = 32 * 1024
+	defaultReadHeaderTimeout = 5 * time.Second
+	defaultReadTimeout       = 10 * time.Second
+	defaultIdleTimeout       = 60 * time.Second
 )
 
 // StatsSnapshot holds privacy-preserving aggregate counters (no IPs or PII).
@@ -201,7 +205,7 @@ func (h *Handler) handleHold(w http.ResponseWriter, r *http.Request) {
 	seconds := defaultHoldSeconds
 	if raw := r.URL.Query().Get("seconds"); raw != "" {
 		parsed, err := strconv.ParseFloat(raw, 64)
-		if err != nil || parsed <= 0 || parsed > MaxHoldSeconds {
+		if err != nil || math.IsNaN(parsed) || parsed <= 0 || parsed > MaxHoldSeconds {
 			h.errCnt.Add(1)
 			http.Error(w, "invalid seconds", http.StatusBadRequest)
 			return
@@ -284,6 +288,10 @@ type Server struct {
 	srv     *http.Server
 	ln      net.Listener
 	wg      sync.WaitGroup
+	// Unexported HTTP server timeout overrides for loopback tests.
+	readHeaderTimeout time.Duration
+	readTimeout       time.Duration
+	idleTimeout       time.Duration
 }
 
 // NewServer constructs a probe-sink Server backed by handler.
@@ -312,9 +320,24 @@ func (s *Server) Start(listenAddr string, allowedOverlay *netip.Addr) error {
 	if err != nil {
 		return fmt.Errorf("probesink: listen %s: %w", listenAddr, err)
 	}
+	rht := s.readHeaderTimeout
+	if rht <= 0 {
+		rht = defaultReadHeaderTimeout
+	}
+	rt := s.readTimeout
+	if rt <= 0 {
+		rt = defaultReadTimeout
+	}
+	it := s.idleTimeout
+	if it <= 0 {
+		it = defaultIdleTimeout
+	}
 	srv := &http.Server{
 		Handler:           s.handler,
-		ReadHeaderTimeout: 5 * time.Second,
+		ReadHeaderTimeout: rht,
+		ReadTimeout:       rt,
+		IdleTimeout:       it,
+		// WriteTimeout is intentionally unset because GET /hold streams for up to MaxHoldSeconds.
 	}
 	s.mu.Lock()
 	s.ln = ln

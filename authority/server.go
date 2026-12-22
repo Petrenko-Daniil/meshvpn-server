@@ -90,7 +90,13 @@ type ServerConfig struct {
 	SubscriptionUpdateIntervalHours int
 }
 
-const defaultSubUpdateIntervalHours = 12
+const (
+	defaultSubUpdateIntervalHours = 12
+	defaultReadHeaderTimeout      = 5 * time.Second
+	defaultReadTimeout            = 15 * time.Second
+	defaultWriteTimeout           = 45 * time.Second
+	defaultIdleTimeout            = 60 * time.Second
+)
 
 // Server serves the six v1 authority endpoints over HTTPS/TLS 1.3 and runs
 // periodic and triggered anti-entropy sync against peer authorities.
@@ -125,16 +131,21 @@ type Server struct {
 	snapMu   gosync.RWMutex
 	snap     *authoritySnapshot
 
-	ln        net.Listener
-	httpSrv   *http.Server
-	pubLn     net.Listener
-	pubSrv    *http.Server
-	syncCh    chan struct{}
-	syncMu    gosync.Mutex
-	inFlight  map[string]bool
-	wg        gosync.WaitGroup
-	stopOnce  gosync.Once
-	cancelRun context.CancelFunc
+	ln      net.Listener
+	httpSrv *http.Server
+	pubLn   net.Listener
+	pubSrv  *http.Server
+	// Unexported HTTP server timeout overrides for loopback tests.
+	readHeaderTimeout time.Duration
+	readTimeout       time.Duration
+	writeTimeout      time.Duration
+	idleTimeout       time.Duration
+	syncCh            chan struct{}
+	syncMu            gosync.Mutex
+	inFlight          map[string]bool
+	wg                gosync.WaitGroup
+	stopOnce          gosync.Once
+	cancelRun         context.CancelFunc
 
 	leaseMu      gosync.Mutex
 	leaseCh      chan struct{}
@@ -318,6 +329,33 @@ func (s *Server) NotifySync() {
 	}
 }
 
+func (s *Server) newHTTPServer(handler http.Handler, tlsCfg *tls.Config) *http.Server {
+	rht := s.readHeaderTimeout
+	if rht <= 0 {
+		rht = defaultReadHeaderTimeout
+	}
+	rt := s.readTimeout
+	if rt <= 0 {
+		rt = defaultReadTimeout
+	}
+	wt := s.writeTimeout
+	if wt <= 0 {
+		wt = max(defaultWriteTimeout, s.cfg.SyncOpsTimeout+15*time.Second)
+	}
+	it := s.idleTimeout
+	if it <= 0 {
+		it = defaultIdleTimeout
+	}
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: rht,
+		ReadTimeout:       rt,
+		WriteTimeout:      wt,
+		IdleTimeout:       it,
+		TLSConfig:         tlsCfg,
+	}
+}
+
 // Start binds the TLS 1.3 HTTPS listener(s) and starts the peer sync loop.
 func (s *Server) Start(ctx context.Context) error {
 	leafReloader, err := newEd25519CertReloader(s.cfg.SignKey, s.cfg.Rand, s.cfg.Clock, s.log, defaultEd25519RenewBefore)
@@ -338,11 +376,7 @@ func (s *Server) Start(ctx context.Context) error {
 	s.mu.Lock()
 	s.ln = ln
 	s.cancelRun = cancel
-	s.httpSrv = &http.Server{
-		Handler:           s.Handler(),
-		ReadHeaderTimeout: 5 * time.Second,
-		TLSConfig:         tlsCfg,
-	}
+	s.httpSrv = s.newHTTPServer(s.Handler(), tlsCfg)
 	s.mu.Unlock()
 
 	s.wg.Add(1)
@@ -404,11 +438,7 @@ func (s *Server) startPublicSubListener(leafReloader *ed25519CertReloader) error
 
 	s.mu.Lock()
 	s.pubLn = ln
-	s.pubSrv = &http.Server{
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
-		TLSConfig:         pubTLSCfg,
-	}
+	s.pubSrv = s.newHTTPServer(mux, pubTLSCfg)
 	s.mu.Unlock()
 
 	s.wg.Add(1)
@@ -472,7 +502,7 @@ func (s *Server) handleSubmitOp(w http.ResponseWriter, r *http.Request) {
 		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed, Detail: "method must be POST"})
 		return
 	}
-	if !isCBORContentType(r.Header.Get("Content-Type")) {
+	if !hasSingleCBORContentType(r.Header) {
 		writeCBORError(w, &sync.Error{Code: sync.CodeUnsupportedMediaType, HTTPStatus: sync.HTTPStatusUnsupportedMediaType, Detail: "expected application/cbor"})
 		return
 	}
@@ -481,7 +511,23 @@ func (s *Server) handleSubmitOp(w http.ResponseWriter, r *http.Request) {
 		writeCBORError(w, authErr)
 		return
 	}
-	body, err := readLimitedBody(r.Body, sync.MaxSubmitOpRequestBytes)
+	// Reject unauthenticated/unauthorized callers before reading the body;
+	// bootstrap is only possible with an mTLS cert while the store has no head.
+	if authErr == nil {
+		switch caller.Role {
+		case sync.CallerAdmin, sync.CallerPeerAuthority:
+		case sync.CallerAnonymous:
+			writeCBORError(w, sync.ErrUnauthorized)
+			return
+		default:
+			writeCBORError(w, sync.ErrForbidden)
+			return
+		}
+	} else if _, hasHead := s.cfg.Store.ChainHead(); hasHead || r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+		writeCBORError(w, authErr)
+		return
+	}
+	body, err := readLimitedBody(w, r, sync.MaxSubmitOpRequestBytes)
 	if err != nil {
 		writeCBORError(w, err)
 		return
@@ -577,7 +623,7 @@ func (s *Server) handleCBORPost(w http.ResponseWriter, r *http.Request, maxBytes
 		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed, Detail: "method must be POST"})
 		return
 	}
-	if !isCBORContentType(r.Header.Get("Content-Type")) {
+	if !hasSingleCBORContentType(r.Header) {
 		writeCBORError(w, &sync.Error{Code: sync.CodeUnsupportedMediaType, HTTPStatus: sync.HTTPStatusUnsupportedMediaType, Detail: "expected application/cbor"})
 		return
 	}
@@ -586,7 +632,16 @@ func (s *Server) handleCBORPost(w http.ResponseWriter, r *http.Request, maxBytes
 		writeCBORError(w, authErr)
 		return
 	}
-	body, err := readLimitedBody(r.Body, maxBytes)
+	switch caller.Role {
+	case sync.CallerAdmin, sync.CallerPeerAuthority:
+	case sync.CallerAnonymous:
+		writeCBORError(w, sync.ErrUnauthorized)
+		return
+	default:
+		writeCBORError(w, sync.ErrForbidden)
+		return
+	}
+	body, err := readLimitedBody(w, r, maxBytes)
 	if err != nil {
 		writeCBORError(w, err)
 		return
@@ -609,7 +664,7 @@ func (s *Server) handleGetBundleChallenge(w http.ResponseWriter, r *http.Request
 		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed, Detail: "method must be POST"})
 		return
 	}
-	if !isCBORContentType(r.Header.Get("Content-Type")) {
+	if !hasSingleCBORContentType(r.Header) {
 		writeCBORError(w, &sync.Error{Code: sync.CodeUnsupportedMediaType, HTTPStatus: sync.HTTPStatusUnsupportedMediaType, Detail: "expected application/cbor"})
 		return
 	}
@@ -637,7 +692,7 @@ func (s *Server) handleGetBundleChallenge(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	raw, err := readLimitedBody(r.Body, sync.MaxGetBundleChallengeRequestBytes)
+	raw, err := readLimitedBody(w, r, sync.MaxGetBundleChallengeRequestBytes)
 	if err != nil {
 		writeCBORError(w, err)
 		return
@@ -695,7 +750,7 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed, Detail: "method must be POST"})
 		return
 	}
-	if !isCBORContentType(r.Header.Get("Content-Type")) {
+	if !hasSingleCBORContentType(r.Header) {
 		writeCBORError(w, &sync.Error{Code: sync.CodeUnsupportedMediaType, HTTPStatus: sync.HTTPStatusUnsupportedMediaType, Detail: "expected application/cbor"})
 		return
 	}
@@ -728,7 +783,7 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	raw, err := readLimitedBody(r.Body, sync.MaxGetBundleRequestBytes)
+	raw, err := readLimitedBody(w, r, sync.MaxGetBundleRequestBytes)
 	if err != nil {
 		writeCBORError(w, err)
 		return
@@ -1032,14 +1087,6 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.cfg.RateLimiter != nil {
-		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetSubscription, sync.CallerAnonymous, "tok:"+hash32Hex([]byte(token))); !ok {
-			w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
-			http.Error(w, "rate limited", http.StatusTooManyRequests)
-			return
-		}
-	}
-
 	format := r.URL.Query().Get("format")
 	if format == "" {
 		format = "links"
@@ -1048,6 +1095,11 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 	case "links", "xray", "singbox", "clash", "awg":
 	default:
 		http.Error(w, "unknown format", http.StatusBadRequest)
+		return
+	}
+
+	if len(token) != subTokenEncodedLen {
+		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
 
@@ -1062,6 +1114,16 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 	if !matched {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
+	}
+
+	// Charge per-token rate limit only for active tokens so arbitrary probes
+	// cannot grow core/sync.RateLimiter.buckets without bound.
+	if s.cfg.RateLimiter != nil {
+		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetSubscription, sync.CallerAnonymous, "tok:"+hash32Hex([]byte(token))); !ok {
+			w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
+			http.Error(w, "rate limited", http.StatusTooManyRequests)
+			return
+		}
 	}
 
 	ost, err := s.cfg.Store.OplogState(hlc.New(nowMs, 0))
@@ -1306,6 +1368,14 @@ func deriveBundleToken(subSecret, userID, deviceID []byte) ([]byte, string, erro
 	return sync.BundleToken(subSecret, userID, deviceID)
 }
 
+func hasSingleCBORContentType(h http.Header) bool {
+	vals := h.Values("Content-Type")
+	if len(vals) != 1 {
+		return false
+	}
+	return isCBORContentType(vals[0])
+}
+
 func isCBORContentType(ct string) bool {
 	if ct == "" {
 		return false
@@ -1322,13 +1392,21 @@ func parseBearerToken(authHdr string) string {
 	return strings.TrimSpace(authHdr[len(prefix):])
 }
 
-func readLimitedBody(r io.Reader, maxBytes int) ([]byte, error) {
-	b, err := io.ReadAll(io.LimitReader(r, int64(maxBytes)+1))
-	if err != nil {
-		return nil, &sync.Error{Code: sync.CodeBadCBOR, HTTPStatus: sync.HTTPStatusBadRequest, Detail: "read body failed"}
-	}
-	if len(b) > maxBytes {
+func readLimitedBody(w http.ResponseWriter, r *http.Request, maxBytes int) ([]byte, error) {
+	if r.ContentLength > int64(maxBytes) {
+		w.Header().Set("Connection", "close")
 		return nil, sync.ErrPayloadTooLarge
+	}
+	if r.Body == nil {
+		return nil, nil
+	}
+	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(maxBytes)))
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			return nil, sync.ErrPayloadTooLarge
+		}
+		return nil, &sync.Error{Code: sync.CodeBadCBOR, HTTPStatus: sync.HTTPStatusBadRequest, Detail: "read body failed"}
 	}
 	return b, nil
 }
