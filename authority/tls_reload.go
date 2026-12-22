@@ -1,10 +1,12 @@
 package authority
 
 import (
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	gosync "sync"
@@ -19,28 +21,30 @@ import (
 const (
 	defaultTLSCertCheckInterval = 5 * time.Second
 	defaultEd25519RenewBefore   = 30 * 24 * time.Hour
+	maxTLSCertFileBytes         = 1 << 20 // 1 MiB
 )
 
-type fileStamp struct {
-	modTime time.Time
-	size    int64
-}
-
-func (a fileStamp) equal(b fileStamp) bool {
-	return a.size == b.size && a.modTime.Equal(b.modTime)
-}
-
-func statFileStamp(path string) (fileStamp, error) {
-	info, err := os.Stat(path)
+func readFileWithDigest(path string) ([]byte, [sha256.Size]byte, error) {
+	f, err := os.Open(path) //nolint:gosec // G304: operator-configured TLS cert/key path
 	if err != nil {
-		return fileStamp{}, err
+		return nil, [sha256.Size]byte{}, err
 	}
-	return fileStamp{modTime: info.ModTime(), size: info.Size()}, nil
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, maxTLSCertFileBytes+1))
+	if err != nil {
+		return nil, [sha256.Size]byte{}, err
+	}
+	if len(data) > maxTLSCertFileBytes {
+		return nil, [sha256.Size]byte{}, fmt.Errorf("file exceeds %d bytes", maxTLSCertFileBytes)
+	}
+	return data, sha256.Sum256(data), nil
 }
 
 // fileCertReloader caches a TLS certificate/key pair loaded from disk and
-// checks mtime/size at most once per checkInterval. On reload errors it keeps
-// serving the last valid certificate and logs a warning.
+// compares SHA-256 content digests at most once per checkInterval so atomic
+// symlink swaps and same-mtime/same-size replacements are always detected.
+// On reload errors it keeps serving the last valid certificate and logs a
+// warning.
 type fileCertReloader struct {
 	certPath      string
 	keyPath       string
@@ -51,9 +55,9 @@ type fileCertReloader struct {
 	cur       atomic.Pointer[tls.Certificate]
 	lastCheck atomic.Int64 // unix ms from clock.Now()
 
-	mu        gosync.Mutex
-	certStamp fileStamp
-	keyStamp  fileStamp
+	mu         gosync.Mutex
+	certDigest [sha256.Size]byte
+	keyDigest  [sha256.Size]byte
 }
 
 func newFileCertReloader(certPath, keyPath string, clock env.Clock, log *slog.Logger, checkInterval time.Duration) (*fileCertReloader, error) {
@@ -66,17 +70,16 @@ func newFileCertReloader(certPath, keyPath string, clock env.Clock, log *slog.Lo
 	if log == nil {
 		log = slog.Default()
 	}
-	// Stat before loading so any write racing with the initial read is caught
-	// on the next check instead of being masked by a post-read stamp.
-	cs, err := statFileStamp(certPath)
+	certPEM, cd, err := readFileWithDigest(certPath)
 	if err != nil {
-		return nil, fmt.Errorf("authority: stat public tls cert: %w", err)
+		return nil, fmt.Errorf("authority: read public tls cert: %w", err)
 	}
-	ks, err := statFileStamp(keyPath)
+	keyPEM, kd, err := readFileWithDigest(keyPath)
 	if err != nil {
-		return nil, fmt.Errorf("authority: stat public tls key: %w", err)
+		return nil, fmt.Errorf("authority: read public tls key: %w", err)
 	}
-	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	defer clear(keyPEM)
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		return nil, fmt.Errorf("authority: load public tls cert: %w", err)
 	}
@@ -86,8 +89,8 @@ func newFileCertReloader(certPath, keyPath string, clock env.Clock, log *slog.Lo
 		clock:         clock,
 		log:           log,
 		checkInterval: checkInterval,
-		certStamp:     cs,
-		keyStamp:      ks,
+		certDigest:    cd,
+		keyDigest:     kd,
 	}
 	r.cur.Store(&cert)
 	r.lastCheck.Store(clock.Now())
@@ -109,27 +112,28 @@ func (r *fileCertReloader) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certific
 	}
 	r.lastCheck.Store(now)
 
-	cs, err := statFileStamp(r.certPath)
+	certPEM, cd, err := readFileWithDigest(r.certPath)
 	if err != nil {
-		r.log.Warn("authority: stat public tls cert failed, keeping previous", "err", err)
+		r.log.Warn("authority: read public tls cert failed, keeping previous", "err", err)
 		return r.cur.Load(), nil
 	}
-	ks, err := statFileStamp(r.keyPath)
+	keyPEM, kd, err := readFileWithDigest(r.keyPath)
 	if err != nil {
-		r.log.Warn("authority: stat public tls key failed, keeping previous", "err", err)
+		r.log.Warn("authority: read public tls key failed, keeping previous", "err", err)
 		return r.cur.Load(), nil
 	}
-	if cs.equal(r.certStamp) && ks.equal(r.keyStamp) {
+	defer clear(keyPEM)
+	if cd == r.certDigest && kd == r.keyDigest {
 		return r.cur.Load(), nil
 	}
 
-	cert, err := tls.LoadX509KeyPair(r.certPath, r.keyPath)
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		r.log.Warn("authority: reload public tls cert failed, keeping previous", "err", err)
 		return r.cur.Load(), nil
 	}
-	r.certStamp = cs
-	r.keyStamp = ks
+	r.certDigest = cd
+	r.keyDigest = kd
 	r.cur.Store(&cert)
 	return &cert, nil
 }
