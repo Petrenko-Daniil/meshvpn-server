@@ -877,6 +877,98 @@ SS
   assert_contains "$unit_txt" "StateDirectoryMode=0700" "custom /var/lib data-dir keeps StateDirectoryMode"
 }
 
+test_authority_random_port_persistence() {
+  local env_dir
+  env_dir="$(make_env random_port)"
+  write_stubs "$env_dir"
+
+  # 1. Fresh entry install without --authority-listen picks a random high port and persists it.
+  local out1 cfg1 port1 manifest1
+  out1="$(PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority,node \
+    --entry \
+    --firewall nft)"
+  cfg1="$(cat "${env_dir}/root/etc/meshd/config.json")"
+  port1="$(sed -n -E 's/.*"listen_addr": "127\.0\.0\.1:([0-9]+)".*/\1/p' <<<"$cfg1" | head -n1)"
+  if [[ ! "$port1" =~ ^[0-9]+$ ]] || (( 10#$port1 < 10000 || 10#$port1 > 32767 )); then
+    printf 'FAIL: expected random high authority port in [10000,32767], got %q\n' "$port1" >&2
+    return 1
+  fi
+  assert_contains "$out1" "authority_listen=127.0.0.1:${port1}" "prints chosen authority_listen"
+  manifest1="$(cat "${env_dir}/root/var/lib/meshd/.install-manifest")"
+  assert_contains "$manifest1" "authority_port=${port1}" "persists authority_port in manifest"
+
+  # 2. Reinstall without --authority-listen keeps the persisted port and does not restart.
+  cat >"${env_dir}/state/ss.out" <<SS
+tcp LISTEN 0 4096 127.0.0.1:${port1} 0.0.0.0:* users:(("meshd",pid=100,fd=3))
+SS
+  printf 'MARKER\n' >>"${env_dir}/logs/systemctl.log"
+  PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority,node \
+    --entry \
+    --firewall nft >/dev/null
+  assert_contains "$(cat "${env_dir}/root/etc/meshd/config.json")" "\"listen_addr\": \"127.0.0.1:${port1}\"" "reinstall keeps persisted port"
+  assert_not_contains "$(sed -n '/^MARKER$/,$p' "${env_dir}/logs/systemctl.log")" "systemctl restart" "reinstall with unchanged port does not restart"
+
+  # 3. Existing install without authority_port in manifest keeps its config.json port
+  #    (even with a nested object containing listen_addr before it).
+  local env2
+  env2="$(make_env legacy_port)"
+  write_stubs "$env2"
+  mkdir -p "${env2}/root/etc/meshd" "${env2}/root/var/lib/meshd"
+  printf 'config_file=/etc/meshd/config.json\n' >"${env2}/root/var/lib/meshd/.install-manifest"
+  cat >"${env2}/root/etc/meshd/config.json" <<'JSON'
+{
+  "authority": {
+    "probe_sink": {"listen_addr": "127.0.0.1:9999"},
+    "listen_addr": "127.0.0.1:8443"
+  }
+}
+JSON
+  PATH="${env2}/bin:$PATH" MESHD_ROOT="${env2}/root" "$INSTALL_SH" \
+    --binary "${env2}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority,node \
+    --entry \
+    --firewall none \
+    --no-start >/dev/null
+  assert_contains "$(cat "${env2}/root/etc/meshd/config.json")" '"listen_addr": "127.0.0.1:8443"' "legacy install keeps 8443"
+  assert_contains "$(cat "${env2}/root/var/lib/meshd/.install-manifest")" "authority_port=8443" "legacy install persists 8443"
+
+  # 4. Non-entry authority without --authority-listen opens its chosen port and keeps it on reinstall.
+  local env3 port3
+  env3="$(make_env auth_only_port)"
+  write_stubs "$env3"
+  PATH="${env3}/bin:$PATH" MESHD_ROOT="${env3}/root" "$INSTALL_SH" \
+    --binary "${env3}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority \
+    --firewall nft \
+    --no-start >/dev/null
+  port3="$(sed -n 's/^authority_port=//p' "${env3}/root/var/lib/meshd/.install-manifest" | head -n1)"
+  if [[ ! "$port3" =~ ^[0-9]+$ ]] || (( 10#$port3 < 10000 || 10#$port3 > 32767 )); then
+    printf 'FAIL: expected random high port for authority-only, got %q\n' "$port3" >&2
+    return 1
+  fi
+  assert_contains "$(cat "${env3}/root/etc/meshd/config.json")" "\"listen_addr\": \"0.0.0.0:${port3}\"" "authority-only binds 0.0.0.0:<random>"
+  assert_contains "$(cat "${env3}/logs/nft.log")" "nft add rule inet meshd input tcp dport ${port3} accept" "nft opens random authority port"
+
+  # 5. Explicit --authority-listen overrides and updates the persisted port.
+  PATH="${env3}/bin:$PATH" MESHD_ROOT="${env3}/root" "$INSTALL_SH" \
+    --binary "${env3}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority \
+    --authority-listen 192.0.2.10:19443 \
+    --firewall nft \
+    --no-start >/dev/null
+  assert_eq "19443" "$(sed -n 's/^authority_port=//p' "${env3}/root/var/lib/meshd/.install-manifest")" "explicit flag updates authority_port"
+  assert_eq "1" "$(grep -c '^authority_port=' "${env3}/root/var/lib/meshd/.install-manifest")" "single authority_port entry"
+}
+
 run_test "dry_run" test_dry_run
 run_test "install_idempotent_and_uninstall_nft" test_install_idempotent_and_uninstall_nft
 run_test "one_pass_pending_install" test_one_pass_pending_install
@@ -887,6 +979,7 @@ run_test "ufw_install_and_uninstall" test_ufw_install_and_uninstall
 run_test "pending_files_uninstall" test_pending_files_uninstall
 run_test "bootstrap_admin" test_bootstrap_admin
 run_test "defects_regression" test_defects_regression
+run_test "authority_random_port_persistence" test_authority_random_port_persistence
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

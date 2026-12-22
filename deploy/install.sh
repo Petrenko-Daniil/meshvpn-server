@@ -58,7 +58,7 @@ Options:
   --network-id HEX             64 lowercase hex network_id (optional; uses --network-id-file for one-pass install if omitted)
   --network-id-file PATH       Path inside MESHD_ROOT for network_id file (default: <config-dir>/network_id when --network-id is omitted)
   --secrets-file PATH          Path inside MESHD_ROOT for 0600 authority secrets JSON (default: <config-dir>/authority-secrets.json in pending mode)
-  --authority-listen HOST:PORT Authority HTTPS listen address (default: 127.0.0.1:8443 on entry node, else 0.0.0.0:8443)
+  --authority-listen HOST:PORT Authority HTTPS listen address (default: 127.0.0.1:<random high port> on entry node, else 0.0.0.0:<random high port>; persisted across reinstalls)
   --public-sub-listen ADDR     Optional public subscription listener (forbidden on entry nodes)
   --authority-peer SPEC        Peer authority URL[|signkey=HEX|nodeid=HEX] (repeatable)
   --node-authority SPEC        Upstream authority URL[|signkey=HEX|nodeid=HEX] (repeatable)
@@ -370,6 +370,97 @@ manifest_add() {
   fi
 }
 
+manifest_set() {
+  local key="$1" val="$2"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "[dry-run] record in manifest: ${key}=${val}"
+    return 0
+  fi
+  mkdir -p "$(dirname "$MANIFEST_PATH")"
+  chmod 0700 "$(dirname "$MANIFEST_PATH")" || true
+  if [[ -f "$MANIFEST_PATH" ]]; then
+    local tmp="${MANIFEST_PATH}.tmp.$$"
+    grep -v "^${key}=" "$MANIFEST_PATH" >"$tmp" || true
+    printf '%s=%s\n' "$key" "$val" >>"$tmp"
+    chmod 0600 "$tmp"
+    mv -f "$tmp" "$MANIFEST_PATH"
+  else
+    printf '%s=%s\n' "$key" "$val" >"$MANIFEST_PATH"
+    chmod 0600 "$MANIFEST_PATH"
+  fi
+}
+
+# Read authority.listen_addr from existing config.json at brace depth 1.
+config_get_authority_listen() {
+  local cfg_path="${CONFIG_DIR}/config.json"
+  [[ -f "$cfg_path" ]] || return 0
+  awk '
+    BEGIN { buf="" }
+    { buf = buf $0 "\n" }
+    END {
+      if (!match(buf, /"authority"[[:space:]]*:[[:space:]]*\{/)) exit
+      s = substr(buf, RSTART + RLENGTH - 1)
+      depth = 0; in_str = 0; esc = 0
+      n = length(s)
+      for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (in_str) {
+          if (esc) { esc = 0; continue }
+          if (c == "\\") { esc = 1; continue }
+          if (c == "\"") in_str = 0
+          continue
+        }
+        if (c == "\"") {
+          if (depth == 1 && substr(s, i, 13) == "\"listen_addr\"") {
+            rest = substr(s, i + 13)
+            if (match(rest, /^[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+              val = substr(rest, RSTART, RLENGTH)
+              sub(/^[[:space:]]*:[[:space:]]*"/, "", val)
+              sub(/"$/, "", val)
+              print val
+              exit
+            }
+          }
+          in_str = 1
+          continue
+        }
+        if (c == "{") depth++
+        else if (c == "}") {
+          depth--
+          if (depth == 0) exit
+        }
+      }
+    }
+  ' "$cfg_path"
+}
+
+rand_high_port() {
+  local raw
+  raw="$(od -An -N2 -tu2 /dev/urandom | tr -d '[:space:]')"
+  printf '%d\n' "$((10000 + (raw % 22768)))"
+}
+
+pick_authority_port() {
+  local host="$1"
+  if [[ "$DRY_RUN" -eq 1 ]] || ! command -v ss >/dev/null 2>&1; then
+    rand_high_port
+    return 0
+  fi
+  local ss_out our_active=0 attempt cand
+  ss_out="$(ss -H -lntup 2>/dev/null || ss -H -lntu 2>/dev/null || true)"
+  if is_our_service_active; then
+    our_active=1
+  fi
+  for (( attempt = 0; attempt < 20; attempt++ )); do
+    cand="$(rand_high_port)"
+    if ! find_port_conflict "$ss_out" "$our_active" "tcp" "$host" "$cand" >/dev/null; then
+      printf '%d\n' "$cand"
+      return 0
+    fi
+  done
+  die "failed to find an unused high TCP port for authority listener"
+}
+
 detect_firewall() {
   case "$FIREWALL_MODE" in
     none)
@@ -447,6 +538,35 @@ extract_ss_host_port() {
   printf '%s\t%s\n' "$host" "$port"
 }
 
+find_port_conflict() {
+  local ss_out="$1" our_active="$2" proto="$3" want_host="$4" want_port="$5"
+  local line lproto laddr_raw lhost lport conflict
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    lproto="$(awk '{print $1}' <<<"$line")"
+    lproto="${lproto,,}"
+    [[ "$lproto" == "$proto" || "$lproto" == "${proto}6" ]] || continue
+    laddr_raw="$(awk '{print $5}' <<<"$line")"
+    if ! IFS=$'\t' read -r lhost lport <<<"$(extract_ss_host_port "$laddr_raw")"; then
+      continue
+    fi
+    [[ "$lport" == "$want_port" ]] || continue
+
+    conflict=0
+    if is_wildcard_host "$want_host" || is_wildcard_host "$lhost" || [[ "$want_host" == "$lhost" ]]; then
+      conflict=1
+    fi
+    if [[ "$conflict" -eq 1 ]]; then
+      if [[ "$our_active" -eq 1 && "$line" == *'("meshd",'* ]]; then
+        continue
+      fi
+      printf '%s\n' "$line"
+      return 0
+    fi
+  done <<<"$ss_out"
+  return 1
+}
+
 check_ports_available() {
   local -a specs=("$@")
   if [[ ${#specs[@]} -eq 0 ]]; then
@@ -468,32 +588,12 @@ check_ports_available() {
     our_active=1
   fi
 
-  local sp proto want_host want_port
+  local sp proto want_host want_port conflict_line
   for sp in "${specs[@]}"; do
     IFS='/' read -r proto want_host want_port <<<"$sp"
-    while IFS= read -r line; do
-      [[ -z "$line" ]] && continue
-      local lproto laddr_raw lhost lport
-      lproto="$(awk '{print $1}' <<<"$line")"
-      lproto="${lproto,,}"
-      [[ "$lproto" == "$proto" || "$lproto" == "${proto}6" ]] || continue
-      laddr_raw="$(awk '{print $5}' <<<"$line")"
-      if ! IFS=$'\t' read -r lhost lport <<<"$(extract_ss_host_port "$laddr_raw")"; then
-        continue
-      fi
-      [[ "$lport" == "$want_port" ]] || continue
-
-      local conflict=0
-      if is_wildcard_host "$want_host" || is_wildcard_host "$lhost" || [[ "$want_host" == "$lhost" ]]; then
-        conflict=1
-      fi
-      if [[ "$conflict" -eq 1 ]]; then
-        if [[ "$our_active" -eq 1 && "$line" == *'("meshd",'* ]]; then
-          continue
-        fi
-        die "port ${proto}/${want_port} (bind ${want_host}) is already in use: ${line}"
-      fi
-    done <<<"$ss_out"
+    if conflict_line="$(find_port_conflict "$ss_out" "$our_active" "$proto" "$want_host" "$want_port")"; then
+      die "port ${proto}/${want_port} (bind ${want_host}) is already in use: ${conflict_line}"
+    fi
   done
 }
 
@@ -864,10 +964,31 @@ do_install() {
   esac
 
   if [[ "$has_auth" -eq 1 && -z "$AUTHORITY_LISTEN" ]]; then
+    local default_auth_host="0.0.0.0"
     if [[ "$has_node" -eq 1 && "$IS_ENTRY" -eq 1 ]]; then
-      AUTHORITY_LISTEN="127.0.0.1:8443"
+      default_auth_host="127.0.0.1"
+    fi
+    local saved_port="" existing_listen="" existing_port=""
+    saved_port="$(manifest_get "authority_port" | head -n1)"
+    if [[ ! "$saved_port" =~ ^[0-9]+$ ]] || (( 10#$saved_port < 1 || 10#$saved_port > 65535 )); then
+      saved_port=""
     else
-      AUTHORITY_LISTEN="0.0.0.0:8443"
+      saved_port="$((10#$saved_port))"
+    fi
+    existing_listen="$(config_get_authority_listen)"
+    if [[ -n "$existing_listen" ]]; then
+      if IFS=$'\t' read -r _ existing_port <<<"$(split_host_port "$existing_listen")"; then
+        if [[ -z "$saved_port" || "$existing_port" == "$saved_port" ]]; then
+          AUTHORITY_LISTEN="$existing_listen"
+        fi
+      fi
+    fi
+    if [[ -z "$AUTHORITY_LISTEN" ]]; then
+      if [[ -n "$saved_port" ]]; then
+        AUTHORITY_LISTEN="${default_auth_host}:${saved_port}"
+      else
+        AUTHORITY_LISTEN="${default_auth_host}:$(pick_authority_port "$default_auth_host")"
+      fi
     fi
   fi
 
@@ -1051,6 +1172,9 @@ do_install() {
     cfg_changed=1
   fi
   manifest_add "config_file" "${CONFIG_DIR_REL}/config.json"
+  if [[ "$has_auth" -eq 1 ]]; then
+    manifest_set "authority_port" "$auth_port"
+  fi
 
   # 5. Install hardened systemd unit.
   local unit_content unit_changed=0
@@ -1103,6 +1227,9 @@ do_install() {
   # 8. Print public identity for the admin.
   log ""
   log "=== meshd public identity ==="
+  if [[ "$has_auth" -eq 1 ]]; then
+    log "authority_listen=${AUTHORITY_LISTEN}"
+  fi
   if [[ "$DRY_RUN" -eq 1 ]]; then
     log "[dry-run] would print public keys from ${pub_json_path}"
   elif [[ -n "$pub_json" ]]; then
