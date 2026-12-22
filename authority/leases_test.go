@@ -98,7 +98,7 @@ func awgPeers(t *testing.T, s *Server, nodeID []byte) map[string]netip.Addr {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ns, err := compile.NodeSlots(cst, issuerSecretsFromSnapshot(s.secrets), nodeID, s.cfg.Clock.Now()/1000)
+	ns, err := compile.NodeSlots(cst, issuerSecretsFromSnapshot(s.secrets, s.cfg.Clock.Now()), nodeID, s.cfg.Clock.Now()/1000)
 	if err != nil {
 		t.Fatal(err)
 	}

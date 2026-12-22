@@ -1034,6 +1034,107 @@ func BenchmarkRejectInvalidSubToken(b *testing.B) {
 	}
 }
 
+func TestNodeBundlePrevCredSecretGraceWindow(t *testing.T) {
+	t.Parallel()
+	fx := newScaledFixture(t, 1)
+	baseSec := fx.clk.Now() / 1000
+	fx.clk.Set(baseSec * 1000)
+
+	master := bytes.Repeat([]byte{0x77}, 32)
+	prevCred, err := creds.CredSecret(master, fx.tn.netID[:], 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	curCred, err := creds.CredSecret(master, fx.tn.netID[:], 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prevArr [32]byte
+	copy(prevArr[:], prevCred)
+
+	rotated := fx.tn.secrets
+	rotated.SecretGen = 2
+	rotated.HasCredSecret = true
+	rotated.PrevCredSecret = &prevArr
+	copy(rotated.CredSecret[:], curCred)
+	rotated.GRotatedAtUnix = uint64(baseSec) //nolint:gosec // Unix seconds from test clock
+	rotated.GGraceSec = 60
+	fx.srv.UpdateSecrets(rotated)
+
+	fetchKeys := func(t *testing.T, atSec int64) map[uint64][]byte {
+		t.Helper()
+		fx.clk.Set(atSec * 1000)
+		resp, err := fx.srv.serveGetBundle(context.Background(), &sync.GetBundleRequest{
+			Version:   1,
+			NetworkID: fx.tn.netID[:],
+			Audience:  sync.Audience{Kind: sync.AudienceNode, ID: fx.tn.nodeID[:]},
+		})
+		if err != nil || resp.Status != sync.BundleOK {
+			t.Fatalf("serveGetBundle(at=%d) = %+v, %v", atSec, resp, err)
+		}
+		ver, err := bundle.Verify(resp.Bundle, bundle.Recipient{
+			NetworkID: fx.tn.netID[:],
+			Kind:      bundle.AudienceNode,
+			ID:        fx.tn.nodeID[:],
+			BoxKey:    fx.tn.nodeBoxSK[:],
+		}, nil, hlc.New(fx.clk.Now(), 0).Uint64())
+		if err != nil {
+			t.Fatalf("bundle.Verify(at=%d): %v", atSec, err)
+		}
+		out := make(map[uint64][]byte, len(ver.NodeKeys))
+		for _, nk := range ver.NodeKeys {
+			k := nk.Key
+			out[nk.Generation] = k[:]
+		}
+		return out
+	}
+
+	wantPrevKey, err := creds.NodeKey(prevCred, fx.tn.nodeID[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCurKey, err := creds.NodeKey(curCred, fx.tn.nodeID[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Before expiry (last active second: rotated_at + grace - 1).
+	if got := fetchKeys(t, baseSec+59); len(got) != 2 || !bytes.Equal(got[1], wantPrevKey) || !bytes.Equal(got[2], wantCurKey) {
+		t.Fatalf("keys before expiry = %v, want gens 1 and 2 matching derived K_N", got)
+	}
+	if cs := issuerSecretsFromSnapshot(rotated, (baseSec+59)*1000).CredSecrets; len(cs) != 2 || !bytes.Equal(cs[1], prevCred) {
+		t.Fatalf("issuerSecretsFromSnapshot before expiry missing prev gen: len=%d", len(cs))
+	}
+
+	// At exact expiry (exclusive bound: now == rotated_at + grace).
+	if got := fetchKeys(t, baseSec+60); len(got) != 1 || !bytes.Equal(got[2], wantCurKey) {
+		t.Fatalf("keys at exact expiry = %v, want only gen 2", got)
+	}
+	if cs := issuerSecretsFromSnapshot(rotated, (baseSec+60)*1000).CredSecrets; len(cs) != 1 {
+		t.Fatalf("issuerSecretsFromSnapshot at exact expiry = %d entries, want 1", len(cs))
+	}
+
+	// After expiry.
+	if got := fetchKeys(t, baseSec+120); len(got) != 1 || !bytes.Equal(got[2], wantCurKey) {
+		t.Fatalf("keys after expiry = %v, want only gen 2", got)
+	}
+
+	// Zero grace immediately omits K_N[g-1].
+	noGrace := rotated
+	noGrace.GGraceSec = 0
+	fx.srv.UpdateSecrets(noGrace)
+	if got := fetchKeys(t, baseSec); len(got) != 1 || !bytes.Equal(got[2], wantCurKey) {
+		t.Fatalf("keys with zero grace = %v, want only gen 2", got)
+	}
+
+	// Overflow guard for GGraceSec = math.MaxUint64.
+	maxGrace := rotated
+	maxGrace.GGraceSec = math.MaxUint64
+	if !isPrevCredSecretActive(maxGrace, baseSec*1000) {
+		t.Fatal("expected prev cred secret active with MaxUint64 grace")
+	}
+}
+
 func BenchmarkLookupValidBundleToken(b *testing.B) {
 	fx := newScaledFixture(b, 1000)
 	snap, err := fx.srv.snapshot(fx.clk.Now())

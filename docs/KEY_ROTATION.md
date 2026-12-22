@@ -136,7 +136,7 @@ All secret hex values are 64 lowercase hex characters (32 bytes). `secrets_file`
 
 ### Fields with previous-generation overlap
 
-- **`cred_secret_hex` / `prev_cred_secret_hex`** (+ `g_rotated_at_unix`, `g_grace_sec`): when `secret_gen >= 1` and `prev_cred_secret_hex` is set, `authority/default_compiler.go` seals `K_N[g-1]` alongside `K_N[g]` into node bundle `NodeKeys` and populates `CredSecrets[g-1]`. Note that `default_compiler.go` does not gate `K_N[g-1]` on `g_grace_sec` itself; nodes delete `K_N[g-1]` once `now >= g_rotated_at_unix + g_grace_sec` (`node/daemon.go`), and `g_grace` does not apply to `awg` (ADR-0030).
+- **`cred_secret_hex` / `prev_cred_secret_hex`** (+ `g_rotated_at_unix`, `g_grace_sec`): when `secret_gen >= 1` and `prev_cred_secret_hex` is set, `authority/default_compiler.go` seals `K_N[g-1]` alongside `K_N[g]` into node bundle `NodeKeys` (and populates `CredSecrets[g-1]`) only while `now < g_rotated_at_unix + g_grace_sec`. Nodes delete `K_N[g-1]` once `now >= g_rotated_at_unix + g_grace_sec` (`node/daemon.go`), and `g_grace` does not apply to `awg` (ADR-0030).
 - **`sub_secret_hex` / `prev_sub_secret_hex`** (+ `g_rotated_at_unix`, `g_grace_sec`): `authority/token_index.go` accepts `prev_sub_secret_hex` for generation `secret_gen - 1` only when `secret_gen >= 1`, `g_grace_sec > 0`, and `g_rotated_at_unix <= now < g_rotated_at_unix + g_grace_sec`.
 - **`extsub_secret_hex` / `prev_extsub_secret_hex`**: `LookupExtsubSecret` returns `prev_extsub_secret_hex` when queried for generation `secret_gen - 1` (`secret_gen >= 1`).
 

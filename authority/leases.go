@@ -108,7 +108,7 @@ func (s *Server) AllocateLeasesOnce(ctx context.Context) (LeaseReport, error) {
 		return rep, fmt.Errorf("authority: lease state: %w", err)
 	}
 	nowMs := s.cfg.Clock.Now()
-	acts, planErr := compile.PlanLeases(st, issuerSecretsFromSnapshot(sec), nowMs/1000, compile.LeasePlanOptions{
+	acts, planErr := compile.PlanLeases(st, issuerSecretsFromSnapshot(sec, nowMs), nowMs/1000, compile.LeasePlanOptions{
 		ReleaseAfter: uint64(s.cfg.LeaseReleaseAfter / time.Second), //nolint:gosec // G115: positive duration
 	})
 	if planErr != nil {

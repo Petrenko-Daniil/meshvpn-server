@@ -92,9 +92,10 @@ func (c *DefaultCompiler) compileNodeBundle(req BundleRequest) (*bundle.NetworkB
 		copy(boxPK[:], boxPubRaw)
 	}
 
+	nowMs := hlc.FromUint64(req.NowHLC).Physical()
 	var nodeKeys []bundle.NodeKeyBox
 	if req.Secrets.HasCredSecret && len(boxPubRaw) == crypto.BoxKeySize {
-		if req.Secrets.PrevCredSecret != nil && req.Secrets.SecretGen >= 1 {
+		if isPrevCredSecretActive(req.Secrets, nowMs) {
 			rawPrev, err := creds.NodeKey(req.Secrets.PrevCredSecret[:], nodeID)
 			if err != nil {
 				return nil, err
@@ -129,8 +130,8 @@ func (c *DefaultCompiler) compileNodeBundle(req BundleRequest) (*bundle.NetworkB
 
 	var nodeSlots *bundle.NodeSlots
 	if req.Secrets.HasPseudoSecret {
-		nowUnixSec := hlc.FromUint64(req.NowHLC).Physical() / 1000
-		slots, err := compile.NodeSlots(st, issuerSecretsFromSnapshot(req.Secrets), nodeID, nowUnixSec)
+		nowUnixSec := nowMs / 1000
+		slots, err := compile.NodeSlots(st, issuerSecretsFromSnapshot(req.Secrets, nowMs), nodeID, nowUnixSec)
 		if err != nil {
 			return nil, fmt.Errorf("authority: compile node slots: %w", err)
 		}
@@ -252,7 +253,8 @@ func (c *DefaultCompiler) compileDeviceBundle(req BundleRequest) (*bundle.Networ
 	if err != nil {
 		return nil, err
 	}
-	nowUnixSec := hlc.FromUint64(req.NowHLC).Physical() / 1000
+	nowMs := hlc.FromUint64(req.NowHLC).Physical()
+	nowUnixSec := nowMs / 1000
 	vin, err := c.viewInput(st, bundle.VariantLogical)
 	if err != nil {
 		return nil, err
@@ -260,7 +262,7 @@ func (c *DefaultCompiler) compileDeviceBundle(req BundleRequest) (*bundle.Networ
 	if vin.Gateway, err = c.gatewaySeats(req); err != nil {
 		return nil, fmt.Errorf("authority: gateway seats: %w", err)
 	}
-	view, dc, err := compile.DeviceBundle(st, issuerSecretsFromSnapshot(req.Secrets), devID, vin, nowUnixSec)
+	view, dc, err := compile.DeviceBundle(st, issuerSecretsFromSnapshot(req.Secrets, nowMs), devID, vin, nowUnixSec)
 	if err != nil {
 		return nil, fmt.Errorf("authority: compile device bundle: %w", err)
 	}
@@ -319,12 +321,13 @@ func (c *DefaultCompiler) CompileSubscription(_ context.Context, req Subscriptio
 			return nil, "", err
 		}
 	}
-	nowUnixSec := hlc.FromUint64(req.NowHLC).Physical() / 1000
+	nowMs := hlc.FromUint64(req.NowHLC).Physical()
+	nowUnixSec := nowMs / 1000
 	vin, err := c.viewInput(st, bundle.VariantLogical)
 	if err != nil {
 		return nil, "", err
 	}
-	view, dc, err := compile.DeviceBundle(st, issuerSecretsFromSnapshot(req.Secrets), devID, vin, nowUnixSec)
+	view, dc, err := compile.DeviceBundle(st, issuerSecretsFromSnapshot(req.Secrets, nowMs), devID, vin, nowUnixSec)
 	if err != nil {
 		return nil, "", fmt.Errorf("authority: compile subscription bundle: %w", err)
 	}
@@ -400,11 +403,11 @@ func resolveSubDeviceID(st *compile.State, userID []byte) ([]byte, error) {
 	return cands[0].id, nil
 }
 
-func issuerSecretsFromSnapshot(sec SecretsSnapshot) compile.IssuerSecrets {
+func issuerSecretsFromSnapshot(sec SecretsSnapshot, nowMs int64) compile.IssuerSecrets {
 	cs := make(map[uint64][]byte, 2)
 	if sec.HasCredSecret {
 		cs[sec.SecretGen] = bytes.Clone(sec.CredSecret[:])
-		if sec.PrevCredSecret != nil && sec.SecretGen >= 1 {
+		if isPrevCredSecretActive(sec, nowMs) {
 			cs[sec.SecretGen-1] = bytes.Clone(sec.PrevCredSecret[:])
 		}
 	}

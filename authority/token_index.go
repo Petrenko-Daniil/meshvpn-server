@@ -65,8 +65,8 @@ func tokenDigest(key [32]byte, tok string) [32]byte {
 	return sha256.Sum256(buf[:])
 }
 
-func isPrevSubSecretActive(sec SecretsSnapshot, nowMs int64) bool {
-	if sec.PrevSubSecret == nil || sec.SecretGen < 1 {
+func isGraceWindowActive(sec SecretsSnapshot, nowMs int64) bool {
+	if sec.SecretGen < 1 {
 		return false
 	}
 	var nowSec uint64
@@ -79,6 +79,14 @@ func isPrevSubSecretActive(sec SecretsSnapshot, nowMs int64) bool {
 		return true
 	}
 	return nowSec-sec.GRotatedAtUnix < sec.GGraceSec
+}
+
+func isPrevSubSecretActive(sec SecretsSnapshot, nowMs int64) bool {
+	return sec.PrevSubSecret != nil && isGraceWindowActive(sec, nowMs)
+}
+
+func isPrevCredSecretActive(sec SecretsSnapshot, nowMs int64) bool {
+	return sec.PrevCredSecret != nil && isGraceWindowActive(sec, nowMs)
 }
 
 func activeSubSecrets(sec SecretsSnapshot, nowMs int64) [][]byte {

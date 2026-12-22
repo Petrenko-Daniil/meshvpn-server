@@ -80,7 +80,7 @@ func (c *DefaultCompiler) gatewaySeats(req BundleRequest) ([]compile.GatewaySeat
 // nodeExtCreds seals the NodeExtOutbounds of node nodeID (NetworkBundle
 // field 16) for its box key.
 func (c *DefaultCompiler) nodeExtCreds(req BundleRequest, seats []compile.GatewaySeat, st *compile.State, nodeID []byte, boxPK *crypto.BoxPublicKey) ([]bundle.NodeExtCredBox, error) {
-	xs, err := compile.ExtOutbounds(seats, st, issuerSecretsFromSnapshot(req.Secrets), nodeID, req.NotAfter)
+	xs, err := compile.ExtOutbounds(seats, st, issuerSecretsFromSnapshot(req.Secrets, hlc.FromUint64(req.NowHLC).Physical()), nodeID, req.NotAfter)
 	if err != nil || len(xs) == 0 {
 		return nil, err
 	}
