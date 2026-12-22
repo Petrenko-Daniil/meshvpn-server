@@ -48,9 +48,6 @@ const (
 // Hy2ServerName is kept as a neutral default SNI for callers and tests.
 // New self-signed Hysteria2 certificates no longer use this constant; each
 // install generates its own neutral DNS name for Common Name and DNS SAN.
-//
-// Deprecated: use the certificate's own SAN when hostname matching is needed,
-// or configure a neutral profile sni parameter.
 const Hy2ServerName = "www.example.com"
 
 // InitOptions configures key generation in InitKeys.
