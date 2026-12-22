@@ -26,6 +26,8 @@ NETWORK_ID_FILE_REL=""
 SECRETS_FILE_REL=""
 AUTHORITY_LISTEN=""
 PUBLIC_SUB_LISTEN=""
+TLS_CERT_PATH=""
+TLS_KEY_PATH=""
 PROBE_SINK_LISTEN=""
 IS_ENTRY=1
 OVERLAY_ADDR=""
@@ -59,7 +61,9 @@ Options:
   --network-id-file PATH       Path inside MESHD_ROOT for network_id file (default: <config-dir>/network_id when --network-id is omitted)
   --secrets-file PATH          Path inside MESHD_ROOT for 0600 authority secrets JSON (default: <config-dir>/authority-secrets.json in pending mode)
   --authority-listen HOST:PORT Authority HTTPS listen address (default: 127.0.0.1:<random high port> on entry node, else 0.0.0.0:<random high port>; persisted across reinstalls)
-  --public-sub-listen ADDR     Optional public subscription listener (forbidden on entry nodes)
+  --public-sub-listen ADDR     Optional public subscription listener (forbidden on entry nodes; non-loopback requires --tls-cert-path and --tls-key-path)
+  --tls-cert-path PATH         TLS certificate path for public subscription listener (must be paired with --tls-key-path)
+  --tls-key-path PATH          TLS private key path for public subscription listener (must be paired with --tls-cert-path)
   --authority-peer SPEC        Peer authority URL[|signkey=HEX|nodeid=HEX] (repeatable)
   --node-authority SPEC        Upstream authority URL[|signkey=HEX|nodeid=HEX] (repeatable)
   --entry / --no-entry         Whether node is a public entry node (default: --entry)
@@ -140,7 +144,7 @@ split_host_port() {
 
 is_loopback_host() {
   local h="${1,,}"
-  [[ "$h" == "127.0.0.1" || "$h" == "::1" || "$h" == "localhost" || "$h" == 127.* ]]
+  [[ "$h" == "127.0.0.1" || "$h" == "::1" || "$h" == "localhost" || "$h" == 127.* || "$h" == ::ffff:127.* ]]
 }
 
 is_wildcard_host() {
@@ -249,6 +253,16 @@ parse_args() {
       --public-sub-listen)
         [[ $# -ge 2 ]] || die "--public-sub-listen requires a value"
         PUBLIC_SUB_LISTEN="$2"
+        shift 2
+        ;;
+      --tls-cert-path)
+        [[ $# -ge 2 ]] || die "--tls-cert-path requires a value"
+        TLS_CERT_PATH="$2"
+        shift 2
+        ;;
+      --tls-key-path)
+        [[ $# -ge 2 ]] || die "--tls-key-path requires a value"
+        TLS_KEY_PATH="$2"
         shift 2
         ;;
       --authority-peer)
@@ -390,12 +404,13 @@ manifest_set() {
   fi
 }
 
-# Read authority.listen_addr from existing config.json at brace depth 1.
-config_get_authority_listen() {
+# Read a string field directly inside "authority" (brace depth 1) in config.json.
+config_get_authority_str() {
+  local field="$1"
   local cfg_path="${CONFIG_DIR}/config.json"
   [[ -f "$cfg_path" ]] || return 0
-  awk '
-    BEGIN { buf="" }
+  awk -v field="$field" '
+    BEGIN { buf=""; key="\"" field "\""; keylen=length(key) }
     { buf = buf $0 "\n" }
     END {
       if (!match(buf, /"authority"[[:space:]]*:[[:space:]]*\{/)) exit
@@ -411,8 +426,8 @@ config_get_authority_listen() {
           continue
         }
         if (c == "\"") {
-          if (depth == 1 && substr(s, i, 13) == "\"listen_addr\"") {
-            rest = substr(s, i + 13)
+          if (depth == 1 && substr(s, i, keylen) == key) {
+            rest = substr(s, i + keylen)
             if (match(rest, /^[[:space:]]*:[[:space:]]*"[^"]*"/)) {
               val = substr(rest, RSTART, RLENGTH)
               sub(/^[[:space:]]*:[[:space:]]*"/, "", val)
@@ -804,6 +819,12 @@ build_config_json() {
     if [[ -n "$PUBLIC_SUB_LISTEN" ]]; then
       buf+=",${nl}    \"public_sub_listen_addr\": \"$(json_escape "$PUBLIC_SUB_LISTEN")\""
     fi
+    if [[ -n "$TLS_CERT_PATH" ]]; then
+      buf+=",${nl}    \"tls_cert_path\": \"$(json_escape "$TLS_CERT_PATH")\""
+    fi
+    if [[ -n "$TLS_KEY_PATH" ]]; then
+      buf+=",${nl}    \"tls_key_path\": \"$(json_escape "$TLS_KEY_PATH")\""
+    fi
     if [[ ${#AUTHORITY_PEERS[@]} -gt 0 ]]; then
       buf+=",${nl}    \"peers\": ${peers_json}"
     fi
@@ -975,7 +996,7 @@ do_install() {
     else
       saved_port="$((10#$saved_port))"
     fi
-    existing_listen="$(config_get_authority_listen)"
+    existing_listen="$(config_get_authority_str "listen_addr")"
     if [[ -n "$existing_listen" ]]; then
       if IFS=$'\t' read -r _ existing_port <<<"$(split_host_port "$existing_listen")"; then
         if [[ -z "$saved_port" || "$existing_port" == "$saved_port" ]]; then
@@ -997,11 +1018,36 @@ do_install() {
     IFS=$'\t' read -r auth_host auth_port <<<"$(split_host_port "$AUTHORITY_LISTEN")" || die "invalid --authority-listen '$AUTHORITY_LISTEN'"
   fi
 
+  if [[ -n "$TLS_CERT_PATH" || -n "$TLS_KEY_PATH" ]]; then
+    [[ "$has_auth" -eq 1 ]] || die "--tls-cert-path and --tls-key-path require authority role"
+    if [[ -z "$TLS_CERT_PATH" || -z "$TLS_KEY_PATH" ]]; then
+      die "--tls-cert-path and --tls-key-path must both be specified or both omitted"
+    fi
+  elif [[ "$has_auth" -eq 1 ]]; then
+    # Keep existing certificate/key paths across reinstall/upgrade.
+    local saved_cert="" saved_key=""
+    saved_cert="$(config_get_authority_str "tls_cert_path")"
+    saved_key="$(config_get_authority_str "tls_key_path")"
+    if [[ -z "$saved_cert" ]]; then
+      saved_cert="$(manifest_get "tls_cert_path" | head -n1)"
+    fi
+    if [[ -z "$saved_key" ]]; then
+      saved_key="$(manifest_get "tls_key_path" | head -n1)"
+    fi
+    if [[ -n "$saved_cert" && -n "$saved_key" ]]; then
+      TLS_CERT_PATH="$saved_cert"
+      TLS_KEY_PATH="$saved_key"
+    fi
+  fi
+
   local sub_host="" sub_port=""
   if [[ -n "$PUBLIC_SUB_LISTEN" ]]; then
     [[ "$has_auth" -eq 1 ]] || die "--public-sub-listen requires authority role"
     IFS=$'\t' read -r sub_host sub_port <<<"$(split_host_port "$PUBLIC_SUB_LISTEN")" || die "invalid --public-sub-listen '$PUBLIC_SUB_LISTEN'"
     [[ "$PUBLIC_SUB_LISTEN" != "$AUTHORITY_LISTEN" ]] || die "--public-sub-listen must differ from --authority-listen"
+    if ! is_loopback_host "$sub_host" && [[ -z "$TLS_CERT_PATH" || -z "$TLS_KEY_PATH" ]]; then
+      die "--public-sub-listen '$PUBLIC_SUB_LISTEN' is non-loopback and requires --tls-cert-path and --tls-key-path"
+    fi
   fi
 
   local ps_host="" ps_port=""
@@ -1174,6 +1220,10 @@ do_install() {
   manifest_add "config_file" "${CONFIG_DIR_REL}/config.json"
   if [[ "$has_auth" -eq 1 ]]; then
     manifest_set "authority_port" "$auth_port"
+    if [[ -n "$TLS_CERT_PATH" && -n "$TLS_KEY_PATH" ]]; then
+      manifest_set "tls_cert_path" "$TLS_CERT_PATH"
+      manifest_set "tls_key_path" "$TLS_KEY_PATH"
+    fi
   fi
 
   # 5. Install hardened systemd unit.

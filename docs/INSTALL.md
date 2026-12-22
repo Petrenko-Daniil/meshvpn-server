@@ -243,6 +243,24 @@ Then on your laptop (never copying `owner.key` to VPS 2):
 
 To also push from VPS 1 to VPS 2, re-run `install.sh` on VPS 1 adding `--authority-peer "https://192.0.2.20:8443|signkey=<vps2_sign_key>|nodeid=<vps2_node_id>"`.
 
+**Public subscription listener (optional, non-entry authorities only).** To expose `GET /v1/sub/{token}` on a separate TLS 1.3 port on a dedicated or non-entry authority, pass `--public-sub-listen ADDR`. Non-loopback addresses require an operator-provided certificate and key via `--tls-cert-path PATH` and `--tls-key-path PATH` (both must be set together; both are written to `config.json` and preserved across reinstalls when omitted):
+
+```sh
+sudo ./install.sh \
+  --binary ./meshd \
+  --network-id 7777777777777777777777777777777777777777777777777777777777777777 \
+  --secrets-file /etc/meshd/authority-secrets.json \
+  --role authority \
+  --authority-listen 192.0.2.20:8443 \
+  --public-sub-listen 192.0.2.20:8444 \
+  --tls-cert-path /etc/ssl/fullchain.pem \
+  --tls-key-path /etc/ssl/privkey.pem \
+  --port 8443/tcp \
+  --port 8444/tcp
+```
+
+`--tls-cert-path` and `--tls-key-path` are reloaded automatically when the files change (see [KEY_ROTATION.md](KEY_ROTATION.md) §1). On a loopback `--public-sub-listen` (e.g. `127.0.0.1:8444`), they may be omitted.
+
 ---
 
 ## 6. Uninstall

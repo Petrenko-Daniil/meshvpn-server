@@ -969,6 +969,144 @@ JSON
   assert_eq "1" "$(grep -c '^authority_port=' "${env3}/root/var/lib/meshd/.install-manifest")" "single authority_port entry"
 }
 
+test_public_sub_tls_flags() {
+  local env_dir
+  env_dir="$(make_env pubsub_tls)"
+  write_stubs "$env_dir"
+
+  # 1. Non-loopback --public-sub-listen without cert/key fails early with no side effects.
+  local rc=0 err_out=""
+  err_out="$(PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority \
+    --public-sub-listen 192.0.2.20:8444 \
+    --firewall none \
+    --no-start 2>&1)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    printf 'FAIL: expected error for non-loopback --public-sub-listen without cert/key\n' >&2
+    return 1
+  fi
+  assert_contains "$err_out" "--tls-cert-path" "error mentions --tls-cert-path"
+  assert_contains "$err_out" "--tls-key-path" "error mentions --tls-key-path"
+  assert_file_missing "${env_dir}/root/usr/local/bin/meshd" "no binary installed on missing TLS flags"
+  assert_file_missing "${env_dir}/root/etc/meshd/config.json" "no config written on missing TLS flags"
+
+  # 2. Only one of --tls-cert-path / --tls-key-path fails early.
+  rc=0
+  err_out="$(PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority \
+    --public-sub-listen 192.0.2.20:8444 \
+    --tls-cert-path /etc/ssl/fullchain.pem \
+    --firewall none \
+    --no-start 2>&1)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    printf 'FAIL: expected error when only --tls-cert-path is supplied\n' >&2
+    return 1
+  fi
+  assert_contains "$err_out" "both be specified" "explains paired TLS flags"
+
+  # 3. Non-authority role rejects --tls-cert-path / --tls-key-path.
+  rc=0
+  err_out="$(PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role node \
+    --node-authority "https://192.0.2.10:8443|signkey=2222222222222222222222222222222222222222222222222222222222222222" \
+    --tls-cert-path /etc/ssl/fullchain.pem \
+    --tls-key-path /etc/ssl/privkey.pem \
+    --firewall none \
+    --no-start 2>&1)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    printf 'FAIL: expected error for TLS flags without authority role\n' >&2
+    return 1
+  fi
+  assert_contains "$err_out" "authority role" "explains authority role requirement"
+
+  # 4. Loopback --public-sub-listen succeeds without cert/key.
+  local env_lb
+  env_lb="$(make_env pubsub_lb)"
+  write_stubs "$env_lb"
+  PATH="${env_lb}/bin:$PATH" MESHD_ROOT="${env_lb}/root" "$INSTALL_SH" \
+    --binary "${env_lb}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority \
+    --authority-listen 127.0.0.1:18443 \
+    --public-sub-listen 127.0.0.1:18444 \
+    --firewall none \
+    --no-start >/dev/null
+  assert_contains "$(cat "${env_lb}/root/etc/meshd/config.json")" '"public_sub_listen_addr": "127.0.0.1:18444"' "loopback public sub written"
+  assert_not_contains "$(cat "${env_lb}/root/etc/meshd/config.json")" '"tls_cert_path"' "loopback omits tls_cert_path"
+
+  # 5. Non-loopback with cert/key writes both to config.json and preserves them on reinstall.
+  PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority \
+    --authority-listen 192.0.2.20:18443 \
+    --public-sub-listen 192.0.2.20:8444 \
+    --tls-cert-path /etc/ssl/fullchain.pem \
+    --tls-key-path /etc/ssl/privkey.pem \
+    --firewall none \
+    --no-start >/dev/null
+  local cfg_txt manifest_txt
+  cfg_txt="$(cat "${env_dir}/root/etc/meshd/config.json")"
+  assert_contains "$cfg_txt" '"public_sub_listen_addr": "192.0.2.20:8444"' "config has public_sub_listen_addr"
+  assert_contains "$cfg_txt" '"tls_cert_path": "/etc/ssl/fullchain.pem"' "config has tls_cert_path"
+  assert_contains "$cfg_txt" '"tls_key_path": "/etc/ssl/privkey.pem"' "config has tls_key_path"
+  manifest_txt="$(cat "${env_dir}/root/var/lib/meshd/.install-manifest")"
+  assert_contains "$manifest_txt" "tls_cert_path=/etc/ssl/fullchain.pem" "manifest persists tls_cert_path"
+  assert_contains "$manifest_txt" "tls_key_path=/etc/ssl/privkey.pem" "manifest persists tls_key_path"
+
+  # Reinstall without --tls-cert-path/--tls-key-path keeps existing paths.
+  PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority \
+    --authority-listen 192.0.2.20:18443 \
+    --public-sub-listen 192.0.2.20:8444 \
+    --firewall none \
+    --no-start >/dev/null
+  cfg_txt="$(cat "${env_dir}/root/etc/meshd/config.json")"
+  assert_contains "$cfg_txt" '"tls_cert_path": "/etc/ssl/fullchain.pem"' "reinstall keeps tls_cert_path"
+  assert_contains "$cfg_txt" '"tls_key_path": "/etc/ssl/privkey.pem"' "reinstall keeps tls_key_path"
+
+  # Reinstall with only one new TLS flag fails rather than mixing old and new.
+  rc=0
+  err_out="$(PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority \
+    --authority-listen 192.0.2.20:18443 \
+    --public-sub-listen 192.0.2.20:8444 \
+    --tls-cert-path /etc/ssl/new-fullchain.pem \
+    --firewall none \
+    --no-start 2>&1)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    printf 'FAIL: expected error when overriding only --tls-cert-path\n' >&2
+    return 1
+  fi
+  assert_contains "$err_out" "both be specified" "partial override rejected"
+
+  # Explicit override updates both config.json and manifest.
+  PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority \
+    --authority-listen 192.0.2.20:18443 \
+    --public-sub-listen 192.0.2.20:8444 \
+    --tls-cert-path /etc/ssl/new-fullchain.pem \
+    --tls-key-path /etc/ssl/new-privkey.pem \
+    --firewall none \
+    --no-start >/dev/null
+  cfg_txt="$(cat "${env_dir}/root/etc/meshd/config.json")"
+  assert_contains "$cfg_txt" '"tls_cert_path": "/etc/ssl/new-fullchain.pem"' "override updates tls_cert_path"
+  assert_contains "$cfg_txt" '"tls_key_path": "/etc/ssl/new-privkey.pem"' "override updates tls_key_path"
+  assert_eq "1" "$(grep -c '^tls_cert_path=' "${env_dir}/root/var/lib/meshd/.install-manifest")" "single tls_cert_path manifest entry"
+}
+
 run_test "dry_run" test_dry_run
 run_test "install_idempotent_and_uninstall_nft" test_install_idempotent_and_uninstall_nft
 run_test "one_pass_pending_install" test_one_pass_pending_install
@@ -980,6 +1118,7 @@ run_test "pending_files_uninstall" test_pending_files_uninstall
 run_test "bootstrap_admin" test_bootstrap_admin
 run_test "defects_regression" test_defects_regression
 run_test "authority_random_port_persistence" test_authority_random_port_persistence
+run_test "public_sub_tls_flags" test_public_sub_tls_flags
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]
