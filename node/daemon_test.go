@@ -28,6 +28,7 @@ import (
 	"meshvpn.local/core/creds"
 	"meshvpn.local/core/crypto"
 	"meshvpn.local/core/env"
+	"meshvpn.local/core/extsub"
 	"meshvpn.local/core/hlc"
 	corenode "meshvpn.local/core/node"
 	"meshvpn.local/core/oplog"
@@ -1930,5 +1931,234 @@ func TestNodeAntiRollbackSurvivesCorruptState(t *testing.T) {
 				t.Fatalf("engine must not be applied on fail-closed error, got %d", got)
 			}
 		})
+	}
+}
+
+type staticSnapshotSource struct {
+	snaps map[string]*extsub.ExternalSubSnapshot
+}
+
+func (s staticSnapshotSource) Snapshot(resourceID []byte) (*extsub.ExternalSubSnapshot, error) {
+	return s.snaps[string(resourceID)], nil
+}
+
+// TestGatewaySeatSurvivesPastBundleTTLWithoutChanges verifies that a gateway
+// node keeps its external outbound active past BundleTTL (24h) when neither
+// ops nor subscription snapshots change and the authority is not restarted.
+func TestGatewaySeatSurvivesPastBundleTTLWithoutChanges(t *testing.T) {
+	t.Parallel()
+	clk := &testClock{}
+	root := makeSeedKey(t, 0x81)
+	issuer := makeSeedKey(t, 0x82)
+	admin := makeSeedKey(t, 0x83)
+	authSign := makeSeedKey(t, 0x84)
+	nodeSign := makeSeedKey(t, 0x85)
+	var nodeBoxSK crypto.BoxPrivateKey
+	copy(nodeBoxSK[:], bytes.Repeat([]byte{0x86}, 32))
+	nodeBoxPK := nodeBoxSK.Public()
+
+	nodePub := nodeSign.Public()
+	nodeIDBytes, _ := creds.NodeID(nodePub[:])
+	var nodeID [32]byte
+	copy(nodeID[:], nodeIDBytes)
+	authPub := authSign.Public()
+	authIDBytes, _ := creds.NodeID(authPub[:])
+	var authID [32]byte
+	copy(authID[:], authIDBytes)
+
+	mkDef := func(k crypto.PrivateKey, role uint8, weight uint16, scopes ...string) *chain.KeyDef {
+		pub := k.Public()
+		return &chain.KeyDef{Type: chain.KeyTypeEd25519, Public: pub[:], Role: role, Weight: weight, Scopes: scopes}
+	}
+	gen := &chain.AUM{Version: 1, Kind: chain.KindGenesis, Key: mkDef(root, chain.RoleRoot, 100, chain.ScopeChain), Params: &chain.Params{NetworkName: "gw-ttl", ChainThreshold: 100}, Created: 1000}
+	_ = gen.Sign(root)
+	genRaw, _ := gen.Encode()
+	netID, _ := gen.Hash()
+
+	addIss := &chain.AUM{Version: 1, Kind: chain.KindAddKey, Prev: netID[:], Key: mkDef(issuer, chain.RoleService, 0, "awg:lease", "bundle:issue"), Created: 1001}
+	_ = addIss.Sign(root)
+	addIssRaw, _ := addIss.Encode()
+	h1, _ := addIss.Hash()
+
+	addAdm := &chain.AUM{Version: 1, Kind: chain.KindAddKey, Prev: h1[:], Key: mkDef(admin, chain.RoleAdmin, 10, "network:write", "nodes:write", "res:lease", "res:write"), Created: 1002}
+	_ = addAdm.Sign(root)
+	addAdmRaw, _ := addAdm.Encode()
+	head, _ := addAdm.Hash()
+
+	st := sync.NewMemStore()
+	for i, raw := range [][]byte{genRaw, addIssRaw, addAdmRaw} {
+		if _, _, err := st.AddAUM(raw); err != nil {
+			t.Fatalf("AddAUM[%d]: %v", i, err)
+		}
+	}
+
+	admPub := admin.Public()
+	admKID := chain.KeyIDOf(chain.KeyTypeEd25519, admPub[:])
+	var opSeq uint64
+	var prevOp []byte
+	addOp := func(entType uint8, entID []byte, fields map[uint64]any, deps [][]byte) oplog.Hash {
+		t.Helper()
+		opSeq++
+		encoded := make(map[uint64]cbor.RawMessage, len(fields))
+		for k, v := range fields {
+			b, err := cbor.Marshal(v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			encoded[k] = b
+		}
+		op := &oplog.Op{
+			Version: 1, Network: netID[:], Author: oplog.SignerID{Key: admKID[:], Incarnation: 1}, Seq: opSeq,
+			PrevByAuthor: prevOp, TrustHead: head[:], Time: hlc.New(clk.Now()+int64(opSeq), 0).Uint64(), //nolint:gosec // small test seq
+			Body: oplog.OpBody{Entity: oplog.EntityRef{Type: entType, ID: entID}, Action: oplog.ActionPut, Fields: encoded},
+			Deps: deps,
+		}
+		if err := op.Sign(admin); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := op.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := op.Hash()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prevOp = h[:]
+		res, err := st.IngestOp(netID, raw)
+		if err != nil || res.RejectReason != "" {
+			t.Fatalf("IngestOp: res=%+v err=%v", res, err)
+		}
+		return h
+	}
+
+	addOp(oplog.EntityNetwork, netID[:], map[uint64]any{
+		oplog.NetworkName:          "gw-ttl",
+		oplog.NetworkOverlayPrefix: "100.64.0.0/16",
+	}, nil)
+	addOp(oplog.EntityNode, nodeID[:], map[uint64]any{
+		oplog.NodeSignKey: nodePub[:],
+		oplog.NodeBoxKey:  nodeBoxPK[:],
+		oplog.NodeRoles:   []string{"exit"},
+	}, nil)
+	resID := bytes.Repeat([]byte{0x77}, extsub.ResourceIDSize)
+	resHash := addOp(oplog.EntityResource, resID, map[uint64]any{
+		oplog.ResourceLabel:        "doc-sub",
+		oplog.ResourceProvider:     "doc-provider",
+		oplog.ResourceKind:         uint64(1),
+		oplog.ResourceDelivery:     uint64(1),
+		oplog.ResourceCapacityMode: uint64(1),
+		oplog.ResourceCapacity:     uint64(2),
+		oplog.ResourceStatus:       uint64(1),
+	}, nil)
+	leaseID := oplog.SeatLeaseID(resID, 0, 1)
+	addOp(oplog.EntitySeatLease, leaseID[:], map[uint64]any{
+		oplog.SeatResource:   resID,
+		oplog.SeatIdx:        uint64(0),
+		oplog.SeatEpoch:      uint64(1),
+		oplog.SeatHolderKind: oplog.HolderNode,
+		oplog.SeatHolderID:   nodeID[:],
+		oplog.SeatState:      oplog.SeatActive,
+	}, [][]byte{resHash[:]})
+
+	snap := &extsub.ExternalSubSnapshot{
+		Version:    1,
+		ResourceID: bytes.Clone(resID),
+		Health:     extsub.HealthActive,
+		Endpoints: []extsub.ExternalEndpoint{{
+			Ref:      bytes.Repeat([]byte{0x11}, 16),
+			Protocol: "vless",
+			Host:     "192.0.2.10",
+			Port:     443,
+		}},
+	}
+
+	master := bytes.Repeat([]byte{0x87}, 32)
+	credSec, _ := creds.CredSecret(master, netID[:], 1)
+	pseudoSec, _ := creds.PseudoSecret(master, netID[:])
+	var sec authority.SecretsSnapshot
+	sec.SecretGen = 1
+	sec.HasCredSecret = true
+	sec.HasPseudoSecret = true
+	copy(sec.CredSecret[:], credSec)
+	copy(sec.PseudoSecret[:], pseudoSec)
+
+	authSrv, err := authority.NewServer(authority.ServerConfig{
+		NetworkID:   netID,
+		AuthorityID: authID,
+		SignKey:     authSign,
+		IssuerKey:   issuer,
+		ListenAddr:  "127.0.0.1:0",
+		Store:       st,
+		Clock:       clk,
+		Rand:        testRand{},
+		Secrets:     sec,
+		BundleTTL:   24 * time.Hour,
+		Compiler: &authority.DefaultCompiler{
+			Rand:      testRand{},
+			Snapshots: staticSnapshotSource{snaps: map[string]*extsub.ExternalSubSnapshot{string(resID): snap}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := authSrv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = authSrv.Close() }()
+
+	eng := newSyncMockEngine()
+	nd, err := srvnode.NewDaemon(srvnode.Config{
+		NetworkID:   netID,
+		NodeID:      nodeID,
+		SignKey:     nodeSign,
+		BoxKey:      nodeBoxSK,
+		Authorities: []config.AuthorityPeer{{URL: "https://" + authSrv.Addr(), SignKey: hex.EncodeToString(authPub[:])}},
+		Engine:      eng,
+		Compiler:    &srvnode.DefaultCompiler{},
+		Clock:       clk,
+		Rand:        testRand{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nd.Close() }()
+
+	// Initial sync at t0 installs the gateway seat outbound with NotAfter = t0 + 24h.
+	if err := nd.SyncOnce(ctx); err != nil {
+		t.Fatalf("initial SyncOnce: %v", err)
+	}
+	d0, ok := nd.LastApplied()
+	if !ok || len(d0.ExtOutbounds) != 1 {
+		t.Fatalf("initial ExtOutbounds = %+v (ok=%v), want 1 outbound", d0.ExtOutbounds, ok)
+	}
+	na0 := d0.ExtOutbounds[0].NotAfter
+
+	// Advance past half BundleTTL without any op/snapshot changes: seat NotAfter must extend.
+	clk.offset.Store((13 * time.Hour).Milliseconds())
+	if err := nd.SyncOnce(ctx); err != nil {
+		t.Fatalf("13h SyncOnce: %v", err)
+	}
+	d1, ok := nd.LastApplied()
+	if !ok || len(d1.ExtOutbounds) != 1 {
+		t.Fatalf("13h ExtOutbounds = %+v (ok=%v), want 1 outbound", d1.ExtOutbounds, ok)
+	}
+	if d1.ExtOutbounds[0].NotAfter <= na0 {
+		t.Fatalf("13h ExtOutbounds[0].NotAfter = %d, want > %d", d1.ExtOutbounds[0].NotAfter, na0)
+	}
+
+	// Advance past original 24h BundleTTL: gateway seat must still be present.
+	clk.offset.Store((25 * time.Hour).Milliseconds())
+	if err := nd.SyncOnce(ctx); err != nil {
+		t.Fatalf("25h SyncOnce: %v", err)
+	}
+	d2, ok := nd.LastApplied()
+	if !ok || len(d2.ExtOutbounds) != 1 {
+		t.Fatalf("25h ExtOutbounds = %+v (ok=%v), want 1 outbound", d2.ExtOutbounds, ok)
+	}
+	if d2.ExtOutbounds[0].NotAfter <= d1.ExtOutbounds[0].NotAfter {
+		t.Fatalf("25h ExtOutbounds[0].NotAfter = %d, want > %d", d2.ExtOutbounds[0].NotAfter, d1.ExtOutbounds[0].NotAfter)
 	}
 }

@@ -118,8 +118,12 @@ type Server struct {
 	// audience. Compile inputs outside the log (overlay, chains, probe
 	// sink: meshd config) are fixed for the process, so only a bundle with
 	// Seq >= firstSeq is known to reflect them (issue #22).
-	firstSeq    map[string]uint64
-	firstSeqVer uint64
+	// firstIssuedAt records the earliest authority timestamp (Unix ms) at
+	// which a bundle with Seq >= firstSeq[audKey] was issued, so
+	// BundleNotModified stops once half of BundleTTL has elapsed.
+	firstSeq      map[string]uint64
+	firstIssuedAt map[string]int64
+	firstSeqVer   uint64
 
 	// metaMu serializes atomic firstSeq file writes; never acquire mu while
 	// holding metaMu.
@@ -239,8 +243,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 	cfgDigest := compileConfigDigest(cfg.Compiler)
 	firstSeq := make(map[string]uint64)
+	firstIssuedAt := make(map[string]int64)
 	if cfg.DataDir != "" {
-		firstSeq = loadFirstSeqFile(filepath.Join(cfg.DataDir, firstSeqFileName), cfg.NetworkID, cfgDigest, cfg.Logger)
+		firstSeq, firstIssuedAt = loadFirstSeqFile(filepath.Join(cfg.DataDir, firstSeqFileName), cfg.NetworkID, cfgDigest, cfg.BundleTTL.Milliseconds(), cfg.Logger)
 	}
 
 	s := &Server{
@@ -251,6 +256,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		secrets:             cfg.Secrets,
 		lastSeq:             make(map[string]uint64),
 		firstSeq:            firstSeq,
+		firstIssuedAt:       firstIssuedAt,
 		compileConfigDigest: cfgDigest,
 		indexKey:            indexKey,
 		syncCh:              make(chan struct{}, 1),
@@ -294,6 +300,7 @@ func (s *Server) UpdateSecrets(sec SecretsSnapshot) {
 	// Invalidate firstSeq so callers holding pre-rotation bundles receive a
 	// fresh BundleOK carrying the new generation's credentials/tokens.
 	s.firstSeq = make(map[string]uint64)
+	s.firstIssuedAt = make(map[string]int64)
 	var ver uint64
 	if s.cfg.DataDir != "" {
 		s.firstSeqVer++
@@ -304,7 +311,7 @@ func (s *Server) UpdateSecrets(sec SecretsSnapshot) {
 	s.snap = nil
 	s.snapMu.Unlock()
 	if s.cfg.DataDir != "" {
-		s.persistFirstSeq(ver, map[string]uint64{})
+		s.persistFirstSeq(ver, map[string]uint64{}, map[string]int64{})
 	}
 }
 
@@ -322,6 +329,7 @@ func (s *Server) ExtsubSecret(g uint64) ([]byte, error) {
 func (s *Server) InvalidateBundles() {
 	s.mu.Lock()
 	s.firstSeq = make(map[string]uint64)
+	s.firstIssuedAt = make(map[string]int64)
 	var ver uint64
 	if s.cfg.DataDir != "" {
 		s.firstSeqVer++
@@ -329,7 +337,7 @@ func (s *Server) InvalidateBundles() {
 	}
 	s.mu.Unlock()
 	if s.cfg.DataDir != "" {
-		s.persistFirstSeq(ver, map[string]uint64{})
+		s.persistFirstSeq(ver, map[string]uint64{}, map[string]int64{})
 	}
 }
 
@@ -956,13 +964,17 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 	}
 
 	// §4.4 rule 2: not modified check. The authority's state includes its
-	// local compile inputs: a caller whose bundle predates this process
-	// gets a fresh one even when the log is unchanged.
+	// local compile inputs and bundle freshness: a caller whose bundle
+	// predates this process or has passed half of BundleTTL gets a fresh
+	// bundle even when the log is unchanged so NotAfter keeps advancing.
 	audKey := fmt.Sprintf("%d:%x", req.Audience.Kind, req.Audience.ID)
+	halfTTLMs := s.cfg.BundleTTL.Milliseconds() / 2
 	s.mu.Lock()
 	first, issuedHere := s.firstSeq[audKey]
+	firstIssuedAt, hasIssuedAt := s.firstIssuedAt[audKey]
 	s.mu.Unlock()
-	if issuedHere && req.KnownSeq >= first &&
+	if issuedHere && hasIssuedAt && req.KnownSeq >= first &&
+		bundleFresh(nowMs, firstIssuedAt, halfTTLMs) &&
 		len(req.KnownChainHead) == crypto.HashSize && len(req.KnownOpsDigest) == crypto.HashSize &&
 		bytes.Equal(req.KnownChainHead, head[:]) && bytes.Equal(req.KnownOpsDigest, opsDig[:]) {
 		return &sync.GetBundleResponse{
@@ -1032,20 +1044,24 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 	}
 	s.mu.Lock()
 	changed := false
-	if _, ok := s.firstSeq[audKey]; !ok {
+	curIssued, hasCur := s.firstIssuedAt[audKey]
+	if _, ok := s.firstSeq[audKey]; !ok || !hasCur || (curIssued == firstIssuedAt && !bundleFresh(nowMs, curIssued, halfTTLMs)) {
 		s.firstSeq[audKey] = seq
+		s.firstIssuedAt[audKey] = nowMs
 		changed = true
 	}
 	var ver uint64
 	var firstSeqSnap map[string]uint64
+	var firstIssuedAtSnap map[string]int64
 	if changed && s.cfg.DataDir != "" {
 		s.firstSeqVer++
 		ver = s.firstSeqVer
 		firstSeqSnap = maps.Clone(s.firstSeq)
+		firstIssuedAtSnap = maps.Clone(s.firstIssuedAt)
 	}
 	s.mu.Unlock()
 	if changed && s.cfg.DataDir != "" {
-		s.persistFirstSeq(ver, firstSeqSnap)
+		s.persistFirstSeq(ver, firstSeqSnap, firstIssuedAtSnap)
 	}
 	return &sync.GetBundleResponse{
 		Version:   sync.ProtocolVersion,
@@ -1627,10 +1643,16 @@ const (
 )
 
 type persistedFirstSeq struct {
-	Version      int               `json:"version"`
-	NetworkID    string            `json:"network_id"`
-	ConfigDigest string            `json:"config_digest,omitempty"`
-	FirstSeq     map[string]uint64 `json:"first_seq"`
+	Version       int               `json:"version"`
+	NetworkID     string            `json:"network_id"`
+	ConfigDigest  string            `json:"config_digest,omitempty"`
+	BundleTTLMs   int64             `json:"bundle_ttl_ms,omitempty"`
+	FirstSeq      map[string]uint64 `json:"first_seq"`
+	FirstIssuedAt map[string]int64  `json:"first_issued_at,omitempty"`
+}
+
+func bundleFresh(nowMs, issuedAtMs, halfTTLMs int64) bool {
+	return halfTTLMs > 0 && nowMs >= issuedAtMs && nowMs-issuedAtMs < halfTTLMs
 }
 
 func compileConfigDigest(c Compiler) string {
@@ -1655,50 +1677,58 @@ func compileConfigDigest(c Compiler) string {
 	return "default:" + hex.EncodeToString(sum[:])
 }
 
-func loadFirstSeqFile(path string, netID chain.Hash, cfgDigest string, log *slog.Logger) map[string]uint64 {
-	empty := make(map[string]uint64)
+func loadFirstSeqFile(path string, netID chain.Hash, cfgDigest string, bundleTTLMs int64, log *slog.Logger) (map[string]uint64, map[string]int64) {
+	emptySeq := make(map[string]uint64)
+	emptyIssued := make(map[string]int64)
 	f, err := os.Open(path) //nolint:gosec // G304: authority-configured DataDir path
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			log.Warn("authority: open first_seq file failed", "path", path, "err", err)
 		}
-		return empty
+		return emptySeq, emptyIssued
 	}
 	defer func() { _ = f.Close() }()
 
 	data, err := io.ReadAll(io.LimitReader(f, maxFirstSeqFileSize+1))
 	if err != nil {
 		log.Warn("authority: read first_seq file failed", "path", path, "err", err)
-		return empty
+		return emptySeq, emptyIssued
 	}
 	if len(data) > maxFirstSeqFileSize {
 		log.Warn("authority: first_seq file too large, ignoring", "path", path)
-		return empty
+		return emptySeq, emptyIssued
 	}
 	var st persistedFirstSeq
 	if err := json.Unmarshal(data, &st); err != nil {
 		log.Warn("authority: decode first_seq file failed, ignoring", "path", path, "err", err)
-		return empty
+		return emptySeq, emptyIssued
 	}
 	if st.Version != firstSeqFileVersion {
 		log.Warn("authority: unexpected first_seq file version, ignoring", "path", path, "version", st.Version)
-		return empty
+		return emptySeq, emptyIssued
 	}
 	if st.NetworkID != hex.EncodeToString(netID[:]) {
 		log.Warn("authority: first_seq network_id mismatch, ignoring", "path", path)
-		return empty
+		return emptySeq, emptyIssued
 	}
 	if st.ConfigDigest != cfgDigest {
 		log.Info("authority: compile config changed, resetting persisted first_seq", "path", path)
-		return empty
+		return emptySeq, emptyIssued
+	}
+	if st.BundleTTLMs != bundleTTLMs {
+		log.Info("authority: bundle_ttl changed, resetting persisted first_seq", "path", path)
+		return emptySeq, emptyIssued
 	}
 	if st.FirstSeq == nil {
-		return empty
+		return emptySeq, emptyIssued
 	}
-	return maps.Clone(st.FirstSeq)
+	if st.FirstIssuedAt == nil {
+		return maps.Clone(st.FirstSeq), emptyIssued
+	}
+	return maps.Clone(st.FirstSeq), maps.Clone(st.FirstIssuedAt)
 }
 
-func (s *Server) persistFirstSeq(ver uint64, snap map[string]uint64) {
+func (s *Server) persistFirstSeq(ver uint64, snap map[string]uint64, issuedSnap map[string]int64) {
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
 	if ver < s.persistedVer {
@@ -1706,10 +1736,12 @@ func (s *Server) persistFirstSeq(ver uint64, snap map[string]uint64) {
 	}
 	path := filepath.Join(s.cfg.DataDir, firstSeqFileName)
 	data, err := json.Marshal(persistedFirstSeq{
-		Version:      firstSeqFileVersion,
-		NetworkID:    hex.EncodeToString(s.cfg.NetworkID[:]),
-		ConfigDigest: s.compileConfigDigest,
-		FirstSeq:     snap,
+		Version:       firstSeqFileVersion,
+		NetworkID:     hex.EncodeToString(s.cfg.NetworkID[:]),
+		ConfigDigest:  s.compileConfigDigest,
+		BundleTTLMs:   s.cfg.BundleTTL.Milliseconds(),
+		FirstSeq:      snap,
+		FirstIssuedAt: issuedSnap,
 	})
 	if err != nil {
 		s.log.Warn("authority: marshal first_seq failed", "err", err)
