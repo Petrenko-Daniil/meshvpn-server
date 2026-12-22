@@ -1,0 +1,293 @@
+package authority
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"meshvpn.local/core/creds"
+	"meshvpn.local/core/sync"
+	"meshvpn.local/server/config"
+)
+
+// newTransportTestServer returns a transport pointed at an httptest server whose
+// handler replies with the given status and body, and a counter of requests seen.
+func newTransportTestServer(t *testing.T, status int, body []byte) (*httpPeerTransport, *int) {
+	t.Helper()
+	hits := new(int)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		*hits++
+		w.Header().Set("Content-Type", "application/cbor")
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+	tr := &httpPeerTransport{
+		ctx:        context.Background(),
+		reqTimeout: 5 * time.Second,
+		opsTimeout: 5 * time.Second,
+		client:     srv.Client(),
+	}
+	tr.setPeer("peer", config.AuthorityPeer{URL: srv.URL})
+	return tr, hits
+}
+
+func validDigestRequest() *sync.SyncDigestRequest {
+	return &sync.SyncDigestRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: bytes.Repeat([]byte{0x11}, 32),
+		Mode:      sync.DigestSummary,
+	}
+}
+
+func validOpsRequest() *sync.SyncOpsRequest {
+	return &sync.SyncOpsRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: bytes.Repeat([]byte{0x11}, 32),
+		AUMIDs:    [][]byte{bytes.Repeat([]byte{0x22}, 32)},
+	}
+}
+
+func encodeErrResp(t *testing.T, code, detail string) []byte {
+	t.Helper()
+	raw, err := (&sync.ErrorResponse{Version: sync.ProtocolVersion, Code: code, Detail: detail}).Encode()
+	if err != nil {
+		t.Fatalf("encode error response: %v", err)
+	}
+	return raw
+}
+
+func TestDecodeErrorResponseMapsSpecCodeAndStatus(t *testing.T) {
+	err := decodeErrorResponse(http.StatusTooManyRequests, encodeErrResp(t, sync.CodeRateLimited, "slow down"))
+	var se *sync.Error
+	if !errors.As(err, &se) {
+		t.Fatalf("want *sync.Error, got %T %v", err, err)
+	}
+	if se.Code != sync.CodeRateLimited || se.Detail != "slow down" || se.HTTPStatus != http.StatusTooManyRequests {
+		t.Fatalf("unexpected sync.Error: %+v", se)
+	}
+}
+
+func TestDecodeErrorResponseGarbageBodyWrapsStatus(t *testing.T) {
+	err := decodeErrorResponse(http.StatusBadGateway, []byte{0xff, 0x00, 0x01})
+	if err == nil {
+		t.Fatal("want error for undecodable body")
+	}
+	var se *sync.Error
+	if errors.As(err, &se) {
+		t.Fatalf("garbage body must not produce a protocol error: %+v", se)
+	}
+	if !strings.Contains(err.Error(), "HTTP 502") {
+		t.Fatalf("error should carry HTTP status, got %q", err)
+	}
+}
+
+func TestPeerTransportSyncDigestErrorAndDecodePaths(t *testing.T) {
+	okBody := []byte{0xff} // not a valid SyncDigestResponse
+	cases := []struct {
+		name    string
+		status  int
+		body    []byte
+		wantSE  string // expected sync.Error code, if any
+		wantErr bool
+	}{
+		{"protocol error from peer", http.StatusTooManyRequests, encodeErrResp(t, sync.CodeRateLimited, ""), sync.CodeRateLimited, true},
+		{"undecodable error body", http.StatusInternalServerError, []byte("oops"), "", true},
+		{"undecodable 200 body", http.StatusOK, okBody, "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr, hits := newTransportTestServer(t, tc.status, tc.body)
+			var gotResp *sync.SyncDigestResponse
+			var gotErr error
+			called := 0
+			tr.SyncDigest("peer", validDigestRequest(), func(r *sync.SyncDigestResponse, err error) {
+				called++
+				gotResp, gotErr = r, err
+			})
+			if called != 1 {
+				t.Fatalf("callback invoked %d times, want 1", called)
+			}
+			if *hits != 1 {
+				t.Fatalf("peer hit %d times, want 1", *hits)
+			}
+			if tc.wantErr && gotErr == nil {
+				t.Fatal("want error")
+			}
+			if gotResp != nil {
+				t.Fatalf("unexpected response: %+v", gotResp)
+			}
+			if tc.wantSE != "" {
+				var se *sync.Error
+				if !errors.As(gotErr, &se) || se.Code != tc.wantSE {
+					t.Fatalf("want sync.Error code %q, got %v", tc.wantSE, gotErr)
+				}
+			}
+		})
+	}
+}
+
+func TestPeerTransportSyncOpsErrorAndDecodePaths(t *testing.T) {
+	tr, _ := newTransportTestServer(t, http.StatusServiceUnavailable, encodeErrResp(t, sync.CodeUnavailable, "warming up"))
+	var gotErr error
+	tr.SyncOps("peer", validOpsRequest(), func(r *sync.SyncOpsResponse, err error) {
+		if r != nil {
+			t.Fatalf("unexpected response: %+v", r)
+		}
+		gotErr = err
+	})
+	var se *sync.Error
+	if !errors.As(gotErr, &se) || se.Code != sync.CodeUnavailable || se.HTTPStatus != http.StatusServiceUnavailable {
+		t.Fatalf("want unavailable sync.Error with 503, got %v", gotErr)
+	}
+
+	tr2, _ := newTransportTestServer(t, http.StatusOK, []byte{0xff})
+	tr2.SyncOps("peer", validOpsRequest(), func(r *sync.SyncOpsResponse, err error) {
+		if err == nil || r != nil {
+			t.Fatalf("want decode error, got resp=%v err=%v", r, err)
+		}
+	})
+}
+
+func TestPeerTransportRejectsInvalidRequestWithoutContactingPeer(t *testing.T) {
+	tr, hits := newTransportTestServer(t, http.StatusOK, nil)
+	bad := validDigestRequest()
+	bad.Version = 0 // fails semantic validation in Encode
+	called := false
+	tr.SyncDigest("peer", bad, func(_ *sync.SyncDigestResponse, err error) {
+		called = true
+		if err == nil {
+			t.Fatal("want encode error for invalid digest request")
+		}
+	})
+	if !called || *hits != 0 {
+		t.Fatalf("called=%v hits=%d; invalid request must fail locally", called, *hits)
+	}
+
+	badOps := validOpsRequest()
+	badOps.NetworkID = []byte{1, 2, 3} // wrong length
+	tr.SyncOps("peer", badOps, func(_ *sync.SyncOpsResponse, err error) {
+		if err == nil {
+			t.Fatal("want encode error for invalid ops request")
+		}
+	})
+	if *hits != 0 {
+		t.Fatalf("invalid ops request reached the peer (%d hits)", *hits)
+	}
+}
+
+func TestPeerTransportTransportFailureIsReported(t *testing.T) {
+	tr, _ := newTransportTestServer(t, http.StatusOK, nil)
+	tr.peer.URL = "http://127.0.0.1:1" // nothing listens here
+	tr.SyncDigest("peer", validDigestRequest(), func(_ *sync.SyncDigestResponse, err error) {
+		if err == nil {
+			t.Fatal("want connection error")
+		}
+	})
+}
+
+func TestPostCBOREnforcesResponseSizeLimit(t *testing.T) {
+	big := bytes.Repeat([]byte{0x01}, 64)
+	tr, _ := newTransportTestServer(t, http.StatusOK, big)
+	_, _, err := tr.postCBOR(sync.PathSyncDigest, []byte{0x00}, 16, time.Second)
+	if err == nil || !strings.Contains(err.Error(), "exceeds 16 bytes") {
+		t.Fatalf("want size-limit error, got %v", err)
+	}
+	status, body, err := tr.postCBOR(sync.PathSyncDigest, []byte{0x00}, 1024, time.Second)
+	if err != nil || status != http.StatusOK || !bytes.Equal(body, big) {
+		t.Fatalf("within-limit read: status=%d len=%d err=%v", status, len(body), err)
+	}
+}
+
+// peerCertState builds a TLS 1.3 connection state whose leaf carries pub.
+func peerCertState(version uint16, pub any) tls.ConnectionState {
+	return tls.ConnectionState{
+		Version:          version,
+		PeerCertificates: []*x509.Certificate{{PublicKey: pub}},
+	}
+}
+
+func TestVerifyPeerServerRejectsBadTLSAndKeys(t *testing.T) {
+	pub, _, err := ed25519Key(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := &httpPeerTransport{peer: config.AuthorityPeer{SignKey: hex.EncodeToString(pub)}}
+
+	if err := tr.verifyPeerServer(tls.ConnectionState{Version: tls.VersionTLS12}); err == nil {
+		t.Fatal("TLS 1.2 peer must be rejected")
+	}
+	if err := tr.verifyPeerServer(tls.ConnectionState{Version: tls.VersionTLS13}); err == nil {
+		t.Fatal("peer without certificate must be rejected")
+	}
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.verifyPeerServer(peerCertState(tls.VersionTLS13, &ecKey.PublicKey)); err == nil {
+		t.Fatal("non-Ed25519 peer cert must be rejected")
+	}
+}
+
+func TestVerifyPeerServerPinnedSignKey(t *testing.T) {
+	pub, _, err := ed25519Key(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _, err := ed25519Key(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := peerCertState(tls.VersionTLS13, pub)
+
+	ok := &httpPeerTransport{peer: config.AuthorityPeer{SignKey: hex.EncodeToString(pub)}}
+	if err := ok.verifyPeerServer(state); err != nil {
+		t.Fatalf("matching pinned sign_key rejected: %v", err)
+	}
+	mismatch := &httpPeerTransport{peer: config.AuthorityPeer{SignKey: hex.EncodeToString(other)}}
+	if err := mismatch.verifyPeerServer(state); err == nil || !strings.Contains(err.Error(), "sign_key mismatch") {
+		t.Fatalf("want sign_key mismatch, got %v", err)
+	}
+	malformed := &httpPeerTransport{peer: config.AuthorityPeer{SignKey: "not-hex"}}
+	if err := malformed.verifyPeerServer(state); err == nil {
+		t.Fatal("malformed pinned sign_key must be rejected")
+	}
+}
+
+func TestVerifyPeerServerPinnedNodeID(t *testing.T) {
+	pub, _, err := ed25519Key(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nid, err := creds.NodeID(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := peerCertState(tls.VersionTLS13, pub)
+
+	ok := &httpPeerTransport{peer: config.AuthorityPeer{NodeID: hex.EncodeToString(nid)}}
+	if err := ok.verifyPeerServer(state); err != nil {
+		t.Fatalf("matching pinned node_id rejected: %v", err)
+	}
+	wrong := &httpPeerTransport{peer: config.AuthorityPeer{NodeID: strings.Repeat("00", len(nid))}}
+	if err := wrong.verifyPeerServer(state); err == nil || !strings.Contains(err.Error(), "node_id mismatch") {
+		t.Fatalf("want node_id mismatch, got %v", err)
+	}
+}
+
+func ed25519Key(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey, error) {
+	t.Helper()
+	return ed25519.GenerateKey(rand.Reader)
+}
