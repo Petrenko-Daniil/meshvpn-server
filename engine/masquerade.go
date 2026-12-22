@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -69,23 +70,53 @@ func (s *hy2Site) checkIndex() {
 }
 
 func (s *hy2Site) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+		return
+	}
 	name := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
 	if name == "" {
 		s.checkIndex()
 	}
 	f, info, isDir, err := openSiteFile(s.dir, name)
 	if err != nil {
+		s.serveNotFound(w, r)
+		return
+	}
+	defer func() { _ = f.Close() }()
+	if isDir && name != "" && !strings.HasSuffix(r.URL.Path, "/") {
+		// Keep the page's relative links working without Go's default redirect body.
+		w.Header().Set("Location", (&url.URL{Path: "/" + name + "/"}).String())
+		w.WriteHeader(http.StatusMovedPermanently)
+		return
+	}
+	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+}
+
+func (s *hy2Site) serveNotFound(w http.ResponseWriter, r *http.Request) {
+	f, _, isDir, err := openSiteFile(s.dir, "404.html")
+	if err != nil || isDir {
+		if f != nil {
+			_ = f.Close()
+		}
 		// The same 404 as with masquerade off.
 		http.NotFound(w, r)
 		return
 	}
 	defer func() { _ = f.Close() }()
-	if isDir && name != "" && !strings.HasSuffix(r.URL.Path, "/") {
-		// Keep the page's relative links working.
-		http.Redirect(w, r, (&url.URL{Path: "/" + name + "/"}).String(), http.StatusMovedPermanently)
+	fi, err := f.Stat()
+	if err != nil {
+		http.NotFound(w, r)
 		return
 	}
-	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusNotFound)
+	if r.Method == http.MethodGet {
+		_, _ = io.Copy(w, f)
+	}
 }
 
 // openSiteFile opens the regular file that serves the slash path name under

@@ -302,12 +302,12 @@ func TestHy2MasqueradeStaticDir(t *testing.T) {
 		t.Fatalf("dir GET /about.txt: status=%d body=%q", status, body)
 	}
 
-	// Wrong-password POST /auth hits static handler (no /auth file -> 404).
+	// Wrong-password POST /auth hits static handler (non-GET/HEAD -> 405).
 	hdr := http.Header{}
 	hdr.Set("Hysteria-Auth", "wrong-password")
 	status, _, _ = doH3Probe(t, c, http.MethodPost, hyPort, "/auth", hdr)
-	if status != http.StatusNotFound {
-		t.Fatalf("dir POST /auth status=%d, want 404", status)
+	if status != http.StatusMethodNotAllowed {
+		t.Fatalf("dir POST /auth status=%d, want 405", status)
 	}
 
 	// Valid Hysteria2 client must still tunnel traffic and respect user removal.
@@ -406,5 +406,150 @@ func TestHy2SiteServerHardening(t *testing.T) {
 	}
 	if site.srv.ReadHeaderTimeout <= 0 || site.srv.ReadTimeout <= 0 || site.srv.IdleTimeout <= 0 {
 		t.Fatalf("hy2Site missing timeouts: rht=%v rt=%v it=%v", site.srv.ReadHeaderTimeout, site.srv.ReadTimeout, site.srv.IdleTimeout)
+	}
+}
+
+func TestHy2SiteMethodsCustom404AndDirRedirect(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	const indexHTML = "<!doctype html><html><body>home</body></html>\n"
+	const notFoundHTML = "<!doctype html><html><body>custom missing</body></html>\n"
+	const docsHTML = "<!doctype html><html><body>docs</body></html>\n"
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(indexHTML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "404.html"), []byte(notFoundHTML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "docs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "docs", "index.html"), []byte(docsHTML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	site, err := startHy2Site(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = site.close() }()
+
+	noRedirect := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	do := func(method, reqPath string) (*http.Response, string) {
+		t.Helper()
+		req, rErr := http.NewRequestWithContext(context.Background(), method, site.url+reqPath, nil)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		resp, doErr := noRedirect.Do(req)
+		if doErr != nil {
+			t.Fatalf("%s %s: %v", method, reqPath, doErr)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, readErr := io.ReadAll(resp.Body)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		return resp, string(body)
+	}
+
+	// Only GET and HEAD are allowed.
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch, http.MethodOptions} {
+		resp, body := do(method, "/")
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Errorf("%s / status = %d, want 405", method, resp.StatusCode)
+		}
+		if got := resp.Header.Get("Allow"); got != "GET, HEAD" {
+			t.Errorf("%s / Allow = %q, want %q", method, got, "GET, HEAD")
+		}
+		if strings.Contains(body, "<a ") {
+			t.Errorf("%s / body contains HTML link markup: %q", method, body)
+		}
+	}
+
+	// HEAD on existing file returns 200 with headers and empty body.
+	resp, body := do(http.MethodHead, "/")
+	if resp.StatusCode != http.StatusOK || body != "" {
+		t.Fatalf("HEAD / = (%d, %q), want (200, \"\")", resp.StatusCode, body)
+	}
+	if !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html") {
+		t.Fatalf("HEAD / Content-Type = %q, want text/html", resp.Header.Get("Content-Type"))
+	}
+
+	// Missing paths serve operator-provided 404.html for GET and empty body for HEAD.
+	resp, body = do(http.MethodGet, "/missing")
+	if resp.StatusCode != http.StatusNotFound || body != notFoundHTML {
+		t.Fatalf("GET /missing = (%d, %q), want (404, %q)", resp.StatusCode, body, notFoundHTML)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Fatalf("GET /missing Content-Type = %q, want text/html", ct)
+	}
+	resp, body = do(http.MethodHead, "/missing")
+	if resp.StatusCode != http.StatusNotFound || body != "" {
+		t.Fatalf("HEAD /missing = (%d, %q), want (404, \"\")", resp.StatusCode, body)
+	}
+	if got := resp.Header.Get("Content-Length"); got != fmt.Sprintf("%d", len(notFoundHTML)) {
+		t.Fatalf("HEAD /missing Content-Length = %q, want %d", got, len(notFoundHTML))
+	}
+
+	// Directory redirect without trailing slash omits Go's default HTML body.
+	resp, body = do(http.MethodGet, "/docs")
+	if resp.StatusCode != http.StatusMovedPermanently || resp.Header.Get("Location") != "/docs/" || body != "" {
+		t.Fatalf("GET /docs = (%d, Location=%q, %q), want (301, \"/docs/\", \"\")", resp.StatusCode, resp.Header.Get("Location"), body)
+	}
+	resp, body = do(http.MethodHead, "/docs")
+	if resp.StatusCode != http.StatusMovedPermanently || resp.Header.Get("Location") != "/docs/" || body != "" {
+		t.Fatalf("HEAD /docs = (%d, Location=%q, %q), want (301, \"/docs/\", \"\")", resp.StatusCode, resp.Header.Get("Location"), body)
+	}
+
+	// Symlinked or directory 404.html is ignored and falls back to plain 404.
+	symDir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "outside.html")
+	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(symDir, "404.html")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	symSite, err := startHy2Site(symDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = symSite.close() }()
+	sResp, err := noRedirect.Get(symSite.url + "/missing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sBody, _ := io.ReadAll(sResp.Body)
+	_ = sResp.Body.Close()
+	if sResp.StatusCode != http.StatusNotFound || string(sBody) != notFoundBody {
+		t.Fatalf("symlink 404.html GET /missing = (%d, %q), want (404, %q)", sResp.StatusCode, sBody, notFoundBody)
+	}
+
+	dir404 := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir404, "404.html"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir404, "404.html", "index.html"), []byte("nested"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dirSite, err := startHy2Site(dir404, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dirSite.close() }()
+	dResp, err := noRedirect.Get(dirSite.url + "/missing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dBody, _ := io.ReadAll(dResp.Body)
+	_ = dResp.Body.Close()
+	if dResp.StatusCode != http.StatusNotFound || string(dBody) != notFoundBody {
+		t.Fatalf("directory 404.html GET /missing = (%d, %q), want (404, %q)", dResp.StatusCode, dBody, notFoundBody)
 	}
 }
