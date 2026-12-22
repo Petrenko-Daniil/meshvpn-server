@@ -388,3 +388,23 @@ func verifyHy2ClientTunnel(t *testing.T, eng *Adapter, hyPort uint16, password s
 		t.Fatalf("expected active session after tunnel request, got %+v", sessions)
 	}
 }
+
+func TestHy2SiteServerHardening(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	site, err := startHy2Site(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = site.close() }()
+
+	if site.srv.ErrorLog == nil || site.srv.ErrorLog.Writer() != io.Discard {
+		t.Fatal("hy2Site http.Server.ErrorLog must discard output")
+	}
+	if site.srv.ReadHeaderTimeout <= 0 || site.srv.ReadTimeout <= 0 || site.srv.IdleTimeout <= 0 {
+		t.Fatalf("hy2Site missing timeouts: rht=%v rt=%v it=%v", site.srv.ReadHeaderTimeout, site.srv.ReadTimeout, site.srv.IdleTimeout)
+	}
+}

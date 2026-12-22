@@ -3,7 +3,9 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	stdlog "log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -39,7 +41,13 @@ func startHy2Site(dir string, log *slog.Logger) (*hy2Site, error) {
 		return nil, fmt.Errorf("server/engine: listen hy2 masquerade site: %w", err)
 	}
 	s := &hy2Site{dir: dir, log: log, url: "http://" + l.Addr().String()}
-	s.srv = &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second}
+	s.srv = &http.Server{
+		Handler:           s,
+		ErrorLog:          stdlog.New(io.Discard, "", 0),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	s.checkIndex()
 	go func() { _ = s.srv.Serve(l) }()
 	return s, nil
