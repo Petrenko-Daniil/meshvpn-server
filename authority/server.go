@@ -32,7 +32,6 @@ import (
 	"meshvpn.local/core/pop"
 	"meshvpn.local/core/sync"
 	"meshvpn.local/server/config"
-	"meshvpn.local/server/keys"
 )
 
 // ServerConfig configures the authority HTTPS server and peer sync loop.
@@ -259,15 +258,14 @@ func (s *Server) NotifySync() {
 
 // Start binds the TLS 1.3 HTTPS listener(s) and starts the peer sync loop.
 func (s *Server) Start(ctx context.Context) error {
-	now := time.UnixMilli(s.cfg.Clock.Now())
-	leafCert, err := keys.Ed25519LeafCert(s.cfg.SignKey, s.cfg.Rand, now)
+	leafReloader, err := newEd25519CertReloader(s.cfg.SignKey, s.cfg.Rand, s.cfg.Clock, s.log, defaultEd25519RenewBefore)
 	if err != nil {
 		return fmt.Errorf("authority: build tls cert: %w", err)
 	}
 	tlsCfg := &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{leafCert},
-		ClientAuth:   tls.RequestClientCert,
+		MinVersion:     tls.VersionTLS13,
+		GetCertificate: leafReloader.GetCertificate,
+		ClientAuth:     tls.RequestClientCert,
 	}
 	ln, err := tls.Listen("tcp", s.cfg.ListenAddr, tlsCfg)
 	if err != nil {
@@ -294,7 +292,7 @@ func (s *Server) Start(ctx context.Context) error {
 	}()
 
 	if s.cfg.PublicSubListenAddr != "" {
-		if err := s.startPublicSubListener(); err != nil {
+		if err := s.startPublicSubListener(leafReloader); err != nil {
 			_ = s.Close()
 			return err
 		}
@@ -317,25 +315,21 @@ func (s *Server) Start(ctx context.Context) error {
 	return nil
 }
 
-func (s *Server) startPublicSubListener() error {
+func (s *Server) startPublicSubListener(leafReloader *ed25519CertReloader) error {
 	var pubTLSCfg *tls.Config
 	if s.cfg.PublicTLSCertPath != "" && s.cfg.PublicTLSKeyPath != "" {
-		cert, err := tls.LoadX509KeyPair(s.cfg.PublicTLSCertPath, s.cfg.PublicTLSKeyPath)
-		if err != nil {
-			return fmt.Errorf("authority: load public tls cert: %w", err)
-		}
-		pubTLSCfg = &tls.Config{
-			MinVersion:   tls.VersionTLS13,
-			Certificates: []tls.Certificate{cert},
-		}
-	} else {
-		cert, err := keys.Ed25519LeafCert(s.cfg.SignKey, s.cfg.Rand, time.UnixMilli(s.cfg.Clock.Now()))
+		reloader, err := newFileCertReloader(s.cfg.PublicTLSCertPath, s.cfg.PublicTLSKeyPath, s.cfg.Clock, s.log, defaultTLSCertCheckInterval)
 		if err != nil {
 			return err
 		}
 		pubTLSCfg = &tls.Config{
-			MinVersion:   tls.VersionTLS13,
-			Certificates: []tls.Certificate{cert},
+			MinVersion:     tls.VersionTLS13,
+			GetCertificate: reloader.GetCertificate,
+		}
+	} else {
+		pubTLSCfg = &tls.Config{
+			MinVersion:     tls.VersionTLS13,
+			GetCertificate: leafReloader.GetCertificate,
 		}
 	}
 	ln, err := tls.Listen("tcp", s.cfg.PublicSubListenAddr, pubTLSCfg)
