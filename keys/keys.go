@@ -22,7 +22,6 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -31,6 +30,7 @@ import (
 	"meshvpn.local/core/creds"
 	"meshvpn.local/core/crypto"
 	"meshvpn.local/core/node"
+	"meshvpn.local/server/internal/privfile"
 )
 
 const (
@@ -609,7 +609,7 @@ func randomSerial(rand io.Reader) (*big.Int, error) {
 }
 
 func writeSecretFile(path string, data []byte) error {
-	return writeFileAtomic(path, data, 0o600)
+	return privfile.WriteAtomic(path, data)
 }
 
 func writePublicFile(path string, data []byte) error {
@@ -655,18 +655,9 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 }
 
 func readSecretFileBytes(path string) ([]byte, error) {
-	info, err := os.Stat(path)
+	raw, err := privfile.Read(path)
 	if err != nil {
-		return nil, fmt.Errorf("keys: stat %s: %w", path, err)
-	}
-	// On Windows, Go's os.Stat synthesizes 0666/0444 mode bits (ACLs govern
-	// access instead of POSIX mode bits), so only enforce 0600 on Unix.
-	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
-		return nil, fmt.Errorf("keys: %s has insecure permissions %04o (want 0600)", path, info.Mode().Perm())
-	}
-	raw, err := os.ReadFile(path) //nolint:gosec // key directory path
-	if err != nil {
-		return nil, fmt.Errorf("keys: read %s: %w", path, err)
+		return nil, fmt.Errorf("keys: %w", err)
 	}
 	return raw, nil
 }

@@ -1,0 +1,51 @@
+//go:build !windows
+
+package privfile
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestWriteAtomicAndRead(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "secret.key")
+
+	if err := WriteAtomic(path, []byte("top-secret")); err != nil {
+		t.Fatalf("WriteAtomic: %v", err)
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %04o, want 0600", st.Mode().Perm())
+	}
+	got, err := Read(path)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if string(got) != "top-secret" {
+		t.Fatalf("Read = %q, want %q", got, "top-secret")
+	}
+
+	if err := os.Chmod(path, 0o644); err != nil { //nolint:gosec // testing insecure permission rejection
+		t.Fatal(err)
+	}
+	if _, err := Read(path); err == nil {
+		t.Fatal("Read accepted 0644 file")
+	}
+
+	if err := WriteAtomic(path, []byte("rotated")); err != nil {
+		t.Fatalf("WriteAtomic overwrite: %v", err)
+	}
+	got, err = Read(path)
+	if err != nil {
+		t.Fatalf("Read after overwrite: %v", err)
+	}
+	if string(got) != "rotated" {
+		t.Fatalf("Read after overwrite = %q, want %q", got, "rotated")
+	}
+}

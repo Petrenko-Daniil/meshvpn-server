@@ -1,0 +1,172 @@
+//go:build windows
+
+package privfile
+
+import (
+	"path/filepath"
+	"runtime"
+	"testing"
+
+	"golang.org/x/sys/windows"
+)
+
+func TestCheckSecurityDescriptor(t *testing.T) {
+	t.Parallel()
+	const userSID = "S-1-5-21-1000-2000-3000-1001"
+	const otherSID = "S-1-5-21-1000-2000-3000-1002"
+
+	cases := []struct {
+		name    string
+		sddl    string
+		wantErr bool
+	}{
+		{
+			name: "protected SYSTEM and Administrators",
+			sddl: "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)",
+		},
+		{
+			name: "protected owner SYSTEM and Administrators",
+			sddl: "O:" + userSID + "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + userSID + ")",
+		},
+		{
+			name: "inherited SYSTEM Administrators and owner",
+			sddl: "O:" + userSID + "D:(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;" + userSID + ")",
+		},
+		{
+			name: "deny Everyone read alongside allowed principals",
+			sddl: "O:BAD:P(D;;FR;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)",
+		},
+		{
+			name: "inherit-only ACE for Users does not apply to file",
+			sddl: "O:BAD:P(A;IO;FR;;;BU)(A;;FA;;;SY)(A;;FA;;;BA)",
+		},
+		{
+			name: "write-only or read-attributes ACE for other user",
+			sddl: "O:BAD:P(A;;WD;;;BU)(A;;RA;;;AU)(A;;FA;;;SY)(A;;FA;;;BA)",
+		},
+		{
+			name:    "null DACL",
+			sddl:    "O:BAD:",
+			wantErr: true,
+		},
+		{
+			name:    "Users read",
+			sddl:    "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)",
+			wantErr: true,
+		},
+		{
+			name:    "inherited Authenticated Users read",
+			sddl:    "O:BAD:(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FR;;;AU)",
+			wantErr: true,
+		},
+		{
+			name:    "Everyone read",
+			sddl:    "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;WD)",
+			wantErr: true,
+		},
+		{
+			name:    "other user FILE_READ_DATA",
+			sddl:    "O:" + userSID + "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + userSID + ")(A;;0x1;;;" + otherSID + ")",
+			wantErr: true,
+		},
+		{
+			name:    "other user WRITE_DAC",
+			sddl:    "O:" + userSID + "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + userSID + ")(A;;WDAC;;;" + otherSID + ")",
+			wantErr: true,
+		},
+		{
+			name:    "other user WRITE_OWNER",
+			sddl:    "O:" + userSID + "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + userSID + ")(A;;WO;;;" + otherSID + ")",
+			wantErr: true,
+		},
+		{
+			name:    "other user GENERIC_READ",
+			sddl:    "O:" + userSID + "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + userSID + ")(A;;GR;;;" + otherSID + ")",
+			wantErr: true,
+		},
+		{
+			name:    "other user GENERIC_ALL",
+			sddl:    "O:" + userSID + "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + userSID + ")(A;;GA;;;" + otherSID + ")",
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sd, err := windows.SecurityDescriptorFromString(tc.sddl)
+			if err != nil {
+				t.Fatalf("SecurityDescriptorFromString(%q): %v", tc.sddl, err)
+			}
+			err = checkSecurityDescriptor("test.key", sd)
+			if tc.wantErr && err == nil {
+				t.Fatalf("checkSecurityDescriptor(%q) = nil, want error", tc.sddl)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("checkSecurityDescriptor(%q) unexpected error: %v", tc.sddl, err)
+			}
+		})
+	}
+
+	if err := checkSecurityDescriptor("test.key", nil); err == nil {
+		t.Fatal("checkSecurityDescriptor(nil) = nil, want error")
+	}
+}
+
+func TestWriteAtomicAndReadWindows(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "secret.key")
+
+	if err := WriteAtomic(path, []byte("top-secret")); err != nil {
+		t.Fatalf("WriteAtomic: %v", err)
+	}
+	sd, err := windows.GetNamedSecurityInfo(
+		path,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
+	)
+	if err != nil {
+		t.Fatalf("GetNamedSecurityInfo: %v", err)
+	}
+	defer runtime.KeepAlive(sd)
+	ctrl, _, err := sd.Control()
+	if err != nil {
+		t.Fatalf("Control: %v", err)
+	}
+	if ctrl&windows.SE_DACL_PROTECTED == 0 {
+		t.Fatalf("DACL is not protected (control=%#x)", ctrl)
+	}
+	got, err := Read(path)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if string(got) != "top-secret" {
+		t.Fatalf("Read = %q, want %q", got, "top-secret")
+	}
+
+	// Granting Everyone read must cause Read to reject the file.
+	badSD, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;WD)")
+	if err != nil {
+		t.Fatalf("SecurityDescriptorFromString: %v", err)
+	}
+	defer runtime.KeepAlive(badSD)
+	badDACL, _, err := badSD.DACL()
+	if err != nil {
+		t.Fatalf("DACL: %v", err)
+	}
+	if err := windows.SetNamedSecurityInfo(
+		path,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil,
+		nil,
+		badDACL,
+		nil,
+	); err != nil {
+		t.Fatalf("SetNamedSecurityInfo: %v", err)
+	}
+	if _, err := Read(path); err == nil {
+		t.Fatal("Read accepted file readable by Everyone")
+	}
+}

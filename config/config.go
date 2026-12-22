@@ -12,7 +12,6 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,6 +20,7 @@ import (
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/creds"
 	"meshvpn.local/core/node"
+	"meshvpn.local/server/internal/privfile"
 )
 
 // Role names supported by meshd.
@@ -303,18 +303,9 @@ type secretsFileDoc struct {
 // `meshctl authority secrets export` and validates its permissions, network_id,
 // and hex secret fields.
 func LoadAuthoritySecretsFile(path string, expectedNetID chain.Hash) (uint64, *AuthoritySecrets, error) {
-	info, err := os.Stat(path)
+	raw, err := privfile.Read(path)
 	if err != nil {
-		return 0, nil, fmt.Errorf("config: stat authority.secrets_file %s: %w", path, err)
-	}
-	// On Windows, Go's os.Stat synthesizes 0666/0444 mode bits (ACLs govern
-	// access instead of POSIX mode bits), so only enforce 0600 on Unix.
-	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
-		return 0, nil, fmt.Errorf("config: authority.secrets_file %s has insecure permissions %04o (want 0600)", path, info.Mode().Perm())
-	}
-	raw, err := os.ReadFile(path) //nolint:gosec // operator-supplied secrets_file path
-	if err != nil {
-		return 0, nil, fmt.Errorf("config: read authority.secrets_file %s: %w", path, err)
+		return 0, nil, fmt.Errorf("config: authority.secrets_file %w", err)
 	}
 	defer clear(raw)
 
