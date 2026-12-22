@@ -15,6 +15,7 @@ import (
 	"meshvpn.local/core/crypto"
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/sync"
+	"meshvpn.local/server/keys"
 )
 
 const (
@@ -147,12 +148,17 @@ func (d *Daemon) restoreState(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	d.applyMu.Lock()
+	defer d.applyMu.Unlock()
+
 	d.mu.Lock()
 	closed := d.closed
+	boxKey := d.cfg.BoxKey
 	d.mu.Unlock()
 	if closed {
 		return nil
 	}
+	defer keys.Zeroize(boxKey[:])
 
 	arPath := d.antiRollbackPath()
 	arLocal, arErr := readAntiRollback(arPath)
@@ -220,7 +226,7 @@ func (d *Daemon) restoreState(ctx context.Context) error {
 		NetworkID: d.cfg.NetworkID[:],
 		Kind:      bundle.AudienceNode,
 		ID:        d.cfg.NodeID[:],
-		BoxKey:    d.cfg.BoxKey[:],
+		BoxKey:    boxKey[:],
 	}
 	ver, err := bundle.Verify(st.Bundle, rec, nil, verifyNow)
 	if err != nil {
@@ -249,12 +255,16 @@ func (d *Daemon) restoreState(ctx context.Context) error {
 	}
 
 	d.mu.Lock()
-	d.updateKeysLocked(ver, nowSec)
-	keysSnap := d.cloneKeysLocked()
+	if d.local != nil && d.local.Seq > ver.Bundle.Seq {
+		d.mu.Unlock()
+		return nil
+	}
 	d.mu.Unlock()
 
+	keysSnap := candidateKeys(ver, nowSec)
+	defer zeroKeyMap(keysSnap)
+
 	res, err := d.cfg.Compiler.CompileNode(ctx, ver, keysSnap, nowSec)
-	zeroKeyMap(keysSnap)
 	if err != nil {
 		d.retainVerifiedLocal(local, ver)
 		return fmt.Errorf("node: compile persisted bundle: %w", err)
@@ -270,11 +280,13 @@ func (d *Daemon) restoreState(ctx context.Context) error {
 	}
 
 	d.mu.Lock()
+	d.replaceKeysLocked(ver, nowSec)
 	d.local = local
 	d.knownOpsDigest = bytes.Clone(st.KnownOpsDigest)
 	d.knownOpCount = st.KnownOpCount
 	d.lastVerified = ver
 	d.nextChangeUnix = computeNextChangeUnix(ver.Bundle.NodeSlots, res.NextChangeUnix, nowSec)
+	d.recomputeFailed = false
 	d.mu.Unlock()
 
 	d.stateMu.Lock()
@@ -290,8 +302,10 @@ func (d *Daemon) restoreState(ctx context.Context) error {
 // unset so the next sync fetches a fresh bundle instead of NotModified.
 func (d *Daemon) retainVerifiedLocal(local *bundle.Local, ver *bundle.Verified) {
 	d.mu.Lock()
-	d.local = local
-	d.lastVerified = ver
+	if d.local == nil || local.Seq >= d.local.Seq {
+		d.local = local
+		d.lastVerified = ver
+	}
 	d.mu.Unlock()
 
 	d.stateMu.Lock()

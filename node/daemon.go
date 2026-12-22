@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -71,18 +72,20 @@ type Daemon struct {
 	log      *slog.Logger
 	probeSrv *probesink.Server
 
-	mu             gosync.Mutex
-	stateMu        gosync.Mutex
-	lastSavedSeq   uint64
-	closed         bool
-	local          *bundle.Local
-	knownOpsDigest []byte
-	knownOpCount   uint64
-	lastVerified   *bundle.Verified
-	activeKeys     map[uint64][bundle.NodeKeySize]byte
-	lastGood       corenode.DesiredNode
-	hasLastGood    bool
-	nextChangeUnix int64
+	mu              gosync.Mutex
+	applyMu         gosync.Mutex
+	stateMu         gosync.Mutex
+	lastSavedSeq    uint64
+	closed          bool
+	local           *bundle.Local
+	knownOpsDigest  []byte
+	knownOpCount    uint64
+	lastVerified    *bundle.Verified
+	activeKeys      map[uint64][bundle.NodeKeySize]byte
+	lastGood        corenode.DesiredNode
+	hasLastGood     bool
+	nextChangeUnix  int64
+	recomputeFailed bool
 }
 
 // NewDaemon constructs a node Daemon.
@@ -215,8 +218,9 @@ func (d *Daemon) nextWakeDelay() time.Duration {
 
 	d.mu.Lock()
 	nextUnix := d.nextChangeUnix
+	skipNext := d.recomputeFailed || d.closed
 	d.mu.Unlock()
-	if nextUnix > 0 {
+	if !skipNext && nextUnix > 0 && nextUnix <= math.MaxInt64/1000 {
 		nowMs := d.cfg.Clock.Now()
 		untilMs := nextUnix*1000 - nowMs
 		if untilMs < 10 {
@@ -304,40 +308,46 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 }
 
 func (d *Daemon) processBundle(ctx context.Context, resp *sync.GetBundleResponse) error {
+	d.applyMu.Lock()
+	defer d.applyMu.Unlock()
+
 	nowMs := d.cfg.Clock.Now()
 	nowHLC := hlc.New(nowMs, 0).Uint64()
 	nowSec := max(int64(0), nowMs/1000)
 
 	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return corenode.ErrEngineClosed
+	}
 	var localCopy *bundle.Local
 	if d.local != nil {
 		cp := *d.local
 		cp.Chain = append([]bundle.Hash(nil), d.local.Chain...)
 		localCopy = &cp
 	}
+	boxKey := d.cfg.BoxKey
 	d.mu.Unlock()
+	defer keys.Zeroize(boxKey[:])
 
 	rec := bundle.Recipient{
 		NetworkID: d.cfg.NetworkID[:],
 		Kind:      bundle.AudienceNode,
 		ID:        d.cfg.NodeID[:],
-		BoxKey:    d.cfg.BoxKey[:],
+		BoxKey:    boxKey[:],
 	}
 	ver, err := bundle.Verify(resp.Bundle, rec, localCopy, nowHLC)
 	if err != nil {
 		return fmt.Errorf("node: verify bundle: %w", err)
 	}
 	if ver.Result == bundle.ResultDuplicate {
-		return d.recomputeIfDue(ctx)
+		return d.recomputeIfDueLocked(ctx)
 	}
 
-	d.mu.Lock()
-	d.updateKeysLocked(ver, nowSec)
-	keysSnap := d.cloneKeysLocked()
-	d.mu.Unlock()
+	keysSnap := candidateKeys(ver, nowSec)
+	defer zeroKeyMap(keysSnap)
 
 	res, err := d.cfg.Compiler.CompileNode(ctx, ver, keysSnap, nowSec)
-	zeroKeyMap(keysSnap)
 	if err != nil {
 		return fmt.Errorf("node: compile desired: %w", err)
 	}
@@ -351,6 +361,7 @@ func (d *Daemon) processBundle(ctx context.Context, resp *sync.GetBundleResponse
 	}
 
 	d.mu.Lock()
+	d.replaceKeysLocked(ver, nowSec)
 	local := &bundle.Local{
 		Seq:        ver.Bundle.Seq,
 		BundleHash: ver.BundleHash,
@@ -361,6 +372,7 @@ func (d *Daemon) processBundle(ctx context.Context, resp *sync.GetBundleResponse
 	knownOpCount := d.knownOpCount
 	d.lastVerified = ver
 	d.nextChangeUnix = computeNextChangeUnix(ver.Bundle.NodeSlots, res.NextChangeUnix, nowSec)
+	d.recomputeFailed = false
 	d.mu.Unlock()
 
 	if err := d.saveState(resp.Bundle, local, resp.OpsDigest, knownOpCount); err != nil {
@@ -370,9 +382,19 @@ func (d *Daemon) processBundle(ctx context.Context, resp *sync.GetBundleResponse
 }
 
 func (d *Daemon) recomputeIfDue(ctx context.Context) error {
+	d.applyMu.Lock()
+	defer d.applyMu.Unlock()
+	return d.recomputeIfDueLocked(ctx)
+}
+
+func (d *Daemon) recomputeIfDueLocked(ctx context.Context) error {
 	nowSec := max(int64(0), d.cfg.Clock.Now()/1000)
 
 	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return corenode.ErrEngineClosed
+	}
 	ver := d.lastVerified
 	nextUnix := d.nextChangeUnix
 	if ver == nil || nextUnix == 0 || nowSec < nextUnix {
@@ -382,22 +404,32 @@ func (d *Daemon) recomputeIfDue(ctx context.Context) error {
 	d.pruneExpiredKeysLocked(ver.Bundle.NodeSlots, nowSec)
 	keysSnap := d.cloneKeysLocked()
 	d.mu.Unlock()
+	defer zeroKeyMap(keysSnap)
 
 	res, err := d.cfg.Compiler.CompileNode(ctx, ver, keysSnap, nowSec)
-	zeroKeyMap(keysSnap)
 	if err != nil {
+		d.mu.Lock()
+		d.recomputeFailed = true
+		d.mu.Unlock()
 		return fmt.Errorf("node: recompute desired: %w", err)
 	}
 	res.Desired.Canonicalize()
 	if err := res.Desired.Validate(); err != nil {
+		d.mu.Lock()
+		d.recomputeFailed = true
+		d.mu.Unlock()
 		return fmt.Errorf("node: recomputed DesiredNode invalid: %w", err)
 	}
 	if err := d.applyWithRollback(ctx, res.Desired); err != nil {
+		d.mu.Lock()
+		d.recomputeFailed = true
+		d.mu.Unlock()
 		return err
 	}
 
 	d.mu.Lock()
 	d.nextChangeUnix = computeNextChangeUnix(ver.Bundle.NodeSlots, res.NextChangeUnix, nowSec)
+	d.recomputeFailed = false
 	d.mu.Unlock()
 	return nil
 }
@@ -429,12 +461,18 @@ func (d *Daemon) applyWithRollback(ctx context.Context, desired corenode.Desired
 	return err
 }
 
-func (d *Daemon) updateKeysLocked(ver *bundle.Verified, nowSec int64) {
-	// Retain only K_N generations present in the newest bundle's NodeKeys (§4.1.1).
-	present := make(map[uint64][bundle.NodeKeySize]byte, len(ver.NodeKeys))
+func candidateKeys(ver *bundle.Verified, nowSec int64) map[uint64][bundle.NodeKeySize]byte {
+	out := make(map[uint64][bundle.NodeKeySize]byte, len(ver.NodeKeys))
 	for _, nk := range ver.NodeKeys {
-		present[nk.Generation] = nk.Key
+		out[nk.Generation] = nk.Key
 	}
+	pruneExpiredKeys(out, ver.Bundle.NodeSlots, nowSec)
+	return out
+}
+
+func (d *Daemon) replaceKeysLocked(ver *bundle.Verified, nowSec int64) {
+	// Retain only K_N generations present in the newest bundle's NodeKeys (§4.1.1).
+	present := candidateKeys(ver, nowSec)
 	for g, k := range d.activeKeys {
 		if _, ok := present[g]; !ok {
 			keys.Zeroize(k[:])
@@ -444,17 +482,24 @@ func (d *Daemon) updateKeysLocked(ver *bundle.Verified, nowSec int64) {
 	for g, k := range present {
 		d.activeKeys[g] = k
 	}
-	d.pruneExpiredKeysLocked(ver.Bundle.NodeSlots, nowSec)
+	zeroKeyMap(present)
 }
 
 func (d *Daemon) pruneExpiredKeysLocked(ns *bundle.NodeSlots, nowSec int64) {
-	if ns == nil || ns.SecretGen == 0 {
+	pruneExpiredKeys(d.activeKeys, ns, nowSec)
+}
+
+func pruneExpiredKeys(m map[uint64][bundle.NodeKeySize]byte, ns *bundle.NodeSlots, nowSec int64) {
+	if ns == nil || ns.SecretGen == 0 || nowSec < 0 {
 		return
 	}
-	if nowSec >= 0 && uint64(nowSec) >= ns.GRotatedAt+ns.GGrace { //nolint:gosec // non-negative Unix seconds
-		if k, ok := d.activeKeys[ns.SecretGen-1]; ok {
+	if ns.GRotatedAt > math.MaxUint64-ns.GGrace {
+		return
+	}
+	if uint64(nowSec) >= ns.GRotatedAt+ns.GGrace { //nolint:gosec // non-negative Unix seconds
+		if k, ok := m[ns.SecretGen-1]; ok {
 			keys.Zeroize(k[:])
-			delete(d.activeKeys, ns.SecretGen-1)
+			delete(m, ns.SecretGen-1)
 		}
 	}
 }
@@ -476,10 +521,13 @@ func zeroKeyMap(m map[uint64][bundle.NodeKeySize]byte) {
 
 func computeNextChangeUnix(ns *bundle.NodeSlots, compilerNext, nowSec int64) int64 {
 	best := compilerNext
-	if ns != nil && ns.SecretGen >= 1 && ns.GGrace > 0 {
-		exp := int64(ns.GRotatedAt + ns.GGrace) //nolint:gosec // Unix seconds fit int64
-		if exp > nowSec && (best == 0 || exp < best) {
-			best = exp
+	if ns != nil && ns.SecretGen >= 1 && ns.GGrace > 0 && ns.GRotatedAt <= math.MaxUint64-ns.GGrace {
+		sum := ns.GRotatedAt + ns.GGrace
+		if sum <= math.MaxInt64 {
+			exp := int64(sum)
+			if exp > nowSec && (best == 0 || exp < best) {
+				best = exp
+			}
 		}
 	}
 	return best
