@@ -5,6 +5,13 @@ set -euo pipefail
 root="$(git rev-parse --show-toplevel)"
 # In a linked worktree .private/ lives next to the main checkout, not here.
 main_root="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)"
+# As a submodule of the umbrella repository, .tools/ and .private/ are there.
+# The hook inherits GIT_DIR and friends, which would override "git -C".
+super="$(git rev-parse --show-superproject-working-tree)"
+if [[ -n "$super" ]]; then
+  main_root="$(cd "$super" && unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR &&
+    cd "$(git rev-parse --git-common-dir)/.." && pwd)"
+fi
 export PATH="$main_root/.tools:$PATH"
 fail=0
 
