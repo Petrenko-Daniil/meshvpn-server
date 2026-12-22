@@ -322,3 +322,16 @@ func prefixUpperBound(prefix string) (string, bool) {
 	}
 	return "", false
 }
+
+// Snapshot writes a consistent copy of the database to path, which must not
+// exist yet. It uses VACUUM INTO, which reads through the single connection
+// and so sees a transaction-consistent state even while the daemon runs.
+func (s *SQLite) Snapshot(path string) error {
+	if _, err := os.Stat(path); err == nil {
+		return fmt.Errorf("storage: snapshot target %s already exists", path)
+	}
+	if _, err := s.db.Exec(`VACUUM INTO ?`, path); err != nil {
+		return fmt.Errorf("storage: snapshot to %s: %w", path, err)
+	}
+	return nil
+}
