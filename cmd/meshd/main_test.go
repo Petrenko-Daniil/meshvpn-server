@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -751,5 +752,37 @@ func newMTLSClient(t *testing.T, signKey crypto.PrivateKey) *http.Client {
 				InsecureSkipVerify: true, //nolint:gosec // test loopback authority with self-signed Ed25519 leaf cert
 			},
 		},
+	}
+}
+
+func TestHandleReloadSignal(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	var buf bytes.Buffer
+	log := newLogger(&buf, "info")
+	hup := make(chan os.Signal, 2)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handleReloadSignal(ctx, hup, log)
+	}()
+
+	hup <- syscall.SIGHUP
+	hup <- syscall.SIGHUP
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Count(buf.String(), "SIGHUP received") >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleReloadSignal did not exit after cancel")
+	}
+	if got := strings.Count(buf.String(), "SIGHUP received"); got != 2 {
+		t.Fatalf("got %d SIGHUP logs, want 2:\n%s", got, buf.String())
 	}
 }

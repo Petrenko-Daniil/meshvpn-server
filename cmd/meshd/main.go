@@ -178,7 +178,26 @@ func cmdRun(args []string, stderr io.Writer) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	hupCh := make(chan os.Signal, 1)
+	signal.Notify(hupCh, syscall.SIGHUP)
+	defer signal.Stop(hupCh)
+	go handleReloadSignal(ctx, hupCh, newLogger(stderr, cfg.LogLevel))
 	return runDaemon(ctx, cfg, stderr)
+}
+
+// handleReloadSignal catches SIGHUP so the default OS disposition does not
+// terminate meshd; TLS certificates already hot-reload when files change.
+func handleReloadSignal(ctx context.Context, hup <-chan os.Signal, log *slog.Logger) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-hup:
+			if log != nil {
+				log.Info("SIGHUP received; ignoring (config reload requires restart; TLS certs auto-reload)")
+			}
+		}
+	}
 }
 
 const defaultExtsubTick = 30 * time.Second
