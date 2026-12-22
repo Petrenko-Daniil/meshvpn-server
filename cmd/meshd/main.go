@@ -38,6 +38,7 @@ import (
 	"meshvpn.local/server/extsub/fetch"
 	"meshvpn.local/server/keys"
 	srvnode "meshvpn.local/server/node"
+	"meshvpn.local/server/storage"
 )
 
 // Build metadata injected via -ldflags.
@@ -232,11 +233,16 @@ func runDaemonWithOptions(ctx context.Context, cfg *config.Config, stderr io.Wri
 	if cfg.HasRole(config.RoleAuthority) {
 		var store sync.Store
 		if cfg.DataDir != "" {
-			ds, err := openDirStorage(filepath.Join(cfg.DataDir, "authority"))
+			authDir := filepath.Join(cfg.DataDir, "authority")
+			st, err := storage.Open(filepath.Join(authDir, "state.db"))
 			if err != nil {
 				return err
 			}
-			ms, err := sync.OpenStorageStore(ds)
+			defer func() { _ = st.Close() }()
+			if err := importLegacyDirStorage(authDir, st); err != nil {
+				return err
+			}
+			ms, err := sync.OpenStorageStore(st)
 			if err != nil {
 				return err
 			}
@@ -723,113 +729,3 @@ func (r realRand) IntN(n int) int {
 	return int(r.Uint64() % uint64(n)) //nolint:gosec // n > 0 checked above
 }
 func (realRand) Read(p []byte) (int, error) { return rand.Read(p) }
-
-// dirStorage implements env.Storage over a local directory with 0600 files.
-type dirStorage struct {
-	root string
-	mu   gosync.Mutex
-}
-
-func openDirStorage(root string) (*dirStorage, error) {
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		return nil, err
-	}
-	return &dirStorage{root: root}, nil
-}
-
-func (s *dirStorage) keyPath(k string) string {
-	return filepath.Join(s.root, hex.EncodeToString([]byte(k)))
-}
-
-func (s *dirStorage) Get(key string) ([]byte, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	b, err := os.ReadFile(s.keyPath(key))
-	if err != nil {
-		return nil, false
-	}
-	return b, true
-}
-
-func (s *dirStorage) Put(key string, val []byte) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_ = writeAtomic0600(s.keyPath(key), val)
-}
-
-func (s *dirStorage) Delete(key string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_ = os.Remove(s.keyPath(key))
-}
-
-func (s *dirStorage) Keys(prefix string) []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	entries, err := os.ReadDir(s.root)
-	if err != nil {
-		return nil
-	}
-	var out []string
-	for _, e := range entries {
-		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
-			continue
-		}
-		rawKey, err := hex.DecodeString(e.Name())
-		if err != nil {
-			continue
-		}
-		k := string(rawKey)
-		if strings.HasPrefix(k, prefix) {
-			out = append(out, k)
-		}
-	}
-	slices.Sort(out)
-	return out
-}
-
-func (s *dirStorage) Apply(b *env.Batch) error {
-	if b == nil || b.Len() == 0 {
-		return nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, op := range b.Ops {
-		p := s.keyPath(op.Key)
-		if op.Delete {
-			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-			continue
-		}
-		if err := writeAtomic0600(p, op.Val); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s *dirStorage) Sync() error { return nil }
-
-func writeAtomic0600(path string, val []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(name)
-		return err
-	}
-	if _, err := tmp.Write(val); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(name)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(name)
-		return err
-	}
-	return os.Rename(name, path)
-}
