@@ -9,10 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -27,11 +26,6 @@ import (
 )
 
 const overlayTagPrefix = "__overlay_"
-
-// DefaultHy2MasqueradeHTML is the neutral static HTML page served to
-// unauthenticated HTTP/3 probes on Hysteria2 inbounds when masquerading is
-// enabled without a custom directory.
-const DefaultHy2MasqueradeHTML = "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>Welcome</title></head><body><h1>Welcome</h1></body></html>\n"
 
 // meshboxBackend is the subset of *meshbox.Server used by Adapter.
 // Abstracted for unit testing rollback and ErrApplyPartial.
@@ -98,6 +92,8 @@ type Adapter struct {
 	activeCredKeys map[string]map[string]map[string]node.Credential
 	// extSkipped are the seat endpoints of lastGood the box cannot run.
 	extSkipped []ExtSkip
+	// hy2Site serves the Hysteria2 masquerade directory; nil when disabled.
+	hy2Site *hy2Site
 	// extDNS runs an in-process DNS server when Options.ExtResolver is set.
 	extDNS *extDNSServer
 }
@@ -131,14 +127,17 @@ type Options struct {
 	// AllowPrivateExt lets seat outbounds dial private and loopback
 	// provider addresses (tests and labs only).
 	AllowPrivateExt bool
-	// Hy2MasqueradeEnabled serves an HTTP/3 masquerade response to
-	// unauthenticated probes on Hysteria2 inbounds instead of an empty 404.
-	// When Hy2MasqueradeDir is empty, DefaultHy2MasqueradeHTML is served.
+	// Hy2MasqueradeEnabled serves the site in Hy2MasqueradeDir to
+	// unauthenticated HTTP/3 probes on Hysteria2 inbounds instead of an empty
+	// 404. There is deliberately no built-in page: identical content on every
+	// node would identify them.
 	Hy2MasqueradeEnabled bool
-	// Hy2MasqueradeDir is an optional directory of static files (must contain
-	// index.html) served for Hysteria2 masquerade when Hy2MasqueradeEnabled is
-	// true.
+	// Hy2MasqueradeDir is the directory of static files with index.html,
+	// required with Hy2MasqueradeEnabled. A missing or unreadable directory
+	// only turns probe responses into 404.
 	Hy2MasqueradeDir string
+	// Logger receives adapter warnings. Default slog.Default().
+	Logger *slog.Logger
 	// ExtResolver, if non-nil, overrides hostname resolution for gateway
 	// seat provider outbounds (for tests).
 	ExtResolver func(ctx context.Context, host string) ([]netip.Addr, error)
@@ -167,6 +166,14 @@ func NewAdapterWithOptions(srv *meshbox.Server, resolver keys.KeyResolver, opts 
 	}
 	a := newAdapterWithBackend(srv, resolver)
 	a.opts = opts
+	if opts.Hy2MasqueradeEnabled {
+		site, err := startHy2Site(opts.Hy2MasqueradeDir, opts.Logger)
+		if err != nil {
+			_ = srv.Close()
+			return nil, err
+		}
+		a.hy2Site = site
+	}
 	return a, nil
 }
 
@@ -1166,7 +1173,11 @@ func (a *Adapter) Close() error {
 	if extDNS != nil {
 		_ = extDNS.close()
 	}
-	return a.srv.Close()
+	err := a.srv.Close()
+	if a.hy2Site != nil {
+		_ = a.hy2Site.close()
+	}
+	return err
 }
 
 func (a *Adapter) buildInbounds(inbounds []node.Inbound) ([]builtInbound, error) {
@@ -1422,41 +1433,20 @@ func toMeshboxAWGObfs(o node.AWGObfs) *meshbox.AWGOptions {
 }
 
 func validateHy2Masquerade(enabled bool, dir string) error {
-	if !enabled {
-		if dir != "" {
-			return errors.New("server/engine: hy2 masquerade dir requires Hy2MasqueradeEnabled")
-		}
-		return nil
+	if !enabled && dir != "" {
+		return errors.New("server/engine: hy2 masquerade dir requires Hy2MasqueradeEnabled")
 	}
-	if dir == "" {
-		return nil
-	}
-	info, err := os.Stat(dir)
-	if err != nil {
-		return fmt.Errorf("server/engine: hy2 masquerade dir: %w", err)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("server/engine: hy2 masquerade dir %q is not a directory", dir)
-	}
-	indexPath := filepath.Join(dir, "index.html")
-	idxInfo, err := os.Stat(indexPath)
-	if err != nil {
-		return fmt.Errorf("server/engine: hy2 masquerade dir requires index.html: %w", err)
-	}
-	if idxInfo.IsDir() {
-		return fmt.Errorf("server/engine: hy2 masquerade %q must be a file", indexPath)
+	if enabled && dir == "" {
+		return errors.New("server/engine: hy2 masquerade requires Hy2MasqueradeDir")
 	}
 	return nil
 }
 
 func (a *Adapter) buildHy2InboundSpec(in node.Inbound, listenAddr, certPEM, keyPEM, obfsType, obfsPass string, users []meshbox.User) (meshbox.InboundSpec, error) {
-	if err := validateHy2Masquerade(a.opts.Hy2MasqueradeEnabled, a.opts.Hy2MasqueradeDir); err != nil {
-		return nil, err
+	if a.hy2Site != nil {
+		return buildHy2ProxyInboundSpec(in.Tag, listenAddr, in.ListenPort, certPEM, keyPEM, obfsType, obfsPass, users, a.hy2Site.url)
 	}
-	if a.opts.Hy2MasqueradeEnabled && a.opts.Hy2MasqueradeDir != "" {
-		return buildHy2FileInboundSpec(in.Tag, listenAddr, in.ListenPort, certPEM, keyPEM, obfsType, obfsPass, users, a.opts.Hy2MasqueradeDir)
-	}
-	spec := meshbox.Hysteria2Inbound{
+	return meshbox.Hysteria2Inbound{
 		Tag:        in.Tag,
 		ListenAddr: listenAddr,
 		ListenPort: in.ListenPort,
@@ -1468,14 +1458,10 @@ func (a *Adapter) buildHy2InboundSpec(in node.Inbound, listenAddr, certPEM, keyP
 		ObfsType:              obfsType,
 		ObfsPassword:          obfsPass,
 		IgnoreClientBandwidth: true,
-	}
-	if a.opts.Hy2MasqueradeEnabled {
-		spec.MasqueradeString = DefaultHy2MasqueradeHTML
-	}
-	return spec, nil
+	}, nil
 }
 
-func buildHy2FileInboundSpec(tag, listenAddr string, listenPort uint16, certPEM, keyPEM, obfsType, obfsPass string, users []meshbox.User, dir string) (meshbox.RawInboundSpec, error) {
+func buildHy2ProxyInboundSpec(tag, listenAddr string, listenPort uint16, certPEM, keyPEM, obfsType, obfsPass string, users []meshbox.User, siteURL string) (meshbox.RawInboundSpec, error) {
 	if tag == "" {
 		return meshbox.RawInboundSpec{}, errors.New("server/engine: hysteria2 inbound requires a tag")
 	}
@@ -1515,8 +1501,8 @@ func buildHy2FileInboundSpec(tag, listenAddr string, listenPort uint16, certPEM,
 			"key":         splitPEMLines(keyPEM),
 		},
 		"masquerade": map[string]any{
-			"type":      "file",
-			"directory": dir,
+			"type": "proxy",
+			"url":  siteURL,
 		},
 	}
 	if obfsType != "" {

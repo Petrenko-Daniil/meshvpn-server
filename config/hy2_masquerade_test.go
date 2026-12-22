@@ -19,7 +19,7 @@ func TestNodeHy2MasqueradeValidation(t *testing.T) {
 		{name: "omitted", cfg: nil},
 		{name: "disabled-empty", cfg: &Hy2MasqueradeConfig{Enabled: false}},
 		{name: "disabled-with-dir", cfg: &Hy2MasqueradeConfig{Enabled: false, Dir: absDir}, wantErr: "hy2_masquerade"},
-		{name: "enabled-default", cfg: &Hy2MasqueradeConfig{Enabled: true}},
+		{name: "enabled-without-dir", cfg: &Hy2MasqueradeConfig{Enabled: true}, wantErr: "hy2_masquerade"},
 		{name: "enabled-whitespace-dir", cfg: &Hy2MasqueradeConfig{Enabled: true, Dir: "   "}, wantErr: "hy2_masquerade"},
 		{name: "enabled-relative-dir", cfg: &Hy2MasqueradeConfig{Enabled: true, Dir: relDir}, wantErr: "hy2_masquerade"},
 		{name: "enabled-abs-dir", cfg: &Hy2MasqueradeConfig{Enabled: true, Dir: absDir}},

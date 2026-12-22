@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -129,43 +130,149 @@ func TestHy2MasqueradeDefaultOff(t *testing.T) {
 	_, hyPort := startHy2MasqueradeAdapter(t, Options{})
 	c := newLoopbackH3Client(t)
 
-	status, _, _ := doH3Probe(t, c, http.MethodGet, hyPort, "/", nil)
-	if status != http.StatusNotFound {
+	status, _, body := doH3Probe(t, c, http.MethodGet, hyPort, "/", nil)
+	if status != http.StatusNotFound || body != notFoundBody {
 		t.Fatalf("default off: GET / status = %d, want 404", status)
 	}
 }
 
-func TestHy2MasqueradeNeutralDefault(t *testing.T) {
-	eng, hyPort := startHy2MasqueradeAdapter(t, Options{Hy2MasqueradeEnabled: true})
-	c := newLoopbackH3Client(t)
+// notFoundBody is the answer with masquerade off.
+const notFoundBody = "404 page not found\n"
 
-	status, ct, body := doH3Probe(t, c, http.MethodGet, hyPort, "/", nil)
-	if status != http.StatusOK {
-		t.Fatalf("neutral GET / status = %d, want 200", status)
+func hy2MasqDesired(gen uint64, port uint16, users []node.User) node.DesiredNode {
+	return node.DesiredNode{
+		NodeID:     strings.Repeat("1", 64),
+		Generation: gen,
+		Inbounds: []node.Inbound{{
+			Tag:        "hy2-in",
+			Transport:  node.Hysteria2,
+			ListenAddr: netip.MustParseAddr("127.0.0.1"),
+			ListenPort: port,
+			Params:     node.TransportParams{Hysteria2: &node.Hysteria2Params{Cert: "hy2/tls"}},
+			Users:      users,
+		}},
 	}
-	if !strings.HasPrefix(ct, "text/html") {
-		t.Fatalf("neutral GET / Content-Type = %q, want text/html", ct)
+}
+
+// A broken site directory must neither stop the node from starting nor block
+// Apply (revocations in particular): probes get the plain 404.
+func TestHy2MasqueradeUnusableDirDegrades(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "plain")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if body != DefaultHy2MasqueradeHTML {
-		t.Fatalf("neutral GET / body = %q, want DefaultHy2MasqueradeHTML", body)
+	noIndex := t.TempDir()
+	if err := os.WriteFile(filepath.Join(noIndex, "other.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	lower := strings.ToLower(body)
-	for _, banned := range []string{"meshvpn", "hysteria", "proxy", "vpn"} {
-		if strings.Contains(lower, banned) {
-			t.Fatalf("neutral HTML leaks %q: %q", banned, body)
+	for name, dir := range map[string]string{
+		"missing":   filepath.Join(t.TempDir(), "does-not-exist"),
+		"not-a-dir": file,
+		"no-index":  noIndex,
+	} {
+		t.Run(name, func(t *testing.T) {
+			eng, hyPort := startHy2MasqueradeAdapter(t, Options{Hy2MasqueradeEnabled: true, Hy2MasqueradeDir: dir})
+			status, _, body := doH3Probe(t, newLoopbackH3Client(t), http.MethodGet, hyPort, "/", nil)
+			if status != http.StatusNotFound || body != notFoundBody {
+				t.Fatalf("GET / = %d %q, want the plain 404", status, body)
+			}
+			if err := eng.Apply(context.Background(), hy2MasqDesired(2, hyPort, nil)); err != nil {
+				t.Fatalf("revoking Apply: %v", err)
+			}
+		})
+	}
+}
+
+// The degraded 404 must not differ in headers from masquerade off.
+func TestHy2MasqueradeDegradedMatchesOff(t *testing.T) {
+	probe := func(opts Options) http.Header {
+		_, port := startHy2MasqueradeAdapter(t, opts)
+		resp, err := newLoopbackH3Client(t).Get(fmt.Sprintf("https://127.0.0.1:%d/", port))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		h := resp.Header.Clone()
+		if h.Get("Date") != "" {
+			h.Set("Date", "set")
+		}
+		return h
+	}
+	off := probe(Options{})
+	degraded := probe(Options{Hy2MasqueradeEnabled: true, Hy2MasqueradeDir: filepath.Join(t.TempDir(), "none")})
+	if !reflect.DeepEqual(off, degraded) {
+		t.Fatalf("404 headers: off=%v degraded=%v", off, degraded)
+	}
+}
+
+func TestHy2MasqueradeSiteRemovedAfterStart(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "site")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("home"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	eng, hyPort := startHy2MasqueradeAdapter(t, Options{Hy2MasqueradeEnabled: true, Hy2MasqueradeDir: dir})
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Apply(context.Background(), hy2MasqDesired(2, hyPort, nil)); err != nil {
+		t.Fatalf("revoking Apply: %v", err)
+	}
+	status, _, _ := doH3Probe(t, newLoopbackH3Client(t), http.MethodGet, hyPort, "/", nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("GET / = %d, want 404", status)
+	}
+}
+
+func TestHy2MasqueradeHidesPrivateEntries(t *testing.T) {
+	outside := t.TempDir()
+	dir := t.TempDir()
+	write := func(path string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("content"), 0o600); err != nil {
+			t.Fatal(err)
 		}
 	}
-
-	// Wrong-password POST /auth must not reveal 404 or auth status.
-	hdr := http.Header{}
-	hdr.Set("Hysteria-Auth", "wrong-password")
-	status, _, body = doH3Probe(t, c, http.MethodPost, hyPort, "/auth", hdr)
-	if status != http.StatusOK || body != DefaultHy2MasqueradeHTML {
-		t.Fatalf("neutral POST /auth status=%d body=%q, want 200 DefaultHy2MasqueradeHTML", status, body)
+	write(filepath.Join(outside, "secret.txt"))
+	write(filepath.Join(dir, "index.html"))
+	write(filepath.Join(dir, ".env"))
+	write(filepath.Join(dir, ".git", "config"))
+	write(filepath.Join(dir, "assets", "a.txt"))
+	write(filepath.Join(dir, "docs", "index.html"))
+	for link, target := range map[string]string{
+		"leak.txt": filepath.Join(outside, "secret.txt"),
+		"leakdir":  outside,
+		"alias":    "index.html",
+		"env.txt":  ".env",
+	} {
+		if err := os.Symlink(target, filepath.Join(dir, link)); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
 	}
+	_, hyPort := startHy2MasqueradeAdapter(t, Options{Hy2MasqueradeEnabled: true, Hy2MasqueradeDir: dir})
+	c := newLoopbackH3Client(t)
 
-	// Valid Hysteria2 client must still tunnel traffic normally.
-	verifyHy2ClientTunnel(t, eng, hyPort, testHy2Auth)
+	for _, path := range []string{
+		"/.env", "/.git/config", "/%2egit/config", "/leak.txt", "/leakdir/secret.txt",
+		"/alias", "/env.txt", "/assets", "/assets/", "/../secret.txt", "/nothing",
+	} {
+		if status, _, body := doH3Probe(t, c, http.MethodGet, hyPort, path, nil); status != http.StatusNotFound || body != notFoundBody {
+			t.Errorf("GET %s = %d %q, want the plain 404", path, status, body)
+		}
+	}
+	for _, path := range []string{"/assets/a.txt", "/docs", "/docs/"} {
+		if status, _, body := doH3Probe(t, c, http.MethodGet, hyPort, path, nil); status != http.StatusOK || body != "content" {
+			t.Errorf("GET %s = %d %q, want 200", path, status, body)
+		}
+	}
 }
 
 func TestHy2MasqueradeStaticDir(t *testing.T) {
@@ -235,21 +342,12 @@ func TestHy2MasqueradeValidationErrors(t *testing.T) {
 	t.Parallel()
 	ks := testKeySet(t)
 
-	emptyDir := t.TempDir()
-	regularFile := filepath.Join(t.TempDir(), "index.html")
-	if err := os.WriteFile(regularFile, []byte("hi"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
-
 	cases := []struct {
 		name string
 		opts Options
 	}{
-		{name: "dir-while-disabled", opts: Options{Hy2MasqueradeDir: emptyDir}},
-		{name: "missing-dir", opts: Options{Hy2MasqueradeEnabled: true, Hy2MasqueradeDir: missingDir}},
-		{name: "not-a-dir", opts: Options{Hy2MasqueradeEnabled: true, Hy2MasqueradeDir: regularFile}},
-		{name: "missing-index-html", opts: Options{Hy2MasqueradeEnabled: true, Hy2MasqueradeDir: emptyDir}},
+		{name: "dir-while-disabled", opts: Options{Hy2MasqueradeDir: t.TempDir()}},
+		{name: "enabled-without-dir", opts: Options{Hy2MasqueradeEnabled: true}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

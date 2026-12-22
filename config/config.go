@@ -182,11 +182,11 @@ type NodeConfig struct {
 // Hy2MasqueradeConfig configures the optional HTTP/3 response served to
 // unauthenticated probes on Hysteria2 inbounds.
 type Hy2MasqueradeConfig struct {
-	// Enabled turns masquerading on. When true and Dir is empty, a neutral
-	// static HTML page is served.
+	// Enabled turns masquerading on. It requires Dir: there is no built-in
+	// page, because identical content on every node would identify them.
 	Enabled bool `json:"enabled"`
-	// Dir is an optional absolute path to a directory of static files
-	// (containing index.html) served instead of the neutral default page.
+	// Dir is an absolute path to a directory of static files with index.html.
+	// Dotfiles, symlinks inside it and directory listings are not served.
 	Dir string `json:"dir,omitempty"`
 }
 
@@ -586,7 +586,7 @@ func (m *Hy2MasqueradeConfig) validate() error {
 		return nil
 	}
 	if m.Dir == "" {
-		return nil
+		return errors.New("config: node.hy2_masquerade.dir is required when enabled")
 	}
 	if strings.TrimSpace(m.Dir) == "" {
 		return errors.New("config: node.hy2_masquerade.dir cannot be whitespace")

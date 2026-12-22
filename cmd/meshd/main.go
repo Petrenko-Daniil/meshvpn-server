@@ -447,6 +447,7 @@ func runDaemonWithOptions(ctx context.Context, cfg *config.Config, stderr io.Wri
 			AllowPrivateEgress:   cfg.Node.AllowPrivateEgress,
 			Hy2MasqueradeEnabled: hy2MasqEnabled,
 			Hy2MasqueradeDir:     hy2MasqDir,
+			Logger:               log.With("role", "node"),
 			LocalAddrs:           nodeLocalAddrs(cfg.Node, overlay, ks.NodeID[:], hostAddrs()),
 		})
 		if err != nil {
