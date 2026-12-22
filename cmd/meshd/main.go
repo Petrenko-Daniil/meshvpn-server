@@ -397,6 +397,10 @@ func runDaemonWithOptions(ctx context.Context, cfg *config.Config, stderr io.Wri
 			}
 			ovPtr = &a
 		}
+		var stateDir string
+		if cfg.DataDir != "" {
+			stateDir = filepath.Join(cfg.DataDir, "node")
+		}
 		nodeDaemon, err = srvnode.NewDaemon(srvnode.Config{
 			NetworkID:    netID,
 			NodeID:       ks.NodeID,
@@ -407,6 +411,7 @@ func runDaemonWithOptions(ctx context.Context, cfg *config.Config, stderr io.Wri
 			PollJitter:   cfg.Node.PollJitter.Duration(),
 			OverlayAddr:  ovPtr,
 			ProbeSink:    cfg.Node.ProbeSink,
+			StateDir:     stateDir,
 			Engine:       eng,
 			Compiler:     &srvnode.DefaultCompiler{Overlay: overlay, ProbeSink: probeSinkFromConfig(cfg.Node.ProbeSink)},
 			Clock:        clk,
