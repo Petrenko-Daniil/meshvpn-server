@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"io"
 	"net/http"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
 	"meshvpn.local/core/crypto"
+	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/oplog"
 	"meshvpn.local/core/sync"
 )
@@ -385,5 +388,207 @@ func TestSubscriptionTokenLifecycle(t *testing.T) {
 		if resp.StatusCode != http.StatusNotFound {
 			t.Fatalf("%s = %d, want 404", tc.name, resp.StatusCode)
 		}
+	}
+}
+
+func TestSubscriptionXrayAndClash(t *testing.T) {
+	t.Parallel()
+	tn, clk, st, _, client, baseURL := newSubTestServer(t, 0)
+	b := newOpBuilder(tn, 5, lastOpHash(t, tn))
+
+	profileID := []byte("p-vless")
+	b.ingest(t, st, oplog.EntityTransportProfile, profileID, oplog.ActionPut, clk.Now(), map[uint64]any{
+		oplog.ProfileProtocol: "vless",
+		oplog.ProfileParams: map[string]any{
+			"security": "reality",
+			"network":  "tcp",
+			"sni":      "example.com",
+			"fp":       "chrome",
+			"flow":     "xtls-rprx-vision",
+		},
+	})
+	b.ingest(t, st, oplog.EntityNode, tn.nodeID[:], oplog.ActionPut, clk.Now()+1000, map[uint64]any{
+		oplog.NodeOverlay: netip.MustParseAddr("100.64.0.1").AsSlice(),
+		oplog.NodeRegion:  "eu",
+		oplog.NodeReality: map[uint64]any{
+			1: bytes.Repeat([]byte{0x21}, 32),
+			2: [][]byte{{0x01, 0x02, 0x03, 0x04}},
+		},
+		oplog.NodeEndpoints: []any{map[uint64]any{
+			1: []byte("ep-vless"),
+			2: netip.MustParseAddr("192.0.2.10").AsSlice(),
+			3: uint64(443),
+			4: profileID,
+			5: []byte("default"),
+		}},
+	})
+	clk.Advance(2 * time.Second)
+
+	_, tok, err := sync.SubToken(tn.secrets.SubSecret[:], tn.userID, tn.deviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Xray JSON format.
+	xrayURL := baseURL + sync.PathGetSubscription + "/" + tok + "?format=xray"
+	xrayResp, xrayBody := doSubGet(t, client, xrayURL, nil)
+	if xrayResp.StatusCode != http.StatusOK {
+		t.Fatalf("xray status = %d, want 200 (body=%q)", xrayResp.StatusCode, xrayBody)
+	}
+	if got := xrayResp.Header.Get("Content-Type"); got != "application/json; charset=utf-8" {
+		t.Fatalf("xray Content-Type = %q, want application/json; charset=utf-8", got)
+	}
+	xrayETag := xrayResp.Header.Get("ETag")
+	if !strings.HasPrefix(xrayETag, `"`) || !strings.HasSuffix(xrayETag, `"`) || len(xrayETag) < 3 {
+		t.Fatalf("xray ETag = %q, want quoted strong tag", xrayETag)
+	}
+	if got := xrayResp.Header.Get("Cache-Control"); got != "private, no-store" {
+		t.Fatalf("xray Cache-Control = %q, want private, no-store", got)
+	}
+	if got := xrayResp.Header.Get("Vary"); got != "Authorization" {
+		t.Fatalf("xray Vary = %q, want Authorization", got)
+	}
+	if got := xrayResp.Header.Get("Profile-Update-Interval"); got != "12" {
+		t.Fatalf("xray Profile-Update-Interval = %q, want 12", got)
+	}
+	var xrayDoc struct {
+		Outbounds []map[string]any `json:"outbounds"`
+	}
+	if err := json.Unmarshal(xrayBody, &xrayDoc); err != nil {
+		t.Fatalf("xray body is not valid JSON: %v\n%s", err, xrayBody)
+	}
+	var foundVLESS bool
+	for _, ob := range xrayDoc.Outbounds {
+		if ob["protocol"] == "vless" {
+			foundVLESS = true
+			stream, _ := ob["streamSettings"].(map[string]any)
+			if stream["security"] != "reality" || stream["network"] != "tcp" {
+				t.Fatalf("unexpected xray streamSettings: %#v", stream)
+			}
+		}
+	}
+	if !foundVLESS {
+		t.Fatalf("xray outbounds missing vless entry:\n%s", xrayBody)
+	}
+	if lower := strings.ToLower(string(xrayBody)); strings.Contains(lower, "allowinsecure") || strings.Contains(lower, `"insecure"`) {
+		t.Fatalf("xray body emitted forbidden insecure directive:\n%s", xrayBody)
+	}
+
+	// Conditional GET for xray.
+	for _, inm := range []string{xrayETag, "W/" + xrayETag} {
+		resp304, body304 := doSubGet(t, client, xrayURL, map[string]string{"If-None-Match": inm})
+		if resp304.StatusCode != http.StatusNotModified || len(body304) != 0 {
+			t.Fatalf("xray If-None-Match=%q = (%d, %d bytes), want (304, 0)", inm, resp304.StatusCode, len(body304))
+		}
+		if got := resp304.Header.Get("ETag"); got != xrayETag {
+			t.Fatalf("xray 304 ETag = %q, want %q", got, xrayETag)
+		}
+	}
+
+	// Clash YAML format.
+	clashURL := baseURL + sync.PathGetSubscription + "/" + tok + "?format=clash"
+	clashResp, clashBody := doSubGet(t, client, clashURL, map[string]string{"If-None-Match": xrayETag})
+	if clashResp.StatusCode != http.StatusOK {
+		t.Fatalf("clash status = %d, want 200 (body=%q)", clashResp.StatusCode, clashBody)
+	}
+	if got := clashResp.Header.Get("Content-Type"); got != "text/yaml; charset=utf-8" {
+		t.Fatalf("clash Content-Type = %q, want text/yaml; charset=utf-8", got)
+	}
+	clashETag := clashResp.Header.Get("ETag")
+	if clashETag == "" || clashETag == xrayETag {
+		t.Fatalf("clash ETag = %q, want distinct non-empty tag from %q", clashETag, xrayETag)
+	}
+	clashText := string(clashBody)
+	for _, want := range []string{"proxies:", "type: vless", "reality-opts:", "servername: \"example.com\""} {
+		if !strings.Contains(clashText, want) {
+			t.Fatalf("clash body missing %q:\n%s", want, clashText)
+		}
+	}
+	if lower := strings.ToLower(clashText); strings.Contains(lower, "skip-cert-verify") || strings.Contains(lower, "allowinsecure") {
+		t.Fatalf("clash body emitted forbidden insecure directive:\n%s", clashText)
+	}
+
+	// Conditional GET for clash.
+	clash304, clash304Body := doSubGet(t, client, clashURL, map[string]string{"If-None-Match": clashETag})
+	if clash304.StatusCode != http.StatusNotModified || len(clash304Body) != 0 {
+		t.Fatalf("clash If-None-Match = (%d, %d bytes), want (304, 0)", clash304.StatusCode, len(clash304Body))
+	}
+	if got := clash304.Header.Get("ETag"); got != clashETag {
+		t.Fatalf("clash 304 ETag = %q, want %q", got, clashETag)
+	}
+}
+
+func TestSubscriptionUnsupportedCombinationDoesNotLeak(t *testing.T) {
+	t.Parallel()
+	tn, clk, st, _, client, baseURL := newSubTestServer(t, 0)
+	b := newOpBuilder(tn, 5, lastOpHash(t, tn))
+
+	profileID := []byte("p-hy2-obfs")
+	b.ingest(t, st, oplog.EntityTransportProfile, profileID, oplog.ActionPut, clk.Now(), map[uint64]any{
+		oplog.ProfileProtocol: "hysteria2",
+		oplog.ProfileParams: map[string]any{
+			"obfs": "salamander",
+			"sni":  "example.com",
+		},
+	})
+	b.ingest(t, st, oplog.EntityNode, tn.nodeID[:], oplog.ActionPut, clk.Now()+1000, map[uint64]any{
+		oplog.NodeOverlay: netip.MustParseAddr("100.64.0.2").AsSlice(),
+		oplog.NodeRegion:  "eu",
+		oplog.NodeHysteria2: map[uint64]any{
+			1: bytes.Repeat([]byte{0x22}, 32),
+		},
+		oplog.NodeEndpoints: []any{map[uint64]any{
+			1: []byte("ep-hy2-obfs"),
+			2: netip.MustParseAddr("192.0.2.11").AsSlice(),
+			3: uint64(443),
+			4: profileID,
+			5: []byte("default"),
+		}},
+	})
+	clk.Advance(2 * time.Second)
+
+	ost, err := st.OplogState(hlc.New(clk.Now(), 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiler := &DefaultCompiler{Rand: realRand{}}
+	_, tok, err := sync.SubToken(tn.secrets.SubSecret[:], tn.userID, tn.deviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, format := range []string{"xray", "clash"} {
+		t.Run(format, func(t *testing.T) {
+			// Verify the compiler surfaces the underlying core/compile error.
+			_, _, cerr := compiler.CompileSubscription(context.Background(), SubscriptionRequest{
+				NetworkID:  tn.netID,
+				UserID:     tn.userID,
+				DeviceID:   tn.deviceID,
+				Format:     format,
+				NowHLC:     nowHLCFromMs(clk.Now()),
+				OplogState: ost,
+				Secrets:    tn.secrets,
+			})
+			if cerr == nil || !strings.Contains(cerr.Error(), "hysteria2 obfs password is not available to clients") {
+				t.Fatalf("CompileSubscription(%s) error = %v, want error containing \"hysteria2 obfs password is not available to clients\"", format, cerr)
+			}
+
+			// HTTP response must stay generic and never leak internals or return 304.
+			url := baseURL + sync.PathGetSubscription + "/" + tok + "?format=" + format
+			for _, hdrs := range []map[string]string{nil, {"If-None-Match": "*"}} {
+				resp, body := doSubGet(t, client, url, hdrs)
+				if resp.StatusCode != http.StatusServiceUnavailable {
+					t.Fatalf("status = %d, want 503 (body=%q)", resp.StatusCode, body)
+				}
+				if got := string(body); got != "subscription unavailable\n" {
+					t.Fatalf("body = %q, want generic \"subscription unavailable\\n\"", got)
+				}
+				for _, leak := range []string{"salamander", "obfs", "hysteria2", "compile:", "authority:", "ep-hy2-obfs"} {
+					if strings.Contains(strings.ToLower(string(body)), leak) {
+						t.Fatalf("response leaked internal detail %q: %q", leak, body)
+					}
+				}
+			}
+		})
 	}
 }

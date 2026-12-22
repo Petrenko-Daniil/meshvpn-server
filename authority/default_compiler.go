@@ -303,9 +303,7 @@ func (c *DefaultCompiler) CompileSubscription(_ context.Context, req Subscriptio
 		format = "links"
 	}
 	switch format {
-	case "links", "singbox", "awg":
-	case "xray", "clash":
-		return nil, "", fmt.Errorf("authority: subscription format %q is not yet supported by core/compile", format)
+	case "links", "xray", "singbox", "clash", "awg":
 	default:
 		return nil, "", fmt.Errorf("%w: %q", ErrBadFormat, format)
 	}
@@ -329,6 +327,16 @@ func (c *DefaultCompiler) CompileSubscription(_ context.Context, req Subscriptio
 	view, dc, err := compile.DeviceBundle(st, issuerSecretsFromSnapshot(req.Secrets), devID, vin, nowUnixSec)
 	if err != nil {
 		return nil, "", fmt.Errorf("authority: compile subscription bundle: %w", err)
+	}
+	if format == "xray" || format == "clash" {
+		payload, err := compile.RenderSubscription(view, dc, format)
+		if err != nil {
+			return nil, "", fmt.Errorf("authority: render %s subscription: %w", format, err)
+		}
+		if format == "xray" {
+			return payload, "application/json; charset=utf-8", nil
+		}
+		return payload, "text/yaml; charset=utf-8", nil
 	}
 	sub, err := compile.Subscribe(view, dc)
 	if err != nil {
