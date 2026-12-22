@@ -38,6 +38,7 @@ replace (
 	github.com/sagernet/gvisor => ../engine/third_party/sing-box-lx/submodules/gvisor
 	github.com/sagernet/sing-box => ../engine/third_party/sing-box-lx
 	github.com/sagernet/sing-quic => ../engine/third_party/sing-quic
+	github.com/sagernet/sing-vmess => ../engine/third_party/sing-vmess
 	github.com/sagernet/sing-tun => ../engine/third_party/sing-box-lx/submodules/sing-tun
 	github.com/sagernet/wireguard-go => ../engine/third_party/sing-box-lx/submodules/wireguard-go
 )
