@@ -437,7 +437,7 @@ extract_ss_host_port() {
   if [[ "$raw" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
     host="${BASH_REMATCH[1]}"
     port="${BASH_REMATCH[2]}"
-  elif [[ "$raw" =~ ^([^:]+):([0-9]+)$ ]]; then
+  elif [[ "$raw" =~ ^(.+):([0-9]+)$ ]]; then
     host="${BASH_REMATCH[1]}"
     port="${BASH_REMATCH[2]}"
   else
@@ -520,13 +520,18 @@ configure_firewall() {
         done
         return 0
       fi
-      local existing=""
+      local existing="" created_table=0
       if ! existing="$(nft list table inet meshd 2>/dev/null)"; then
         nft add table inet meshd
         nft add chain inet meshd input '{ type filter hook input priority filter; policy accept; }'
         existing=""
+        created_table=1
+      elif ! grep -qE '^[[:space:]]*chain input[[:space:]]*\{' <<<"$existing"; then
+        nft add chain inet meshd input '{ type filter hook input priority filter; policy accept; }'
       fi
-      manifest_add "fw_nft_table" "inet meshd"
+      if [[ "$created_table" -eq 1 ]]; then
+        manifest_add "fw_nft_table" "inet meshd"
+      fi
       local p proto port
       for p in "${public_ports[@]}"; do
         IFS='/' read -r port proto <<<"$p"
@@ -668,6 +673,7 @@ render_peers_json() {
 
 build_config_json() {
   local has_auth="$1" has_node="$2" sign_key="$3" node_id="$4"
+  local nl=$'\n'
   local roles_json=""
   if [[ "$has_auth" -eq 1 && "$has_node" -eq 1 ]]; then
     roles_json='["authority", "node"]'
@@ -677,15 +683,15 @@ build_config_json() {
     roles_json='["node"]'
   fi
 
-  local buf="{\n"
-  buf+="  \"roles\": ${roles_json},\n"
+  local buf="{${nl}"
+  buf+="  \"roles\": ${roles_json},${nl}"
   if [[ -n "$NETWORK_ID" ]]; then
-    buf+="  \"network_id\": \"${NETWORK_ID}\",\n"
+    buf+="  \"network_id\": \"${NETWORK_ID}\",${nl}"
   else
-    buf+="  \"network_id_file\": \"$(json_escape "${MESHD_ROOT}${NETWORK_ID_FILE_REL}")\",\n"
+    buf+="  \"network_id_file\": \"$(json_escape "${MESHD_ROOT}${NETWORK_ID_FILE_REL}")\",${nl}"
   fi
-  buf+="  \"key_dir\": \"$(json_escape "$KEY_DIR")\",\n"
-  buf+="  \"data_dir\": \"$(json_escape "$DATA_DIR")\",\n"
+  buf+="  \"key_dir\": \"$(json_escape "$KEY_DIR")\",${nl}"
+  buf+="  \"data_dir\": \"$(json_escape "$DATA_DIR")\",${nl}"
   buf+="  \"log_level\": \"$(json_escape "$LOG_LEVEL")\""
 
   if [[ "$has_auth" -eq 1 ]]; then
@@ -693,35 +699,35 @@ build_config_json() {
     if [[ ${#AUTHORITY_PEERS[@]} -gt 0 ]]; then
       peers_json="$(render_peers_json "${AUTHORITY_PEERS[@]}")"
     fi
-    buf+=",\n  \"authority\": {\n"
+    buf+=",${nl}  \"authority\": {${nl}"
     buf+="    \"listen_addr\": \"$(json_escape "$AUTHORITY_LISTEN")\""
     if [[ -n "$PUBLIC_SUB_LISTEN" ]]; then
-      buf+=",\n    \"public_sub_listen_addr\": \"$(json_escape "$PUBLIC_SUB_LISTEN")\""
+      buf+=",${nl}    \"public_sub_listen_addr\": \"$(json_escape "$PUBLIC_SUB_LISTEN")\""
     fi
     if [[ ${#AUTHORITY_PEERS[@]} -gt 0 ]]; then
-      buf+=",\n    \"peers\": ${peers_json}"
+      buf+=",${nl}    \"peers\": ${peers_json}"
     fi
     if [[ -n "$OPT_CRED_HEX" || -n "$OPT_PSEUDO_HEX" || -n "$OPT_SUB_HEX" ]]; then
-      buf+=",\n    \"secrets\": {\n"
+      buf+=",${nl}    \"secrets\": {${nl}"
       local sec_first=1
       if [[ -n "$OPT_CRED_HEX" ]]; then
         buf+="      \"cred_secret_hex\": \"${OPT_CRED_HEX}\""
         sec_first=0
       fi
       if [[ -n "$OPT_PSEUDO_HEX" ]]; then
-        [[ "$sec_first" -eq 1 ]] || buf+=",\n"
+        [[ "$sec_first" -eq 1 ]] || buf+=",${nl}"
         buf+="      \"pseudo_secret_hex\": \"${OPT_PSEUDO_HEX}\""
         sec_first=0
       fi
       if [[ -n "$OPT_SUB_HEX" ]]; then
-        [[ "$sec_first" -eq 1 ]] || buf+=",\n"
+        [[ "$sec_first" -eq 1 ]] || buf+=",${nl}"
         buf+="      \"sub_secret_hex\": \"${OPT_SUB_HEX}\""
       fi
-      buf+="\n    }"
+      buf+="${nl}    }"
     elif [[ -n "$SECRETS_FILE_REL" ]]; then
-      buf+=",\n    \"secrets_file\": \"$(json_escape "${MESHD_ROOT}${SECRETS_FILE_REL}")\""
+      buf+=",${nl}    \"secrets_file\": \"$(json_escape "${MESHD_ROOT}${SECRETS_FILE_REL}")\""
     fi
-    buf+="\n  }"
+    buf+="${nl}  }"
   fi
 
   if [[ "$has_node" -eq 1 ]]; then
@@ -751,20 +757,20 @@ build_config_json() {
     auths_json="$(render_peers_json "${effective_auths[@]}")"
     local entry_bool="false"
     [[ "$IS_ENTRY" -eq 1 ]] && entry_bool="true"
-    buf+=",\n  \"node\": {\n"
-    buf+="    \"is_entry\": ${entry_bool},\n"
+    buf+=",${nl}  \"node\": {${nl}"
+    buf+="    \"is_entry\": ${entry_bool},${nl}"
     if [[ -n "$OVERLAY_ADDR" ]]; then
-      buf+="    \"overlay_addr\": \"$(json_escape "$OVERLAY_ADDR")\",\n"
+      buf+="    \"overlay_addr\": \"$(json_escape "$OVERLAY_ADDR")\",${nl}"
     fi
     buf+="    \"authorities\": ${auths_json}"
     if [[ -n "$PROBE_SINK_LISTEN" ]]; then
-      buf+=",\n    \"probe_sink\": {\n      \"enabled\": true,\n      \"listen_addr\": \"$(json_escape "$PROBE_SINK_LISTEN")\"\n    }"
+      buf+=",${nl}    \"probe_sink\": {${nl}      \"enabled\": true,${nl}      \"listen_addr\": \"$(json_escape "$PROBE_SINK_LISTEN")\"${nl}    }"
     fi
-    buf+="\n  }"
+    buf+="${nl}  }"
   fi
 
-  buf+="\n}"
-  printf '%b' "$buf"
+  buf+="${nl}}"
+  printf '%s' "$buf"
 }
 
 build_unit_content() {
@@ -777,6 +783,14 @@ build_unit_content() {
   fi
   if [[ "$CONFIG_DIR_REL" != "/etc/meshd" ]]; then
     content="${content//\/etc\/meshd/$CONFIG_DIR_REL}"
+  fi
+  if [[ "$DATA_DIR_REL" != "/var/lib/meshd" ]]; then
+    if [[ "$DATA_DIR_REL" =~ ^/var/lib/([^/[:space:]]+)$ ]]; then
+      content="${content//StateDirectory=meshd/StateDirectory=${BASH_REMATCH[1]}}"
+    else
+      content="${content//StateDirectory=meshd/ReadWritePaths=${DATA_DIR_REL}}"
+      content="${content//$'\n'StateDirectoryMode=0700/}"
+    fi
   fi
   if [[ "$SERVICE_USER" != "meshd" ]]; then
     content="${content//User=meshd/User=$SERVICE_USER}"
@@ -819,12 +833,15 @@ do_install() {
   elif [[ -z "$NETWORK_ID_FILE_REL" ]]; then
     NETWORK_ID_FILE_REL="${CONFIG_DIR_REL}/network_id"
   fi
-  for hname in OPT_CRED_HEX OPT_PSEUDO_HEX OPT_SUB_HEX; do
-    local hval="${!hname}"
-    if [[ -n "$hval" ]]; then
-      is_hex64 "$hval" || die "${hname} must be 64 lowercase hex characters"
-    fi
-  done
+  if [[ -n "$OPT_CRED_HEX" ]]; then
+    is_hex64 "$OPT_CRED_HEX" || die "--cred-secret-hex must be 64 lowercase hex characters"
+  fi
+  if [[ -n "$OPT_PSEUDO_HEX" ]]; then
+    is_hex64 "$OPT_PSEUDO_HEX" || die "--pseudo-secret-hex must be 64 lowercase hex characters"
+  fi
+  if [[ -n "$OPT_SUB_HEX" ]]; then
+    is_hex64 "$OPT_SUB_HEX" || die "--sub-secret-hex must be 64 lowercase hex characters"
+  fi
   if [[ -n "$SECRETS_FILE_REL" ]]; then
     [[ "$has_auth" -eq 1 ]] || die "--secrets-file requires authority role"
     if [[ -n "$OPT_CRED_HEX" || -n "$OPT_PSEUDO_HEX" || -n "$OPT_SUB_HEX" ]]; then
@@ -878,6 +895,9 @@ do_install() {
   fi
 
   # Validate node-authority specs up front.
+  if [[ "$has_node" -eq 1 && "$has_auth" -eq 0 && ${#NODE_AUTHORITIES[@]} -eq 0 ]]; then
+    die "node role requires at least one --node-authority when authority role is disabled"
+  fi
   local spec
   for spec in "${AUTHORITY_PEERS[@]}"; do
     parse_peer_spec "$spec" >/dev/null
@@ -1016,7 +1036,11 @@ do_install() {
   fi
   local cfg_json
   cfg_json="$(build_config_json "$has_auth" "$has_node" "$sign_key" "$node_id")"
-  if write_atomic_file "$cfg_path" "0640" "$cfg_json" 1; then
+  local cfg_mode="0640"
+  if [[ -n "$OPT_CRED_HEX" || -n "$OPT_PSEUDO_HEX" || -n "$OPT_SUB_HEX" ]]; then
+    cfg_mode="0600"
+  fi
+  if write_atomic_file "$cfg_path" "$cfg_mode" "$cfg_json" 1; then
     cfg_changed=1
   fi
   manifest_add "config_file" "${CONFIG_DIR_REL}/config.json"
@@ -1230,17 +1254,23 @@ do_uninstall() {
     fi
   fi
 
-  if [[ -d "${DATA_DIR}/authority" ]]; then
-    run_cmd rm -rf "${DATA_DIR}/authority"
-  fi
+  local data_sub
+  for data_sub in authority node extsub; do
+    if [[ -d "${DATA_DIR}/${data_sub}" ]]; then
+      run_cmd rm -rf "${DATA_DIR}/${data_sub}"
+    fi
+  done
 
   if [[ -f "$MANIFEST_PATH" ]]; then
-    local user_was_created="" svc_user=""
+    local user_was_created="" svc_user="" had_data_dir=0
     user_was_created="$(manifest_get "user_created" | head -n1)"
     svc_user="$(manifest_get "service_user" | head -n1)"
+    if manifest_has_key "data_dir"; then
+      had_data_dir=1
+    fi
     run_cmd rm -f "$MANIFEST_PATH"
 
-    if manifest_has_key "data_dir" && [[ -d "$DATA_DIR" ]]; then
+    if [[ "$had_data_dir" -eq 1 && -d "$DATA_DIR" ]]; then
       if [[ "$DRY_RUN" -eq 1 ]]; then
         log "[dry-run] rmdir (if empty) $DATA_DIR"
       else

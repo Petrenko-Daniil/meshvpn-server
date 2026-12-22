@@ -183,6 +183,14 @@ run_meshctl() {
   "${cmd[@]}"
 }
 
+run_meshctl_quiet() {
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    run_meshctl "$@"
+  else
+    run_meshctl "$@" >/dev/null
+  fi
+}
+
 main() {
   parse_args "$@"
 
@@ -252,10 +260,10 @@ main() {
   if [[ -n "$NODE_ID" ]]; then
     auth_args+=("--node-id" "$NODE_ID")
   fi
-  run_meshctl "${auth_args[@]}" >/dev/null
+  run_meshctl_quiet "${auth_args[@]}"
 
   if [[ -n "$ISSUER_KEY" ]]; then
-    run_meshctl key add --authority-issuer --public-key "$ISSUER_KEY" --label "${NODE_LABEL}-issuer" >/dev/null
+    run_meshctl_quiet key add --authority-issuer --public-key "$ISSUER_KEY" --label "${NODE_LABEL}-issuer"
   fi
 
   # 3. meshctl node add
@@ -345,7 +353,7 @@ main() {
 
   # 6. Export 0600 authority secrets and network_id file for transfer to the VPS.
   if [[ -n "$SECRETS_OUT" ]]; then
-    run_meshctl authority secrets export --out "$SECRETS_OUT" >/dev/null
+    run_meshctl_quiet authority secrets export --out "$SECRETS_OUT"
   fi
   if [[ -n "$NETWORK_ID_OUT" ]]; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -401,7 +409,7 @@ main() {
   fi
 
   if [[ "$OFFLINE" -eq 0 ]]; then
-    run_meshctl sync push >/dev/null
+    run_meshctl_quiet sync push
   fi
 
   # 8. Print summary and next steps.

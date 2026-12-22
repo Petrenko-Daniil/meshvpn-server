@@ -238,7 +238,12 @@ EOF
 run_test() {
   local name="$1"
   shift
-  if ( set -euo pipefail; "$@" ); then
+  local rc=0
+  set +e
+  ( set -euo pipefail; "$@" )
+  rc=$?
+  set -e
+  if [[ "$rc" -eq 0 ]]; then
     printf 'PASS: %s\n' "$name"
     PASS=$((PASS + 1))
   else
@@ -670,6 +675,10 @@ EOF
     --network-id-out "${env_dir}/network_id" \
     --bundle-out "${env_dir}/out.bundle")"
   assert_contains "$dry_out" "[dry-run]" "bootstrap dry-run prints commands"
+  assert_contains "$dry_out" "[dry-run] ${env_dir}/bin/meshctl --state-dir ${env_dir}/ctl authority add" "bootstrap dry-run prints authority add"
+  assert_contains "$dry_out" "[dry-run] ${env_dir}/bin/meshctl --state-dir ${env_dir}/ctl key add --authority-issuer" "bootstrap dry-run prints key add"
+  assert_contains "$dry_out" "[dry-run] ${env_dir}/bin/meshctl --state-dir ${env_dir}/ctl authority secrets export" "bootstrap dry-run prints secrets export"
+  assert_contains "$dry_out" "[dry-run] ${env_dir}/bin/meshctl --state-dir ${env_dir}/ctl sync push" "bootstrap dry-run prints sync push"
   assert_file_missing "${env_dir}/logs/meshctl.log" "bootstrap dry-run invokes nothing"
 
   local out
@@ -736,6 +745,115 @@ EOF
   assert_contains "$ctl_log" "sync push" "online bootstrap runs sync push"
 }
 
+test_defects_regression() {
+  local env_dir
+  env_dir="$(make_env regressions)"
+  write_stubs "$env_dir"
+
+  # 1. Node-only install without --node-authority must fail before any side effects.
+  local rc=0 err_out=""
+  err_out="$(PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role node \
+    --firewall none 2>&1)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    printf 'FAIL: expected error for --role node without --node-authority\n' >&2
+    return 1
+  fi
+  assert_contains "$err_out" "--node-authority" "mentions missing --node-authority"
+  assert_file_missing "${env_dir}/root/usr/local/bin/meshd" "no binary installed on early validation failure"
+  assert_file_missing "${env_dir}/root/var/lib/meshd" "no data dir created on early validation failure"
+
+  # 2. Pre-existing inet meshd nft table must NOT be deleted by uninstall.
+  printf 'table inet meshd {\n  chain input {\n    tcp dport 22 accept\n  }\n}\n' >"${env_dir}/state/nft_inet_meshd.txt"
+  PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority,node \
+    --entry \
+    --data-dir /srv/meshd-data \
+    --port 443/tcp \
+    --firewall nft \
+    --no-start >/dev/null
+  local unit_txt
+  unit_txt="$(cat "${env_dir}/root/etc/systemd/system/meshd.service")"
+  assert_contains "$unit_txt" "ReadWritePaths=/srv/meshd-data" "custom data-dir gets ReadWritePaths"
+  assert_not_contains "$unit_txt" "StateDirectory=meshd" "custom data-dir replaces StateDirectory=meshd"
+  assert_not_contains "$unit_txt" "StateDirectoryMode=0700" "custom non-/var/lib data-dir drops StateDirectoryMode"
+
+  mkdir -p "${env_dir}/root/srv/meshd-data/node" "${env_dir}/root/srv/meshd-data/extsub"
+  printf '{}\n' >"${env_dir}/root/srv/meshd-data/node/state.json"
+  PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" uninstall --data-dir /srv/meshd-data >/dev/null
+  assert_file_exists "${env_dir}/state/nft_inet_meshd.txt" "uninstall preserves pre-existing inet meshd table"
+  assert_file_missing "${env_dir}/root/srv/meshd-data/node" "uninstall removes node state dir"
+  assert_file_missing "${env_dir}/root/srv/meshd-data/extsub" "uninstall removes extsub cache dir"
+  assert_file_missing "${env_dir}/root/srv/meshd-data" "uninstall removes emptied custom data dir"
+
+  # 3. Unbracketed IPv6 listener in ss output must trigger port conflict check.
+  local env2
+  env2="$(make_env ipv6_conflict)"
+  write_stubs "$env2"
+  cat >"${env2}/state/ss.out" <<'SS'
+tcp LISTEN 0 511 :::443 :::* users:(("nginx",pid=42,fd=6))
+SS
+  rc=0
+  err_out="$(PATH="${env2}/bin:$PATH" MESHD_ROOT="${env2}/root" "$INSTALL_SH" \
+    --binary "${env2}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority,node \
+    --entry \
+    --port 443/tcp \
+    --firewall none 2>&1)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    printf 'FAIL: expected port conflict for unbracketed IPv6 listener\n' >&2
+    return 1
+  fi
+  assert_contains "$err_out" "already in use" "detects unbracketed IPv6 conflict"
+
+  # 4. Inline secrets produce mode 0600 config.json.
+  local env3
+  env3="$(make_env inline_secrets)"
+  write_stubs "$env3"
+  PATH="${env3}/bin:$PATH" MESHD_ROOT="${env3}/root" "$INSTALL_SH" \
+    --binary "${env3}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority \
+    --cred-secret-hex 1111111111111111111111111111111111111111111111111111111111111111 \
+    --firewall none \
+    --no-start >/dev/null
+  assert_eq "600" "$(stat -c '%a' "${env3}/root/etc/meshd/config.json")" "inline secrets config.json mode 0600"
+
+  # 5. Invalid --cred-secret-hex reports flag name, not internal variable name.
+  rc=0
+  err_out="$(PATH="${env3}/bin:$PATH" MESHD_ROOT="${env3}/root" "$INSTALL_SH" \
+    --binary "${env3}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --cred-secret-hex bad \
+    --firewall none 2>&1)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    printf 'FAIL: expected error for invalid --cred-secret-hex\n' >&2
+    return 1
+  fi
+  assert_contains "$err_out" "--cred-secret-hex" "reports CLI flag name for bad hex"
+
+  # 6. Custom /var/lib/<name> data-dir updates StateDirectory=.
+  local env4
+  env4="$(make_env varlib_custom)"
+  write_stubs "$env4"
+  PATH="${env4}/bin:$PATH" MESHD_ROOT="${env4}/root" "$INSTALL_SH" \
+    --binary "${env4}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority,node \
+    --entry \
+    --data-dir /var/lib/meshd-2 \
+    --firewall none \
+    --no-start >/dev/null
+  unit_txt="$(cat "${env4}/root/etc/systemd/system/meshd.service")"
+  assert_contains "$unit_txt" "StateDirectory=meshd-2" "custom /var/lib data-dir updates StateDirectory"
+  assert_contains "$unit_txt" "StateDirectoryMode=0700" "custom /var/lib data-dir keeps StateDirectoryMode"
+}
+
 run_test "dry_run" test_dry_run
 run_test "install_idempotent_and_uninstall_nft" test_install_idempotent_and_uninstall_nft
 run_test "one_pass_pending_install" test_one_pass_pending_install
@@ -744,6 +862,7 @@ run_test "unmanaged_service_refusal_and_adr0031" test_unmanaged_service_refusal_
 run_test "ufw_install_and_uninstall" test_ufw_install_and_uninstall
 run_test "pending_files_uninstall" test_pending_files_uninstall
 run_test "bootstrap_admin" test_bootstrap_admin
+run_test "defects_regression" test_defects_regression
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]
