@@ -1,0 +1,790 @@
+package authority
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	gosync "sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"meshvpn.local/core/bundle"
+	"meshvpn.local/core/cbor"
+	"meshvpn.local/core/chain"
+	"meshvpn.local/core/compile"
+	"meshvpn.local/core/creds"
+	"meshvpn.local/core/env"
+	"meshvpn.local/core/hlc"
+	"meshvpn.local/core/oplog"
+	"meshvpn.local/core/sync"
+)
+
+type fixedClock struct {
+	ms atomic.Int64
+}
+
+func newFixedClock(ms int64) *fixedClock {
+	c := &fixedClock{}
+	c.ms.Store(ms)
+	return c
+}
+
+func (c *fixedClock) Now() int64                    { return c.ms.Load() }
+func (c *fixedClock) Set(ms int64)                  { c.ms.Store(ms) }
+func (c *fixedClock) Advance(d time.Duration)       { c.ms.Add(d.Milliseconds()) }
+func (c *fixedClock) AfterFunc(int64, func()) env.Timer { return nil }
+
+type countingStore struct {
+	sync.Store
+	oplogStateCalls atomic.Int64
+}
+
+func (s *countingStore) OplogState(now hlc.Timestamp) (*oplog.State, error) {
+	s.oplogStateCalls.Add(1)
+	return s.Store.OplogState(now)
+}
+
+type recordingCompiler struct {
+	inner           Compiler
+	mu              gosync.Mutex
+	bundleStates    []*compile.State
+	subStates       []*compile.State
+	compileSubCalls int
+}
+
+func (c *recordingCompiler) CompileBundle(ctx context.Context, req BundleRequest) (*bundle.NetworkBundle, error) {
+	c.mu.Lock()
+	c.bundleStates = append(c.bundleStates, req.CompiledState)
+	c.mu.Unlock()
+	return c.inner.CompileBundle(ctx, req)
+}
+
+func (c *recordingCompiler) CompileSubscription(ctx context.Context, req SubscriptionRequest) ([]byte, string, error) {
+	c.mu.Lock()
+	c.compileSubCalls++
+	c.subStates = append(c.subStates, req.CompiledState)
+	c.mu.Unlock()
+	return c.inner.CompileSubscription(ctx, req)
+}
+
+type opBuilder struct {
+	tn       *testNet
+	adminKID []byte
+	seq      uint64
+	prev     []byte
+}
+
+func newOpBuilder(tn *testNet, startSeq uint64, prevHash []byte) *opBuilder {
+	pub := tn.admin.Public()
+	kid := chain.KeyIDOf(chain.KeyTypeEd25519, pub[:])
+	return &opBuilder{
+		tn:       tn,
+		adminKID: kid[:],
+		seq:      startSeq,
+		prev:     bytes.Clone(prevHash),
+	}
+}
+
+func (b *opBuilder) ingest(tb testing.TB, st sync.Store, entType uint8, entID []byte, action uint8, tsMs int64, fields map[uint64]any) {
+	tb.Helper()
+	b.seq++
+	f := make(map[uint64]cbor.RawMessage, len(fields))
+	for k, v := range fields {
+		raw, err := cbor.Marshal(v)
+		if err != nil {
+			tb.Fatal(err)
+		}
+		f[k] = raw
+	}
+	op := &oplog.Op{
+		Version:      1,
+		Network:      b.tn.netID[:],
+		Author:       oplog.SignerID{Key: b.adminKID, Incarnation: 1},
+		Seq:          b.seq,
+		PrevByAuthor: b.prev,
+		TrustHead:    b.tn.head[:],
+		Time:         hlc.New(tsMs, 0).Uint64(),
+		Body: oplog.OpBody{
+			Entity: oplog.EntityRef{Type: entType, ID: entID},
+			Action: action,
+			Fields: f,
+		},
+	}
+	if err := op.Sign(b.tn.admin); err != nil {
+		tb.Fatal(err)
+	}
+	raw, err := op.Encode()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	h, err := op.Hash()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	b.prev = h[:]
+	if _, err := st.IngestOp(b.tn.netID, raw); err != nil {
+		tb.Fatalf("IngestOp seq=%d: %v", b.seq, err)
+	}
+}
+
+func lastOpHash(tb testing.TB, tn *testNet) []byte {
+	tb.Helper()
+	op, err := oplog.Decode(tn.initialOps[len(tn.initialOps)-1])
+	if err != nil {
+		tb.Fatal(err)
+	}
+	h, err := op.Hash()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return h[:]
+}
+
+type scaledFixture struct {
+	tn      *testNet
+	store   *countingStore
+	srv     *Server
+	clk     *fixedClock
+	builder *opBuilder
+	users   [][]byte
+	devices [][]byte
+	devUser map[string][]byte
+}
+
+func newScaledFixture(tb testing.TB, numDevices int) *scaledFixture {
+	tb.Helper()
+	tn := newTestNet(&testing.T{})
+	baseMs := time.Now().UnixMilli()
+	clk := newFixedClock(baseMs)
+	ms := loadStore(&testing.T{}, tn, true)
+	b := newOpBuilder(tn, 5, lastOpHash(tb, tn))
+
+	const numUsers = 100
+	users := make([][]byte, 0, numUsers)
+	for i := range numUsers {
+		uid := make([]byte, creds.UserIDSize)
+		uid[0] = 0x55
+		binary.BigEndian.PutUint32(uid[12:], uint32(i+1))
+		b.ingest(tb, ms, oplog.EntityUser, uid, oplog.ActionPut, baseMs+int64(i), map[uint64]any{
+			oplog.UserStatus:  uint64(1),
+			oplog.UserCredGen: uint64(0),
+		})
+		users = append(users, uid)
+	}
+
+	devices := make([][]byte, 0, numDevices)
+	devUser := make(map[string][]byte, numDevices)
+	for i := range numDevices {
+		uid := users[i%len(users)]
+		did := fmt.Appendf(nil, "bulk-dev-%04d", i)
+		b.ingest(tb, ms, oplog.EntityDevice, did, oplog.ActionPut, baseMs+int64(numUsers+i), map[uint64]any{
+			oplog.DeviceUser:    uid,
+			oplog.DeviceBoxKey:  tn.deviceBoxPK[:],
+			oplog.DeviceKind:    uint64(3),
+			oplog.DeviceSlot:    uint64(i / len(users)),
+			oplog.DeviceSlotGen: uint64(0),
+		})
+		devices = append(devices, did)
+		devUser[string(did)] = uid
+	}
+
+	cs := &countingStore{Store: ms}
+	highRule := sync.RateLimitRule{RatePerMin: 1_000_000, Burst: 10_000}
+	rl := sync.NewRateLimiter(clk, sync.RateLimits{
+		SubmitOpAdmin:             highRule,
+		SubmitOpPeer:              highRule,
+		SyncDigest:                highRule,
+		SyncOps:                   highRule,
+		GetBundle:                 highRule,
+		GetBundleChallenge:        highRule,
+		GetBundleChallengePreAuth: highRule,
+		GetSubscription:           highRule,
+		Health:                    highRule,
+	})
+	srv, err := NewServer(ServerConfig{
+		NetworkID:     tn.netID,
+		AuthorityID:   tn.auth1ID,
+		SignKey:       tn.auth1Sign,
+		IssuerKey:     tn.issuer1,
+		ListenAddr:    "127.0.0.1:0",
+		Store:         cs,
+		Clock:         clk,
+		Rand:          realRand{},
+		RateLimiter:   rl,
+		Secrets:       tn.secrets,
+		LeaseInterval: -1,
+	})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return &scaledFixture{
+		tn:      tn,
+		store:   cs,
+		srv:     srv,
+		clk:     clk,
+		builder: b,
+		users:   users,
+		devices: devices,
+		devUser: devUser,
+	}
+}
+
+func TestTokenIndex1000DevicesAndInvalidRejection(t *testing.T) {
+	t.Parallel()
+	const numDevices = 1000
+	fx := newScaledFixture(t, numDevices)
+	rec := &recordingCompiler{inner: &DefaultCompiler{Rand: realRand{}}}
+	fx.srv.cfg.Compiler = rec
+
+	// Warm the snapshot cache.
+	snap1, err := fx.srv.snapshot(fx.clk.Now())
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	if snap1.compiledState == nil {
+		t.Fatal("expected non-nil cached compile.State")
+	}
+	callsAfterWarm := fx.store.oplogStateCalls.Load()
+
+	// Verify valid bundle token, user sub token, and device sub token.
+	pickDev := fx.devices[777]
+	pickUser := fx.devUser[string(pickDev)]
+	_, validBundleTok, err := sync.BundleToken(fx.tn.secrets.SubSecret[:], pickUser, pickDev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, validUserSubTok, err := sync.SubToken(fx.tn.secrets.SubSecret[:], pickUser, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, validDevSubTok, err := sync.SubToken(fx.tn.secrets.SubSecret[:], pickUser, pickDev)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gotAuth, ok := snap1.matchBundleToken(validBundleTok)
+	if !ok || !bytes.Equal(gotAuth.deviceID, pickDev) {
+		t.Fatalf("matchBundleToken(valid) = %+v, %v", gotAuth, ok)
+	}
+	gotU, gotD, ok := snap1.matchSubToken(validUserSubTok)
+	if !ok || !bytes.Equal(gotU, pickUser) || len(gotD) != 0 {
+		t.Fatalf("matchSubToken(user) = %x, %x, %v", gotU, gotD, ok)
+	}
+	gotU, gotD, ok = snap1.matchSubToken(validDevSubTok)
+	if !ok || !bytes.Equal(gotU, pickUser) || !bytes.Equal(gotD, pickDev) {
+		t.Fatalf("matchSubToken(device) = %x, %x, %v", gotU, gotD, ok)
+	}
+
+	// Mutating the returned deviceAuth must not corrupt the cached index.
+	gotAuth.deviceID[0] ^= 0xff
+	gotAuth2, ok := snap1.matchBundleToken(validBundleTok)
+	if !ok || !bytes.Equal(gotAuth2.deviceID, pickDev) {
+		t.Fatal("cached deviceAuth was mutated through caller reference")
+	}
+
+	// Reject many invalid tokens over HTTP without calling OplogState or
+	// rebuilding the snapshot.
+	handler := fx.srv.Handler()
+	for i := range 50 {
+		garbage := fmt.Sprintf("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%02d", i)
+		if i%2 == 0 {
+			garbage = fmt.Sprintf("bad-%d", i)
+		}
+		req := httptest.NewRequest(http.MethodGet, sync.PathGetSubscription+"/"+garbage, nil)
+		rw := httptest.NewRecorder()
+		handler.ServeHTTP(rw, req)
+		if rw.Code != http.StatusNotFound {
+			t.Fatalf("sub garbage %q status = %d, want 404", garbage, rw.Code)
+		}
+
+		req2 := httptest.NewRequest(http.MethodPost, sync.PathGetBundleChallenge, bytes.NewReader(nil))
+		req2.Header.Set("Content-Type", "application/cbor")
+		req2.Header.Set("Authorization", "Bearer "+garbage)
+		rw2 := httptest.NewRecorder()
+		handler.ServeHTTP(rw2, req2)
+		if rw2.Code != http.StatusUnauthorized {
+			t.Fatalf("bundle challenge garbage %q status = %d, want 401", garbage, rw2.Code)
+		}
+	}
+	if got := fx.store.oplogStateCalls.Load(); got != callsAfterWarm {
+		t.Fatalf("OplogState called %d times during invalid token rejections", got-callsAfterWarm)
+	}
+	snap2, err := fx.srv.snapshot(fx.clk.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap2 != snap1 {
+		t.Fatal("expected cached snapshot pointer to be reused on unchanged state")
+	}
+
+	// Repeated GetBundle calls reuse the exact same *compile.State pointer.
+	ctx := context.Background()
+	for _, dev := range fx.devices[:3] {
+		resp, err := fx.srv.serveGetBundle(ctx, &sync.GetBundleRequest{
+			Version:   1,
+			NetworkID: fx.tn.netID[:],
+			Audience:  sync.Audience{Kind: sync.AudienceDevice, ID: dev},
+		})
+		if err != nil || resp.Status != sync.BundleOK {
+			t.Fatalf("serveGetBundle(%s) = %+v, %v", dev, resp, err)
+		}
+	}
+	rec.mu.Lock()
+	if len(rec.bundleStates) != 3 {
+		t.Fatalf("len(bundleStates) = %d, want 3", len(rec.bundleStates))
+	}
+	for i, st := range rec.bundleStates {
+		if st != snap1.compiledState {
+			t.Fatalf("bundleStates[%d] did not reuse cached compile.State", i)
+		}
+	}
+	rec.mu.Unlock()
+
+	// Subscription lookup reuses the same *compile.State pointer too.
+	subReq := httptest.NewRequest(http.MethodGet, sync.PathGetSubscription+"/"+validDevSubTok+"?format=singbox", nil)
+	subRW := httptest.NewRecorder()
+	handler.ServeHTTP(subRW, subReq)
+	rec.mu.Lock()
+	if rec.compileSubCalls != 1 || rec.subStates[0] != snap1.compiledState {
+		t.Fatalf("CompileSubscription calls=%d reused=%v", rec.compileSubCalls, len(rec.subStates) > 0 && rec.subStates[0] == snap1.compiledState)
+	}
+	rec.mu.Unlock()
+
+	// A log mutation invalidates the snapshot and yields a new *compile.State.
+	fx.builder.ingest(t, fx.store, oplog.EntityDevice, fx.devices[0], oplog.ActionRevoke, fx.clk.Now()+1000, nil)
+	snap3, err := fx.srv.snapshot(fx.clk.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap3 == snap1 || snap3.compiledState == snap1.compiledState {
+		t.Fatal("expected snapshot and compile.State rebuild after oplog mutation")
+	}
+}
+
+func TestTokenIndexInvalidationOnRevokeSuspendAndSecrets(t *testing.T) {
+	t.Parallel()
+	tn := newTestNet(t)
+	baseMs := time.Now().UnixMilli()
+	clk := newFixedClock(baseMs)
+	ms := loadStore(t, tn, true)
+	b := newOpBuilder(tn, 5, lastOpHash(t, tn))
+
+	srv, err := NewServer(ServerConfig{
+		NetworkID:     tn.netID,
+		AuthorityID:   tn.auth1ID,
+		SignKey:       tn.auth1Sign,
+		IssuerKey:     tn.issuer1,
+		ListenAddr:    "127.0.0.1:0",
+		Store:         ms,
+		Clock:         clk,
+		Rand:          realRand{},
+		Secrets:       tn.secrets,
+		LeaseInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := srv.Handler()
+
+	_, bTok1, err := sync.BundleToken(tn.secrets.SubSecret[:], tn.userID, tn.deviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, uSub1, err := sync.SubToken(tn.secrets.SubSecret[:], tn.userID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, dSub1, err := sync.SubToken(tn.secrets.SubSecret[:], tn.userID, tn.deviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknownTok := strings.Repeat("Z", bundleTokenEncodedLen)
+
+	// Warm cache and confirm active tokens work.
+	snap, err := srv.snapshot(clk.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := snap.matchBundleToken(bTok1); !ok {
+		t.Fatal("expected initial bundle token to match")
+	}
+	if _, _, ok := snap.matchSubToken(dSub1); !ok {
+		t.Fatal("expected initial device sub token to match")
+	}
+
+	// Rotate secrets with a 60s g_grace window.
+	oldSub := tn.secrets.SubSecret
+	var newSub [32]byte
+	if _, err := rand.Read(newSub[:]); err != nil {
+		t.Fatal(err)
+	}
+	rotated := tn.secrets
+	rotated.SecretGen = 2
+	rotated.PrevSubSecret = &oldSub
+	rotated.SubSecret = newSub
+	rotated.GRotatedAtUnix = uint64(baseMs / 1000)
+	rotated.GGraceSec = 60
+	srv.UpdateSecrets(rotated)
+
+	_, bTok2, err := sync.BundleToken(newSub[:], tn.userID, tn.deviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapGrace, err := srv.snapshot(clk.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := snapGrace.matchBundleToken(bTok1); !ok {
+		t.Fatal("old token must still be accepted within g_grace")
+	}
+	if _, ok := snapGrace.matchBundleToken(bTok2); !ok {
+		t.Fatal("new token must be accepted after rotation")
+	}
+
+	// Advance clock past g_grace: old token must be invalidated immediately.
+	clk.Advance(60 * time.Second)
+	snapExpired, err := srv.snapshot(clk.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapExpired == snapGrace {
+		t.Fatal("expected snapshot rebuild once g_grace elapsed")
+	}
+	if _, ok := snapExpired.matchBundleToken(bTok1); ok {
+		t.Fatal("expired prev secret token must be rejected after g_grace")
+	}
+	if _, ok := snapExpired.matchBundleToken(bTok2); !ok {
+		t.Fatal("current secret token must remain accepted after g_grace")
+	}
+
+	// Revoking the same secret generation via grace update invalidates cache.
+	shortened := rotated
+	shortened.GGraceSec = 0
+	srv.UpdateSecrets(shortened)
+	clk.Set(baseMs)
+	snapShort, err := srv.snapshot(clk.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := snapShort.matchBundleToken(bTok1); ok {
+		t.Fatal("old token must be rejected immediately when GGraceSec is set to 0")
+	}
+
+	// Overflow guard for GGraceSec = math.MaxUint64.
+	if !isPrevSubSecretActive(SecretsSnapshot{
+		SecretGen:      2,
+		PrevSubSecret:  &oldSub,
+		GRotatedAtUnix: uint64(baseMs / 1000),
+		GGraceSec:      math.MaxUint64,
+	}, baseMs) {
+		t.Fatal("expected prev sub secret active with MaxUint64 grace")
+	}
+
+	// Restore gen 1 secrets for revoke/suspend HTTP non-enumeration checks.
+	srv.UpdateSecrets(tn.secrets)
+
+	subStatus := func(tok string) (int, string) {
+		req := httptest.NewRequest(http.MethodGet, sync.PathGetSubscription+"/"+tok, nil)
+		rw := httptest.NewRecorder()
+		handler.ServeHTTP(rw, req)
+		return rw.Code, rw.Body.String()
+	}
+	bundleStatus := func(tok string) (int, []byte) {
+		req := httptest.NewRequest(http.MethodPost, sync.PathGetBundleChallenge, bytes.NewReader(nil))
+		req.Header.Set("Content-Type", "application/cbor")
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rw := httptest.NewRecorder()
+		handler.ServeHTTP(rw, req)
+		return rw.Code, rw.Body.Bytes()
+	}
+
+	unknownSubCode, unknownSubBody := subStatus(unknownTok)
+	unknownBunCode, unknownBunBody := bundleStatus(unknownTok)
+
+	// Revoke device: its bundle_token and device sub_token must match unknown.
+	b.ingest(t, ms, oplog.EntityDevice, tn.deviceID, oplog.ActionRevoke, clk.Now()+1000, nil)
+	if code, body := bundleStatus(bTok1); code != unknownBunCode || !bytes.Equal(body, unknownBunBody) {
+		t.Fatalf("revoked device bundle challenge = (%d, %q), want (%d, %q)", code, body, unknownBunCode, unknownBunBody)
+	}
+	if code, body := subStatus(dSub1); code != unknownSubCode || body != unknownSubBody {
+		t.Fatalf("revoked device sub = (%d, %q), want (%d, %q)", code, body, unknownSubCode, unknownSubBody)
+	}
+
+	// Suspend user: user-level sub_token must also match unknown.
+	b.ingest(t, ms, oplog.EntityUser, tn.userID, oplog.ActionPut, clk.Now()+2000, map[uint64]any{
+		oplog.UserStatus: uint64(2),
+	})
+	if code, body := subStatus(uSub1); code != unknownSubCode || body != unknownSubBody {
+		t.Fatalf("suspended user sub = (%d, %q), want (%d, %q)", code, body, unknownSubCode, unknownSubBody)
+	}
+}
+
+func TestTokenIndexInvalidationOnFutureOpThreshold(t *testing.T) {
+	t.Parallel()
+	tn := newTestNet(t)
+	baseMs := time.Now().UnixMilli()
+	clk := newFixedClock(baseMs)
+	ms := loadStore(t, tn, true)
+	b := newOpBuilder(tn, 5, lastOpHash(t, tn))
+
+	srv, err := NewServer(ServerConfig{
+		NetworkID:     tn.netID,
+		AuthorityID:   tn.auth1ID,
+		SignKey:       tn.auth1Sign,
+		IssuerKey:     tn.issuer1,
+		ListenAddr:    "127.0.0.1:0",
+		Store:         ms,
+		Clock:         clk,
+		Rand:          realRand{},
+		Secrets:       tn.secrets,
+		LeaseInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, bTok, err := sync.BundleToken(tn.secrets.SubSecret[:], tn.userID, tn.deviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Add a revoke op beyond oplog.MaxFutureMs so it is stored now but not
+	// active until time advances.
+	futureOpTime := baseMs + oplog.MaxFutureMs + 5_000
+	b.ingest(t, ms, oplog.EntityDevice, tn.deviceID, oplog.ActionRevoke, futureOpTime, nil)
+
+	headBefore, _ := ms.ChainHead()
+	opsBefore, _ := ms.OpsDigest()
+
+	snapBefore, err := srv.snapshot(clk.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := snapBefore.matchBundleToken(bTok); !ok {
+		t.Fatal("device must remain valid before future revoke op activates")
+	}
+
+	// Advance clock across op.Time - oplog.MaxFutureMs without mutating the store.
+	clk.Set(futureOpTime - oplog.MaxFutureMs + 1)
+	headAfter, _ := ms.ChainHead()
+	opsAfter, _ := ms.OpsDigest()
+	if headAfter != headBefore || opsAfter != opsBefore {
+		t.Fatal("expected ChainHead and OpsDigest to remain unchanged")
+	}
+
+	snapAfter, err := srv.snapshot(clk.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapAfter == snapBefore {
+		t.Fatal("expected snapshot invalidation when future revoke op becomes active")
+	}
+	if _, ok := snapAfter.matchBundleToken(bTok); ok {
+		t.Fatal("device revoked by newly-active future op must be rejected")
+	}
+}
+
+func TestFirstSeqPersistenceAcrossRestarts(t *testing.T) {
+	t.Parallel()
+	tn := newTestNet(t)
+	clk := newFixedClock(time.Now().UnixMilli())
+	st := loadStore(t, tn, true)
+	dir := t.TempDir()
+
+	newSrv := func(c Compiler) *Server {
+		s, err := NewServer(ServerConfig{
+			NetworkID:     tn.netID,
+			AuthorityID:   tn.auth1ID,
+			SignKey:       tn.auth1Sign,
+			IssuerKey:     tn.issuer1,
+			ListenAddr:    "127.0.0.1:0",
+			Store:         st,
+			Clock:         clk,
+			Rand:          realRand{},
+			Secrets:       tn.secrets,
+			Compiler:      c,
+			DataDir:       dir,
+			LeaseInterval: -1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	ctx := context.Background()
+	aud := sync.Audience{Kind: sync.AudienceDevice, ID: tn.deviceID}
+	get := func(s *Server, known *sync.GetBundleResponse) *sync.GetBundleResponse {
+		t.Helper()
+		req := &sync.GetBundleRequest{Version: 1, NetworkID: tn.netID[:], Audience: aud}
+		if known != nil {
+			req.KnownSeq, req.KnownChainHead, req.KnownOpsDigest = known.Seq, known.ChainHead, known.OpsDigest
+		}
+		resp, err := s.serveGetBundle(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// First issuance writes first_seq.json.
+	sinkA := &bundle.ProbeSink{Address: []byte{192, 0, 2, 1}, Port: 18490}
+	s1 := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkA})
+	b1 := get(s1, nil)
+	if b1.Status != sync.BundleOK {
+		t.Fatalf("first GetBundle status = %d, want BundleOK", b1.Status)
+	}
+	metaPath := filepath.Join(dir, firstSeqFileName)
+	info, err := os.Stat(metaPath)
+	if err != nil {
+		t.Fatalf("stat first_seq.json: %v", err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Fatalf("first_seq.json mode = %o, want 0600", mode)
+	}
+
+	// Restart with identical compile config: persisted firstSeq avoids rebuild.
+	s2 := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkA})
+	if got := get(s2, b1); got.Status != sync.BundleNotModified {
+		t.Fatalf("GetBundle after restart with same config = %d, want BundleNotModified", got.Status)
+	}
+
+	// Restart with changed ProbeSink: resets persisted firstSeq (issue #22).
+	sinkB := &bundle.ProbeSink{Address: []byte{192, 0, 2, 1}, Port: 18491}
+	s3 := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB})
+	b3 := get(s3, b1)
+	if b3.Status != sync.BundleOK || b3.Seq <= b1.Seq {
+		t.Fatalf("GetBundle after config change = status %d seq %d, want fresh bundle > %d", b3.Status, b3.Seq, b1.Seq)
+	}
+
+	// InvalidateBundles persists the cleared threshold across restarts.
+	s3.InvalidateBundles()
+	s4 := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB})
+	b4 := get(s4, b3)
+	if b4.Status != sync.BundleOK || b4.Seq <= b3.Seq {
+		t.Fatalf("GetBundle after InvalidateBundles + restart = status %d seq %d, want fresh bundle > %d", b4.Status, b4.Seq, b3.Seq)
+	}
+	// Fresh bundle issued by s4 survives another restart.
+	s5 := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB})
+	if got := get(s5, b4); got.Status != sync.BundleNotModified {
+		t.Fatalf("GetBundle after restart with b4 = %d, want BundleNotModified", got.Status)
+	}
+
+	// Corrupt file falls back gracefully to empty map.
+	if err := os.WriteFile(metaPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s6 := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB})
+	if got := get(s6, b4); got.Status != sync.BundleOK {
+		t.Fatalf("GetBundle after corrupt file = %d, want BundleOK", got.Status)
+	}
+
+	// Mismatched NetworkID is ignored.
+	badNet, err := json.Marshal(persistedFirstSeq{
+		Version:      firstSeqFileVersion,
+		NetworkID:    hex.EncodeToString(bytes.Repeat([]byte{0xee}, 32)),
+		ConfigDigest: compileConfigDigest(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB}),
+		FirstSeq:     map[string]uint64{fmt.Sprintf("%d:%x", aud.Kind, aud.ID): 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metaPath, badNet, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s7 := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB})
+	if got := get(s7, b4); got.Status != sync.BundleOK {
+		t.Fatalf("GetBundle after mismatched network_id = %d, want BundleOK", got.Status)
+	}
+
+	// Concurrent GetBundle calls with DataDir must stay race-free.
+	var wg gosync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = s7.serveGetBundle(ctx, &sync.GetBundleRequest{
+				Version: 1, NetworkID: tn.netID[:], Audience: aud,
+			})
+		}()
+	}
+	wg.Wait()
+}
+
+func BenchmarkRejectInvalidBundleToken(b *testing.B) {
+	fx := newScaledFixture(b, 1000)
+	snap, err := fx.srv.snapshot(fx.clk.Now())
+	if err != nil {
+		b.Fatal(err)
+	}
+	tok := strings.Repeat("A", bundleTokenEncodedLen)
+	b.ResetTimer()
+	for b.Loop() {
+		if _, ok := snap.matchBundleToken(tok); ok {
+			b.Fatal("unexpected match")
+		}
+	}
+}
+
+func BenchmarkRejectInvalidSubToken(b *testing.B) {
+	fx := newScaledFixture(b, 1000)
+	snap, err := fx.srv.snapshot(fx.clk.Now())
+	if err != nil {
+		b.Fatal(err)
+	}
+	tok := strings.Repeat("B", subTokenEncodedLen)
+	b.ResetTimer()
+	for b.Loop() {
+		if _, _, ok := snap.matchSubToken(tok); ok {
+			b.Fatal("unexpected match")
+		}
+	}
+}
+
+func BenchmarkLookupValidBundleToken(b *testing.B) {
+	fx := newScaledFixture(b, 1000)
+	snap, err := fx.srv.snapshot(fx.clk.Now())
+	if err != nil {
+		b.Fatal(err)
+	}
+	dev := fx.devices[500]
+	_, tok, err := sync.BundleToken(fx.tn.secrets.SubSecret[:], fx.devUser[string(dev)], dev)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for b.Loop() {
+		if _, ok := snap.matchBundleToken(tok); !ok {
+			b.Fatal("expected match")
+		}
+	}
+}
+
+func BenchmarkLookupValidSubToken(b *testing.B) {
+	fx := newScaledFixture(b, 1000)
+	snap, err := fx.srv.snapshot(fx.clk.Now())
+	if err != nil {
+		b.Fatal(err)
+	}
+	dev := fx.devices[500]
+	_, tok, err := sync.SubToken(fx.tn.secrets.SubSecret[:], fx.devUser[string(dev)], dev)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for b.Loop() {
+		if _, _, ok := snap.matchSubToken(tok); !ok {
+			b.Fatal("expected match")
+		}
+	}
+}
