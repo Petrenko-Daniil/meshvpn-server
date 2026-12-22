@@ -764,7 +764,14 @@ build_config_json() {
     fi
     buf+="    \"authorities\": ${auths_json}"
     if [[ -n "$PROBE_SINK_LISTEN" ]]; then
-      buf+=",${nl}    \"probe_sink\": {${nl}      \"enabled\": true,${nl}      \"listen_addr\": \"$(json_escape "$PROBE_SINK_LISTEN")\"${nl}    }"
+      # A loopback sink must also be listed in addrs: without it a node outside
+      # a chain overlay serves no sink and clients get no sink address.
+      local sink_host sink_addrs=""
+      IFS=$'\t' read -r sink_host _ <<<"$(split_host_port "$PROBE_SINK_LISTEN")"
+      if [[ "$sink_host" == 127.* || "$sink_host" == "::1" ]]; then
+        sink_addrs=",${nl}      \"addrs\": [\"$(json_escape "$sink_host")\"]"
+      fi
+      buf+=",${nl}    \"probe_sink\": {${nl}      \"enabled\": true,${nl}      \"listen_addr\": \"$(json_escape "$PROBE_SINK_LISTEN")\"${sink_addrs}${nl}    }"
     fi
     buf+="${nl}  }"
   fi

@@ -389,6 +389,29 @@ SS
   PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" uninstall >/dev/null
 }
 
+# Without a loopback probe_sink.addrs a node outside a chain overlay serves no
+# probe sink and clients get no sink address: every path stays 'suspect'.
+test_probe_sink_loopback_addr() {
+  local listen addr env_dir i=0
+  for listen in '127.0.0.1:18490' '[::1]:18490'; do
+    i=$((i + 1))
+    addr="${listen%:*}"
+    addr="${addr#\[}"
+    addr="${addr%\]}"
+    env_dir="$(make_env "probe_sink_${i}")"
+    write_stubs "$env_dir"
+    PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+      --binary "${env_dir}/bin/meshd" \
+      --network-id "$NET_ID" \
+      --role authority,node \
+      --entry \
+      --probe-sink-listen "$listen" \
+      --firewall none \
+      --no-start >/dev/null
+    assert_contains "$(cat "${env_dir}/root/etc/meshd/config.json")" "\"addrs\": [\"${addr}\"]" "probe_sink addrs for ${listen}"
+  done
+}
+
 test_port_in_use_refusal() {
   local env_dir
   env_dir="$(make_env port_conflict)"
@@ -857,6 +880,7 @@ SS
 run_test "dry_run" test_dry_run
 run_test "install_idempotent_and_uninstall_nft" test_install_idempotent_and_uninstall_nft
 run_test "one_pass_pending_install" test_one_pass_pending_install
+run_test "probe_sink_loopback_addr" test_probe_sink_loopback_addr
 run_test "port_in_use_refusal" test_port_in_use_refusal
 run_test "unmanaged_service_refusal_and_adr0031" test_unmanaged_service_refusal_and_adr0031
 run_test "ufw_install_and_uninstall" test_ufw_install_and_uninstall
