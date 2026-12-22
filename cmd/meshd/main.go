@@ -432,15 +432,23 @@ func runDaemonWithOptions(ctx context.Context, cfg *config.Config, stderr io.Wri
 			return err
 		}
 		extBind4, extBind6, extProbe := cfg.Node.ExtOptions()
+		var hy2MasqEnabled bool
+		var hy2MasqDir string
+		if cfg.Node.Hy2Masquerade != nil {
+			hy2MasqEnabled = cfg.Node.Hy2Masquerade.Enabled
+			hy2MasqDir = cfg.Node.Hy2Masquerade.Dir
+		}
 		eng, err := srvengine.NewAdapterWithOptions(mbSrv, ks, srvengine.Options{
-			ExtBind4:           extBind4,
-			ExtBind6:           extBind6,
-			ExtProbeTarget:     extProbe,
-			LogLevel:           cfg.Node.LogLevel,
-			ProbeSinkTarget:    probeSinkTarget(cfg.Node.ProbeSink),
-			AllowPrivateEgress: cfg.Node.AllowPrivateEgress,
-			LocalSocksPassword: cfg.Node.LocalSocksPassword,
-			LocalAddrs:         nodeLocalAddrs(cfg.Node, overlay, ks.NodeID[:], hostAddrs()),
+			ExtBind4:             extBind4,
+			ExtBind6:             extBind6,
+			ExtProbeTarget:       extProbe,
+			LogLevel:             cfg.Node.LogLevel,
+			ProbeSinkTarget:      probeSinkTarget(cfg.Node.ProbeSink),
+			AllowPrivateEgress:   cfg.Node.AllowPrivateEgress,
+			LocalSocksPassword:   cfg.Node.LocalSocksPassword,
+			Hy2MasqueradeEnabled: hy2MasqEnabled,
+			Hy2MasqueradeDir:     hy2MasqDir,
+			LocalAddrs:           nodeLocalAddrs(cfg.Node, overlay, ks.NodeID[:], hostAddrs()),
 		})
 		if err != nil {
 			_ = mbSrv.Close()

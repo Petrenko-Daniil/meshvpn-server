@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -164,6 +165,10 @@ type NodeConfig struct {
 	// (default) keeps them unauthenticated; the gateway and ext guard are
 	// unaffected.
 	LocalSocksPassword string `json:"local_socks_password,omitempty"`
+	// Hy2Masquerade optionally configures the HTTP/3 response served to
+	// unauthenticated probes on Hysteria2 inbounds. When omitted or disabled,
+	// probes receive the engine's default 404.
+	Hy2Masquerade *Hy2MasqueradeConfig `json:"hy2_masquerade,omitempty"`
 	// LocalAddrs are more of the node's own addresses that clients must not
 	// reach, e.g. a public address behind 1:1 NAT. meshd adds the host's
 	// interface addresses and the node's overlay endpoint by itself.
@@ -177,6 +182,17 @@ type NodeConfig struct {
 	// through the provider. Empty: those probes fail and clients never
 	// promote the exit.
 	ExtProbeTarget string `json:"ext_probe_target,omitempty"`
+}
+
+// Hy2MasqueradeConfig configures the optional HTTP/3 response served to
+// unauthenticated probes on Hysteria2 inbounds.
+type Hy2MasqueradeConfig struct {
+	// Enabled turns masquerading on. When true and Dir is empty, a neutral
+	// static HTML page is served.
+	Enabled bool `json:"enabled"`
+	// Dir is an optional absolute path to a directory of static files
+	// (containing index.html) served instead of the neutral default page.
+	Dir string `json:"dir,omitempty"`
 }
 
 // ProbeSinkConfig configures the node's probe-sink HTTP endpoint.
@@ -506,6 +522,11 @@ func (n *NodeConfig) validate() error {
 	if n.LocalSocksPassword != "" && len(n.LocalSocksPassword) < 16 {
 		return errors.New("config: node.local_socks_password must be at least 16 bytes")
 	}
+	if n.Hy2Masquerade != nil {
+		if err := n.Hy2Masquerade.validate(); err != nil {
+			return err
+		}
+	}
 	if n.OverlayAddr != "" {
 		addr, err := netip.ParseAddr(n.OverlayAddr)
 		if err != nil || addr.Is4In6() || addr.Zone() != "" {
@@ -563,6 +584,25 @@ func (n *NodeConfig) ExtOptions() (bind4, bind6 netip.Addr, probe netip.AddrPort
 	bind6, _ = netip.ParseAddr(n.ExtBind6)
 	probe, _ = netip.ParseAddrPort(n.ExtProbeTarget)
 	return bind4, bind6, probe
+}
+
+func (m *Hy2MasqueradeConfig) validate() error {
+	if !m.Enabled {
+		if m.Dir != "" {
+			return errors.New("config: node.hy2_masquerade: disabled hy2_masquerade must have no dir")
+		}
+		return nil
+	}
+	if m.Dir == "" {
+		return nil
+	}
+	if strings.TrimSpace(m.Dir) == "" {
+		return errors.New("config: node.hy2_masquerade.dir cannot be whitespace")
+	}
+	if !filepath.IsAbs(m.Dir) {
+		return errors.New("config: node.hy2_masquerade.dir must be an absolute path")
+	}
+	return nil
 }
 
 func (p *ProbeSinkConfig) validate(overlayAddr string) error {

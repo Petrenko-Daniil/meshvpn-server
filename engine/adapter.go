@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -25,6 +27,11 @@ import (
 )
 
 const overlayTagPrefix = "__overlay_"
+
+// DefaultHy2MasqueradeHTML is the neutral static HTML page served to
+// unauthenticated HTTP/3 probes on Hysteria2 inbounds when masquerading is
+// enabled without a custom directory.
+const DefaultHy2MasqueradeHTML = "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>Welcome</title></head><body><h1>Welcome</h1></body></html>\n"
 
 // meshboxBackend is the subset of *meshbox.Server used by Adapter.
 // Abstracted for unit testing rollback and ErrApplyPartial.
@@ -130,6 +137,14 @@ type Options struct {
 	// (overlay hop from other nodes) and the ext guard (internal detour)
 	// never require it.
 	LocalSocksPassword string
+	// Hy2MasqueradeEnabled serves an HTTP/3 masquerade response to
+	// unauthenticated probes on Hysteria2 inbounds instead of an empty 404.
+	// When Hy2MasqueradeDir is empty, DefaultHy2MasqueradeHTML is served.
+	Hy2MasqueradeEnabled bool
+	// Hy2MasqueradeDir is an optional directory of static files (must contain
+	// index.html) served for Hysteria2 masquerade when Hy2MasqueradeEnabled is
+	// true.
+	Hy2MasqueradeDir string
 	// ExtResolver, if non-nil, overrides hostname resolution for gateway
 	// seat provider outbounds (for tests).
 	ExtResolver func(ctx context.Context, host string) ([]netip.Addr, error)
@@ -149,6 +164,9 @@ func NewAdapter(srv *meshbox.Server, resolver keys.KeyResolver) (*Adapter, error
 func NewAdapterWithOptions(srv *meshbox.Server, resolver keys.KeyResolver, opts Options) (*Adapter, error) {
 	if srv == nil {
 		return nil, errors.New("server/engine: nil meshbox.Server")
+	}
+	if err := validateHy2Masquerade(opts.Hy2MasqueradeEnabled, opts.Hy2MasqueradeDir); err != nil {
+		return nil, err
 	}
 	if err := srv.Start(); err != nil {
 		return nil, fmt.Errorf("server/engine: start meshbox: %w", err)
@@ -1267,18 +1285,9 @@ func (a *Adapter) buildInbound(in node.Inbound) (builtInbound, error) {
 			}
 			credKeyMap[u.Key] = cm
 		}
-		spec := meshbox.Hysteria2Inbound{
-			Tag:        in.Tag,
-			ListenAddr: listenAddr,
-			ListenPort: in.ListenPort,
-			Users:      users,
-			TLS: meshbox.TLSServerConfig{
-				Certificate: splitPEMLines(certPEM),
-				Key:         splitPEMLines(keyPEM),
-			},
-			ObfsType:              obfsType,
-			ObfsPassword:          obfsPass,
-			IgnoreClientBandwidth: true,
+		spec, err := a.buildHy2InboundSpec(in, listenAddr, certPEM, keyPEM, obfsType, obfsPass, users)
+		if err != nil {
+			return builtInbound{}, err
 		}
 		return builtInbound{desired: in, spec: spec, users: users, credKeyMap: credKeyMap}, nil
 
@@ -1416,6 +1425,118 @@ func toMeshboxAWGObfs(o node.AWGObfs) *meshbox.AWGOptions {
 		opts.H4 = strconv.FormatUint(uint64(o.H4), 10)
 	}
 	return opts
+}
+
+func validateHy2Masquerade(enabled bool, dir string) error {
+	if !enabled {
+		if dir != "" {
+			return errors.New("server/engine: hy2 masquerade dir requires Hy2MasqueradeEnabled")
+		}
+		return nil
+	}
+	if dir == "" {
+		return nil
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("server/engine: hy2 masquerade dir: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("server/engine: hy2 masquerade dir %q is not a directory", dir)
+	}
+	indexPath := filepath.Join(dir, "index.html")
+	idxInfo, err := os.Stat(indexPath)
+	if err != nil {
+		return fmt.Errorf("server/engine: hy2 masquerade dir requires index.html: %w", err)
+	}
+	if idxInfo.IsDir() {
+		return fmt.Errorf("server/engine: hy2 masquerade %q must be a file", indexPath)
+	}
+	return nil
+}
+
+func (a *Adapter) buildHy2InboundSpec(in node.Inbound, listenAddr, certPEM, keyPEM, obfsType, obfsPass string, users []meshbox.User) (meshbox.InboundSpec, error) {
+	if err := validateHy2Masquerade(a.opts.Hy2MasqueradeEnabled, a.opts.Hy2MasqueradeDir); err != nil {
+		return nil, err
+	}
+	if a.opts.Hy2MasqueradeEnabled && a.opts.Hy2MasqueradeDir != "" {
+		return buildHy2FileInboundSpec(in.Tag, listenAddr, in.ListenPort, certPEM, keyPEM, obfsType, obfsPass, users, a.opts.Hy2MasqueradeDir)
+	}
+	spec := meshbox.Hysteria2Inbound{
+		Tag:        in.Tag,
+		ListenAddr: listenAddr,
+		ListenPort: in.ListenPort,
+		Users:      users,
+		TLS: meshbox.TLSServerConfig{
+			Certificate: splitPEMLines(certPEM),
+			Key:         splitPEMLines(keyPEM),
+		},
+		ObfsType:              obfsType,
+		ObfsPassword:          obfsPass,
+		IgnoreClientBandwidth: true,
+	}
+	if a.opts.Hy2MasqueradeEnabled {
+		spec.MasqueradeString = DefaultHy2MasqueradeHTML
+	}
+	return spec, nil
+}
+
+func buildHy2FileInboundSpec(tag, listenAddr string, listenPort uint16, certPEM, keyPEM, obfsType, obfsPass string, users []meshbox.User, dir string) (meshbox.RawInboundSpec, error) {
+	if tag == "" {
+		return meshbox.RawInboundSpec{}, errors.New("server/engine: hysteria2 inbound requires a tag")
+	}
+	if listenPort == 0 {
+		pc, err := net.ListenPacket("udp", net.JoinHostPort(listenAddr, "0"))
+		if err != nil {
+			return meshbox.RawInboundSpec{}, fmt.Errorf("server/engine: pick hysteria2 udp port: %w", err)
+		}
+		listenPort = uint16(pc.LocalAddr().(*net.UDPAddr).Port) //nolint:gosec // port from net.UDPAddr
+		_ = pc.Close()
+	}
+	seen := make(map[string]struct{}, len(users))
+	userJSON := make([]map[string]any, 0, len(users))
+	for _, u := range users {
+		if u.Key == "" {
+			return meshbox.RawInboundSpec{}, errors.New("server/engine: hysteria2 user requires Key")
+		}
+		if u.Password == "" {
+			return meshbox.RawInboundSpec{}, fmt.Errorf("server/engine: hysteria2 user %q requires Password", u.Key)
+		}
+		if _, dup := seen[u.Key]; dup {
+			return meshbox.RawInboundSpec{}, fmt.Errorf("server/engine: duplicate user key %q", u.Key)
+		}
+		seen[u.Key] = struct{}{}
+		userJSON = append(userJSON, map[string]any{"name": u.Key, "password": u.Password})
+	}
+	cfg := map[string]any{
+		"type":                    "hysteria2",
+		"tag":                     tag,
+		"listen":                  listenAddr,
+		"listen_port":             listenPort,
+		"users":                   userJSON,
+		"ignore_client_bandwidth": true,
+		"tls": map[string]any{
+			"enabled":     true,
+			"certificate": splitPEMLines(certPEM),
+			"key":         splitPEMLines(keyPEM),
+		},
+		"masquerade": map[string]any{
+			"type":      "file",
+			"directory": dir,
+		},
+	}
+	if obfsType != "" {
+		cfg["obfs"] = map[string]any{"type": obfsType, "password": obfsPass}
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return meshbox.RawInboundSpec{}, err
+	}
+	return meshbox.RawInboundSpec{
+		Tag:  tag,
+		Type: "hysteria2",
+		Raw:  raw,
+	}, nil
 }
 
 func splitPEMLines(pemStr string) []string {

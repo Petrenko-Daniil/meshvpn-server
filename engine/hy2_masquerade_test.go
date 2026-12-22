@@ -1,0 +1,292 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sagernet/sing-box/common/httpclient"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/logger"
+
+	"meshvpn.local/core/node"
+	"meshvpn.local/engine/meshbox"
+)
+
+func newLoopbackH3Client(t *testing.T) *http.Client {
+	t.Helper()
+	b, err := meshbox.New(meshbox.Options{
+		RawConfig: []byte(`{"log":{"level":"error"}}`),
+	})
+	if err != nil {
+		t.Fatalf("meshbox.New for H3 client: %v", err)
+	}
+	if err := b.Start(); err != nil {
+		t.Fatalf("meshbox.Start for H3 client: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	tr, err := httpclient.NewTransport(b.Context(), logger.NOP(), "probe", option.HTTPClientOptions{
+		Engine:                  "go",
+		Version:                 3,
+		DisableVersionFallback:  true,
+		DisableEmptyDirectCheck: true,
+		OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
+			TLS: &option.OutboundTLSOptions{
+				Enabled:    true,
+				ServerName: "meshvpn-hy2",
+				Insecure:   true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("httpclient.NewTransport: %v", err)
+	}
+	t.Cleanup(func() {
+		tr.CloseIdleConnections()
+	})
+	return &http.Client{
+		Transport: tr,
+		Timeout:   5 * time.Second,
+	}
+}
+
+const testHy2Auth = "hy2-test-auth-1"
+
+func startHy2MasqueradeAdapter(t *testing.T, opts Options) (*Adapter, uint16) {
+	t.Helper()
+	ks := testKeySet(t)
+	srv, err := meshbox.NewServer(meshbox.ServerConfig{LogLevel: "error"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := startProbeSink(t)
+	opts.LogLevel = "error"
+	opts.ProbeSinkTarget = sink
+	eng, err := NewAdapterWithOptions(srv, ks, opts)
+	if err != nil {
+		_ = srv.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+
+	hyPort := freeUDPPort(t)
+	loop := netip.MustParseAddr("127.0.0.1")
+	d := node.DesiredNode{
+		NodeID:     strings.Repeat("1", 64),
+		Generation: 1,
+		Inbounds: []node.Inbound{
+			{
+				Tag:        "hy2-in",
+				Transport:  node.Hysteria2,
+				ListenAddr: loop,
+				ListenPort: hyPort,
+				Params:     node.TransportParams{Hysteria2: &node.Hysteria2Params{Cert: "hy2/tls"}},
+				Users: []node.User{
+					{Key: strings.Repeat("a", 32) + ":0", Creds: []node.Credential{{Password: testHy2Auth}}},
+				},
+			},
+		},
+		ProbeSink: node.ProbeSink{Enabled: true, Port: chainSinkPort, Addrs: []netip.Addr{loop}},
+	}
+	if err := eng.Apply(context.Background(), d); err != nil {
+		t.Fatalf("eng.Apply: %v", err)
+	}
+	return eng, hyPort
+}
+
+func doH3Probe(t *testing.T, client *http.Client, method string, port uint16, path string, hdr http.Header) (int, string, string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(context.Background(), method, fmt.Sprintf("https://127.0.0.1:%d%s", port, path), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, vs := range hdr {
+		for _, v := range vs {
+			req.Header.Add(k, v)
+		}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("H3 %s %s: %v", method, path, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	return resp.StatusCode, resp.Header.Get("Content-Type"), string(body)
+}
+
+func TestHy2MasqueradeDefaultOff(t *testing.T) {
+	_, hyPort := startHy2MasqueradeAdapter(t, Options{})
+	c := newLoopbackH3Client(t)
+
+	status, _, _ := doH3Probe(t, c, http.MethodGet, hyPort, "/", nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("default off: GET / status = %d, want 404", status)
+	}
+}
+
+func TestHy2MasqueradeNeutralDefault(t *testing.T) {
+	eng, hyPort := startHy2MasqueradeAdapter(t, Options{Hy2MasqueradeEnabled: true})
+	c := newLoopbackH3Client(t)
+
+	status, ct, body := doH3Probe(t, c, http.MethodGet, hyPort, "/", nil)
+	if status != http.StatusOK {
+		t.Fatalf("neutral GET / status = %d, want 200", status)
+	}
+	if !strings.HasPrefix(ct, "text/html") {
+		t.Fatalf("neutral GET / Content-Type = %q, want text/html", ct)
+	}
+	if body != DefaultHy2MasqueradeHTML {
+		t.Fatalf("neutral GET / body = %q, want DefaultHy2MasqueradeHTML", body)
+	}
+	lower := strings.ToLower(body)
+	for _, banned := range []string{"meshvpn", "hysteria", "proxy", "vpn"} {
+		if strings.Contains(lower, banned) {
+			t.Fatalf("neutral HTML leaks %q: %q", banned, body)
+		}
+	}
+
+	// Wrong-password POST /auth must not reveal 404 or auth status.
+	hdr := http.Header{}
+	hdr.Set("Hysteria-Auth", "wrong-password")
+	status, _, body = doH3Probe(t, c, http.MethodPost, hyPort, "/auth", hdr)
+	if status != http.StatusOK || body != DefaultHy2MasqueradeHTML {
+		t.Fatalf("neutral POST /auth status=%d body=%q, want 200 DefaultHy2MasqueradeHTML", status, body)
+	}
+
+	// Valid Hysteria2 client must still tunnel traffic normally.
+	verifyHy2ClientTunnel(t, eng, hyPort, testHy2Auth)
+}
+
+func TestHy2MasqueradeStaticDir(t *testing.T) {
+	dir := t.TempDir()
+	const indexHTML = "<!doctype html><html><head><title>Example</title></head><body>static home</body></html>\n"
+	const aboutTXT = "about page\n"
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(indexHTML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "about.txt"), []byte(aboutTXT), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, hyPort := startHy2MasqueradeAdapter(t, Options{
+		Hy2MasqueradeEnabled: true,
+		Hy2MasqueradeDir:     dir,
+	})
+	c := newLoopbackH3Client(t)
+
+	status, ct, body := doH3Probe(t, c, http.MethodGet, hyPort, "/", nil)
+	if status != http.StatusOK || !strings.HasPrefix(ct, "text/html") || body != indexHTML {
+		t.Fatalf("dir GET /: status=%d ct=%q body=%q", status, ct, body)
+	}
+
+	status, _, body = doH3Probe(t, c, http.MethodGet, hyPort, "/about.txt", nil)
+	if status != http.StatusOK || body != aboutTXT {
+		t.Fatalf("dir GET /about.txt: status=%d body=%q", status, body)
+	}
+
+	// Wrong-password POST /auth hits static handler (no /auth file -> 404).
+	hdr := http.Header{}
+	hdr.Set("Hysteria-Auth", "wrong-password")
+	status, _, _ = doH3Probe(t, c, http.MethodPost, hyPort, "/auth", hdr)
+	if status != http.StatusNotFound {
+		t.Fatalf("dir POST /auth status=%d, want 404", status)
+	}
+
+	// Valid Hysteria2 client must still tunnel traffic and respect user removal.
+	verifyHy2ClientTunnel(t, eng, hyPort, testHy2Auth)
+
+	if err := eng.Apply(context.Background(), node.DesiredNode{
+		NodeID:     strings.Repeat("1", 64),
+		Generation: 2,
+		Inbounds: []node.Inbound{
+			{
+				Tag:        "hy2-in",
+				Transport:  node.Hysteria2,
+				ListenAddr: netip.MustParseAddr("127.0.0.1"),
+				ListenPort: hyPort,
+				Params:     node.TransportParams{Hysteria2: &node.Hysteria2Params{Cert: "hy2/tls"}},
+				Users:      nil,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("remove user Apply: %v", err)
+	}
+	sessions, err := eng.Sessions(context.Background())
+	if err != nil {
+		t.Fatalf("Sessions after removing user: %v", err)
+	}
+	if len(sessions) != 0 {
+		t.Fatalf("Sessions after removing user = %+v, want empty", sessions)
+	}
+}
+
+func TestHy2MasqueradeValidationErrors(t *testing.T) {
+	t.Parallel()
+	ks := testKeySet(t)
+
+	emptyDir := t.TempDir()
+	regularFile := filepath.Join(t.TempDir(), "index.html")
+	if err := os.WriteFile(regularFile, []byte("hi"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+
+	cases := []struct {
+		name string
+		opts Options
+	}{
+		{name: "dir-while-disabled", opts: Options{Hy2MasqueradeDir: emptyDir}},
+		{name: "missing-dir", opts: Options{Hy2MasqueradeEnabled: true, Hy2MasqueradeDir: missingDir}},
+		{name: "not-a-dir", opts: Options{Hy2MasqueradeEnabled: true, Hy2MasqueradeDir: regularFile}},
+		{name: "missing-index-html", opts: Options{Hy2MasqueradeEnabled: true, Hy2MasqueradeDir: emptyDir}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv, err := meshbox.NewServer(meshbox.ServerConfig{LogLevel: "error"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = srv.Close() }()
+			if _, err := NewAdapterWithOptions(srv, ks, tc.opts); err == nil {
+				t.Fatalf("NewAdapterWithOptions(%+v) = nil, want error", tc.opts)
+			}
+		})
+	}
+}
+
+func verifyHy2ClientTunnel(t *testing.T, eng *Adapter, hyPort uint16, password string) {
+	t.Helper()
+	socksPort := startChainClientBox(t, hyPort, password)
+	proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", socksPort))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hc := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		Timeout:   5 * time.Second,
+	}
+	sinkURL := fmt.Sprintf("http://127.0.0.1:%d/generate_204", chainSinkPort)
+	status, body, err := getBody(hc, sinkURL)
+	if err != nil || status != http.StatusNoContent {
+		t.Fatalf("hy2 client tunnel: status=%d body=%q err=%v", status, body, err)
+	}
+	sessions, err := eng.Sessions(context.Background())
+	if err != nil {
+		t.Fatalf("Sessions after tunnel request: %v", err)
+	}
+	if len(sessions) == 0 {
+		t.Fatalf("expected active session after tunnel request, got %+v", sessions)
+	}
+}
