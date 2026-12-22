@@ -42,11 +42,17 @@ func TestCheckSecurityDescriptor(t *testing.T) {
 		},
 		{
 			name: "write-only or read-attributes ACE for other user",
-			sddl: "O:BAD:P(A;;WD;;;BU)(A;;RA;;;AU)(A;;FA;;;SY)(A;;FA;;;BA)",
+			// Use explicit hex rights because SDDL "WD" is WRITE_DAC (not
+			// FILE_WRITE_DATA=0x2) and "RA" is not a valid SDDL right.
+			sddl: "O:BAD:P(A;;0x2;;;BU)(A;;0x80;;;AU)(A;;FA;;;SY)(A;;FA;;;BA)",
 		},
 		{
-			name:    "null DACL",
-			sddl:    "O:BAD:",
+			name: "empty DACL denies everyone",
+			sddl: "O:BAD:",
+		},
+		{
+			name:    "missing DACL",
+			sddl:    "O:BA",
 			wantErr: true,
 		},
 		{
@@ -71,7 +77,7 @@ func TestCheckSecurityDescriptor(t *testing.T) {
 		},
 		{
 			name:    "other user WRITE_DAC",
-			sddl:    "O:" + userSID + "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + userSID + ")(A;;WDAC;;;" + otherSID + ")",
+			sddl:    "O:" + userSID + "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + userSID + ")(A;;WD;;;" + otherSID + ")",
 			wantErr: true,
 		},
 		{
@@ -107,6 +113,28 @@ func TestCheckSecurityDescriptor(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("null DACL", func(t *testing.T) {
+		t.Parallel()
+		sd, err := windows.NewSecurityDescriptor()
+		if err != nil {
+			t.Fatalf("NewSecurityDescriptor: %v", err)
+		}
+		owner, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+		if err != nil {
+			t.Fatalf("CreateWellKnownSid: %v", err)
+		}
+		defer runtime.KeepAlive(owner)
+		if err := sd.SetOwner(owner, false); err != nil {
+			t.Fatalf("SetOwner: %v", err)
+		}
+		if err := sd.SetDACL(nil, true, false); err != nil {
+			t.Fatalf("SetDACL: %v", err)
+		}
+		if err := checkSecurityDescriptor("test.key", sd); err == nil {
+			t.Fatal("checkSecurityDescriptor(null DACL) = nil, want error")
+		}
+	})
 
 	if err := checkSecurityDescriptor("test.key", nil); err == nil {
 		t.Fatal("checkSecurityDescriptor(nil) = nil, want error")
