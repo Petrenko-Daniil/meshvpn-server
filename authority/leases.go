@@ -37,6 +37,8 @@ const (
 
 const scopeAWGLease = "awg:lease"
 
+var errLeaseDepsAhead = errors.New("authority: lease deps are ahead of the clock")
+
 // LeaseReport says what one allocator round did.
 type LeaseReport struct {
 	Planned   int // actions in the plan
@@ -51,8 +53,45 @@ func (s *Server) notifyLeases() {
 	}
 }
 
+func (s *Server) stopLeaseWake() {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	if s.leaseWakeTimer != nil {
+		s.leaseWakeTimer.Stop()
+		s.leaseWakeTimer = nil
+		s.leaseWakeAt = 0
+	}
+}
+
+func (s *Server) rearmLeaseWakeLocked(earliest int64, hasEarliest bool, nowMs int64) {
+	if !hasEarliest {
+		if s.leaseWakeTimer != nil {
+			s.leaseWakeTimer.Stop()
+			s.leaseWakeTimer = nil
+			s.leaseWakeAt = 0
+		}
+		return
+	}
+	if s.leaseWakeTimer != nil && !s.leaseWakeFired.Load() && s.leaseWakeAt == earliest {
+		return
+	}
+	if s.leaseWakeTimer != nil {
+		s.leaseWakeTimer.Stop()
+	}
+	s.leaseWakeAt = earliest
+	s.leaseWakeFired.Store(false)
+	s.leaseWakeTimer = s.cfg.Clock.AfterFunc(earliest-nowMs, func() {
+		s.leaseWakeFired.Store(true)
+		s.notifyLeases()
+	})
+}
+
 func (s *Server) leaseLoop(ctx context.Context) {
+	defer s.stopLeaseWake()
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		tickCh := make(chan struct{}, 1)
 		timer := s.cfg.Clock.AfterFunc(s.cfg.LeaseInterval.Milliseconds(), func() {
 			select {
@@ -67,6 +106,9 @@ func (s *Server) leaseLoop(ctx context.Context) {
 		case <-s.leaseCh:
 			timer.Stop()
 		case <-tickCh:
+		}
+		if ctx.Err() != nil {
+			return
 		}
 		if _, err := s.AllocateLeasesOnce(ctx); err != nil {
 			s.log.Warn("awg lease allocation failed", "err", err)
@@ -84,6 +126,9 @@ func (s *Server) AllocateLeasesOnce(ctx context.Context) (LeaseReport, error) {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
 	var rep LeaseReport
+	if err := ctx.Err(); err != nil {
+		return rep, err
+	}
 	s.mu.Lock()
 	sec := s.secrets
 	s.mu.Unlock()
@@ -117,7 +162,9 @@ func (s *Server) AllocateLeasesOnce(ctx context.Context) (LeaseReport, error) {
 	rep.Planned = len(acts)
 
 	due := make([]compile.LeaseAction, 0, len(acts))
+	dueAt := make(map[string]int64)
 	pending := make(map[string]int64, len(s.leasePending))
+	maxDelayMs := max(s.cfg.LeaseRelocateMaxDelay.Milliseconds(), 0)
 	for _, a := range acts {
 		if a.Kind != compile.LeaseRelocate {
 			due = append(due, a)
@@ -127,30 +174,67 @@ func (s *Server) AllocateLeasesOnce(ctx context.Context) (LeaseReport, error) {
 		at, seen := s.leasePending[key]
 		if !seen {
 			at = nowMs + s.relocateDelayMs()
+		} else if at-nowMs > maxDelayMs {
+			// Clock stepped backwards: keep the wait bounded by LeaseRelocateMaxDelay.
+			at = nowMs + maxDelayMs
 		}
 		if nowMs >= at {
 			due = append(due, a)
+			dueAt[key] = at
 			continue
 		}
 		pending[key] = at
 		rep.Deferred++
-		s.cfg.Clock.AfterFunc(at-nowMs, s.notifyLeases)
 	}
-	s.leasePending = pending
 
-	for _, a := range due {
+	var submitErrs []error
+	for i, a := range due {
 		if err := ctx.Err(); err != nil {
-			return rep, err
+			for _, rem := range due[i:] {
+				if rem.Kind == compile.LeaseRelocate {
+					key := string(rem.ID)
+					pending[key] = dueAt[key]
+				}
+			}
+			submitErrs = append(submitErrs, err)
+			break
 		}
 		if err := s.submitLease(head, kid, a); err != nil {
-			return rep, err
+			if errors.Is(err, errLeaseDepsAhead) {
+				if a.Kind == compile.LeaseRelocate {
+					key := string(a.ID)
+					pending[key] = dueAt[key]
+				}
+				submitErrs = append(submitErrs, err)
+				continue
+			}
+			for _, rem := range due[i:] {
+				if rem.Kind == compile.LeaseRelocate {
+					key := string(rem.ID)
+					pending[key] = dueAt[key]
+				}
+			}
+			submitErrs = append(submitErrs, err)
+			break
 		}
 		rep.Submitted++
 	}
+
+	s.leasePending = pending
+	var earliest int64
+	hasEarliest := false
+	for _, at := range pending {
+		if at > nowMs && (!hasEarliest || at < earliest) {
+			earliest = at
+			hasEarliest = true
+		}
+	}
+	s.rearmLeaseWakeLocked(earliest, hasEarliest, nowMs)
+
 	if rep.Submitted > 0 {
 		s.log.Info("awg leases written", "submitted", rep.Submitted, "deferred", rep.Deferred)
 	}
-	return rep, nil
+	return rep, errors.Join(submitErrs...)
 }
 
 func (s *Server) relocateDelayMs() int64 {
@@ -194,7 +278,7 @@ func (s *Server) submitLease(head chain.Hash, kid chain.KeyID, a compile.LeaseAc
 	if ts.Uint64() <= a.MinHLC {
 		var deferred bool
 		if ts, deferred = s.hlcClock.Observe(hlc.FromUint64(a.MinHLC)); deferred {
-			return fmt.Errorf("authority: lease deps are ahead of the clock (hlc %d)", a.MinHLC)
+			return fmt.Errorf("%w (hlc %d)", errLeaseDepsAhead, a.MinHLC)
 		}
 	}
 	op := &oplog.Op{

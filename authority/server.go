@@ -147,9 +147,12 @@ type Server struct {
 	stopOnce          gosync.Once
 	cancelRun         context.CancelFunc
 
-	leaseMu      gosync.Mutex
-	leaseCh      chan struct{}
-	leasePending map[string]int64 // lease id -> clock ms a relocation is due
+	leaseMu        gosync.Mutex
+	leaseCh        chan struct{}
+	leasePending   map[string]int64 // lease id -> clock ms a relocation is due
+	leaseWakeTimer env.Timer
+	leaseWakeAt    int64
+	leaseWakeFired atomic.Bool
 }
 
 // NewServer constructs an authority Server. Call Start to bind listeners and
@@ -474,6 +477,7 @@ func (s *Server) Close() error {
 			}
 		}
 		s.wg.Wait()
+		s.stopLeaseWake()
 	})
 	return err
 }
