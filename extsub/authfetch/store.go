@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"meshvpn.local/server/internal/privfile"
 )
 
 const (
@@ -125,6 +127,11 @@ func writeAtomic0600(path string, data []byte) error {
 	}
 	if err := os.Rename(tmpName, path); err != nil {
 		return fmt.Errorf("authfetch: rename record: %w", err)
+	}
+	// Without a directory fsync a power loss can roll the record back to its
+	// previous version (usage would lose the traffic counted in the period).
+	if err := privfile.SyncDir(dir); err != nil {
+		return fmt.Errorf("authfetch: sync dir: %w", err)
 	}
 	cleanup = false
 	return nil

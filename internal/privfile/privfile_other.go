@@ -103,6 +103,10 @@ func WriteAtomic(path string, data []byte) error {
 	if err := os.Chmod(path, 0o600); err != nil {
 		return err
 	}
+	// The rename is durable only once the directory entry is synced.
+	if err := SyncDir(dir); err != nil {
+		return fmt.Errorf("sync dir %s: %w", dir, err)
+	}
 	cleanup = false
 	return nil
 }
