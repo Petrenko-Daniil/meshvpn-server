@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -73,6 +74,9 @@ func TestLoadKeysRejectsBrokenDirectories(t *testing.T) {
 	for _, tc := range corrupt {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			if tc.name == "box key world readable" && runtime.GOOS == "windows" {
+				t.Skip("POSIX mode bits; Windows access is checked through the DACL")
+			}
 			dir := newEdgeKeyDir(t)
 			path := filepath.Join(dir, tc.file)
 			if err := writeSecretFile(path, []byte(tc.content)); err != nil {
