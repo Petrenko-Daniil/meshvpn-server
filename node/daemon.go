@@ -545,12 +545,15 @@ func verifyAuthorityConn(cs tls.ConnectionState, peer config.AuthorityPeer) erro
 	if !ok || len(edPub) != ed25519.PublicKeySize {
 		return errors.New("node: authority cert is not Ed25519")
 	}
+	if peer.SignKey == "" && peer.NodeID == "" {
+		// Fail closed: an unpinned authority must never be accepted.
+		return errors.New("node: authority is not pinned (node_id or sign_key required)")
+	}
 	if peer.SignKey != "" {
 		want, err := hex.DecodeString(peer.SignKey)
 		if err != nil || !bytes.Equal(want, edPub) {
 			return errors.New("node: authority sign_key mismatch")
 		}
-		return nil
 	}
 	if peer.NodeID != "" {
 		nid, err := creds.NodeID(edPub)
@@ -560,10 +563,8 @@ func verifyAuthorityConn(cs tls.ConnectionState, peer config.AuthorityPeer) erro
 		if hex.EncodeToString(nid) != peer.NodeID {
 			return errors.New("node: authority node_id mismatch")
 		}
-		return nil
 	}
-	// Fail closed: an unpinned authority must never be accepted.
-	return errors.New("node: authority is not pinned (node_id or sign_key required)")
+	return nil
 }
 
 // Close zeroizes held node keys, stops the probe sink, and closes the engine.

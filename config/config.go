@@ -2,6 +2,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"meshvpn.local/core/chain"
+	"meshvpn.local/core/creds"
 	"meshvpn.local/core/node"
 )
 
@@ -600,14 +602,29 @@ func (p *AuthorityPeer) validate() error {
 	if p.NodeID == "" && p.SignKey == "" {
 		return errors.New("authority peer must pin node_id or sign_key")
 	}
+	var nodeID chain.Hash
 	if p.NodeID != "" {
-		if _, err := parseHash32(p.NodeID); err != nil {
+		var err error
+		nodeID, err = parseHash32(p.NodeID)
+		if err != nil {
 			return fmt.Errorf("node_id: %w", err)
 		}
 	}
+	var signKey chain.Hash
 	if p.SignKey != "" {
-		if _, err := parseHash32(p.SignKey); err != nil {
+		var err error
+		signKey, err = parseHash32(p.SignKey)
+		if err != nil {
 			return fmt.Errorf("sign_key: %w", err)
+		}
+	}
+	if p.NodeID != "" && p.SignKey != "" {
+		derived, err := creds.NodeID(signKey[:])
+		if err != nil {
+			return fmt.Errorf("sign_key: %w", err)
+		}
+		if !bytes.Equal(derived, nodeID[:]) {
+			return errors.New("authority peer node_id does not match sign_key")
 		}
 	}
 	u, err := url.Parse(p.URL)
