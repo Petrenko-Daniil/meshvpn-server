@@ -185,6 +185,9 @@ func (t *httpPeerTransport) verifyPeerServer(cs tls.ConnectionState) error {
 		}
 		var pk []byte
 		if cbor.Unmarshal(rawSK, &pk) == nil && bytes.Equal(pk, edPub) {
+			if ost.Revoked[ek] {
+				return errors.New("authority: peer authority is revoked")
+			}
 			if rawR, hasR := fields[oplog.NodeRoles]; hasR {
 				var roles []string
 				if cbor.Unmarshal(rawR, &roles) == nil {

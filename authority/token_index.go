@@ -66,7 +66,7 @@ func tokenDigest(key [32]byte, tok string) [32]byte {
 }
 
 func isGraceWindowActive(sec SecretsSnapshot, nowMs int64) bool {
-	if sec.SecretGen < 1 {
+	if sec.SecretGen < 1 || sec.GGraceSec == 0 {
 		return false
 	}
 	var nowSec uint64
@@ -227,9 +227,13 @@ func buildAuthoritySnapshot(key snapshotKey, indexKey [32]byte, ost *oplog.State
 }
 
 func userActive(fields map[uint64]cbor.RawMessage) bool {
-	var status uint64 = 1
-	if rawS, hasS := fields[oplog.UserStatus]; hasS {
-		_ = cbor.Unmarshal(rawS, &status)
+	rawS, hasS := fields[oplog.UserStatus]
+	if !hasS {
+		return true
+	}
+	var status uint64
+	if cbor.Unmarshal(rawS, &status) != nil {
+		return false
 	}
 	return status == 1
 }

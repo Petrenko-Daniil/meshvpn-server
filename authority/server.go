@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"maps"
 	"mime"
@@ -283,10 +284,21 @@ func (s *Server) UpdateSecrets(sec SecretsSnapshot) {
 	s.secrets = sec
 	s.secretsVer++
 	s.secretsVerAtomic.Store(s.secretsVer)
+	// Invalidate firstSeq so callers holding pre-rotation bundles receive a
+	// fresh BundleOK carrying the new generation's credentials/tokens.
+	s.firstSeq = make(map[string]uint64)
+	var ver uint64
+	if s.cfg.DataDir != "" {
+		s.firstSeqVer++
+		ver = s.firstSeqVer
+	}
 	s.mu.Unlock()
 	s.snapMu.Lock()
 	s.snap = nil
 	s.snapMu.Unlock()
+	if s.cfg.DataDir != "" {
+		s.persistFirstSeq(ver, map[string]uint64{})
+	}
 }
 
 // ExtsubSecret returns extsub_secret[g] from the authority's active secrets.
@@ -351,6 +363,7 @@ func (s *Server) newHTTPServer(handler http.Handler, tlsCfg *tls.Config) *http.S
 	}
 	return &http.Server{
 		Handler:           handler,
+		ErrorLog:          log.New(io.Discard, "", 0),
 		ReadHeaderTimeout: rht,
 		ReadTimeout:       rt,
 		WriteTimeout:      wt,
@@ -597,7 +610,11 @@ func (s *Server) authenticateBootstrapSubmitOp(r *http.Request, body []byte) (sy
 	if _, rev := cs.Revoked(kid); rev {
 		return sync.Caller{}, false
 	}
-	if _, active := cs.Key(kid); !active {
+	kd, active := cs.Key(kid)
+	if !active {
+		return sync.Caller{}, false
+	}
+	if kd.NotAfter != 0 && nowHLCFromMs(s.cfg.Clock.Now()) > kd.NotAfter {
 		return sync.Caller{}, false
 	}
 	return sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(kid[:])}, true
@@ -758,7 +775,9 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 		writeCBORError(w, &sync.Error{Code: sync.CodeUnsupportedMediaType, HTTPStatus: sync.HTTPStatusUnsupportedMediaType, Detail: "expected application/cbor"})
 		return
 	}
-	if (r.TLS == nil || len(r.TLS.PeerCertificates) == 0) && s.cfg.RateLimiter != nil {
+	// Pre-auth per-source-IP guard runs before authenticating client certs or
+	// bearer tokens so unknown-cert floods cannot trigger repeated state scans.
+	if s.cfg.RateLimiter != nil {
 		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetBundleChallengePreAuth, sync.CallerAnonymous, "bundle-ip:"+remoteHost(r.RemoteAddr)); !ok {
 			w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
 			writeCBORError(w, &sync.Error{Code: sync.CodeRateLimited, HTTPStatus: sync.HTTPStatusTooManyRequests, RetryAfter: retry})
@@ -1044,25 +1063,24 @@ func checkAudienceStatus(st *oplog.State, aud sync.Audience) error {
 		return sync.ErrNotFound
 	}
 	if aud.Kind == sync.AudienceDevice {
-		if raw, has := fields[oplog.DeviceUser]; has {
-			var uid []byte
-			if cbor.Unmarshal(raw, &uid) == nil {
-				uKey := oplog.EntityKey{Type: oplog.EntityUser, ID: string(uid)}
-				if st.Revoked[uKey] {
-					return sync.ErrForbidden
-				}
-				uf, uok := st.Entities[uKey]
-				if !uok {
-					return sync.ErrNotFound
-				}
-				var status uint64 = 1
-				if sRaw, hasS := uf[oplog.UserStatus]; hasS {
-					_ = cbor.Unmarshal(sRaw, &status)
-				}
-				if status != 1 {
-					return sync.ErrForbidden
-				}
-			}
+		raw, has := fields[oplog.DeviceUser]
+		if !has {
+			return sync.ErrForbidden
+		}
+		var uid []byte
+		if cbor.Unmarshal(raw, &uid) != nil || len(uid) != creds.UserIDSize {
+			return sync.ErrForbidden
+		}
+		uKey := oplog.EntityKey{Type: oplog.EntityUser, ID: string(uid)}
+		if st.Revoked[uKey] {
+			return sync.ErrForbidden
+		}
+		uf, uok := st.Entities[uKey]
+		if !uok {
+			return sync.ErrNotFound
+		}
+		if !userActive(uf) {
+			return sync.ErrForbidden
 		}
 	}
 	return nil
@@ -1108,47 +1126,40 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 	}
 
 	nowMs := s.cfg.Clock.Now()
-	snap, err := s.snapshot(nowMs)
-	if err != nil {
-		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
-		return
-	}
-
-	userID, devID, matched := snap.matchSubToken(token)
-	if !matched {
-		http.Error(w, "not found", http.StatusNotFound)
-		return
-	}
-
-	// Charge per-token rate limit only for active tokens so arbitrary probes
-	// cannot grow core/sync.RateLimiter.buckets without bound.
-	if s.cfg.RateLimiter != nil {
-		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetSubscription, sync.CallerAnonymous, "tok:"+hash32Hex([]byte(token))); !ok {
-			w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
-			http.Error(w, "rate limited", http.StatusTooManyRequests)
-			return
-		}
-	}
-
-	ost, err := s.cfg.Store.OplogState(hlc.New(nowMs, 0))
-	if err != nil {
-		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	var compiled *compile.State
-	if s.snapshotMatchesKey(snap.key, nowMs) {
-		compiled = snap.compiledState
-	} else {
+	var (
+		snap        *authoritySnapshot
+		userID      []byte
+		devID       []byte
+		ost         *oplog.State
+		compiled    *compile.State
+		rateCharged bool
+		verified    bool
+	)
+	for range maxSnapshotRetries {
+		var err error
 		snap, err = s.snapshot(nowMs)
 		if err != nil {
 			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 			return
 		}
+		var matched bool
 		userID, devID, matched = snap.matchSubToken(token)
 		if !matched {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
 		}
+
+		// Charge per-token rate limit only once for active tokens so arbitrary
+		// probes cannot grow core/sync.RateLimiter.buckets without bound.
+		if !rateCharged && s.cfg.RateLimiter != nil {
+			if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetSubscription, sync.CallerAnonymous, "tok:"+hash32Hex([]byte(token))); !ok {
+				w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
+				http.Error(w, "rate limited", http.StatusTooManyRequests)
+				return
+			}
+			rateCharged = true
+		}
+
 		ost, err = s.cfg.Store.OplogState(hlc.New(nowMs, 0))
 		if err != nil {
 			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
@@ -1156,7 +1167,13 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 		}
 		if s.snapshotMatchesKey(snap.key, nowMs) {
 			compiled = snap.compiledState
+			verified = true
+			break
 		}
+	}
+	if !verified {
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
 	}
 
 	body, ct, err := s.cfg.Compiler.CompileSubscription(r.Context(), SubscriptionRequest{
@@ -1289,7 +1306,10 @@ func (s *Server) authenticateRequestWithDevice(r *http.Request, allowBearer bool
 				if _, rev := cs.Revoked(kid); rev {
 					return sync.Caller{}, nil, sync.ErrForbidden
 				}
-				if _, active := cs.Key(kid); active {
+				if kd, active := cs.Key(kid); active {
+					if kd.NotAfter != 0 && nowHLCFromMs(s.cfg.Clock.Now()) > kd.NotAfter {
+						return sync.Caller{}, nil, sync.ErrForbidden
+					}
 					return sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(kid[:])}, nil, nil
 				}
 			}
@@ -1311,6 +1331,9 @@ func (s *Server) authenticateRequestWithDevice(r *http.Request, allowBearer bool
 				}
 				var pk []byte
 				if cbor.Unmarshal(rawSK, &pk) == nil && bytes.Equal(pk, edPub) {
+					if ost.Revoked[ek] {
+						return sync.Caller{}, nil, sync.ErrForbidden
+					}
 					role := sync.CallerNode
 					if rawRoles, hasR := fields[oplog.NodeRoles]; hasR {
 						var roles []string
