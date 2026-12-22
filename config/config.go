@@ -444,11 +444,15 @@ func (a *AuthorityConfig) validate() error {
 		return fmt.Errorf("config: authority.listen_addr: %w", err)
 	}
 	if a.PublicSubListenAddr != "" {
-		if _, _, err := validateHostPort(a.PublicSubListenAddr); err != nil {
+		subHost, _, err := validateHostPort(a.PublicSubListenAddr)
+		if err != nil {
 			return fmt.Errorf("config: authority.public_sub_listen_addr: %w", err)
 		}
 		if a.PublicSubListenAddr == a.ListenAddr {
 			return errors.New("config: authority.public_sub_listen_addr must differ from listen_addr")
+		}
+		if !isLoopbackHost(subHost) && (a.TLSCertPath == "" || a.TLSKeyPath == "") {
+			return fmt.Errorf("config: authority.public_sub_listen_addr %q requires tls_cert_path and tls_key_path on a non-loopback address", a.PublicSubListenAddr)
 		}
 	}
 	if (a.TLSCertPath != "") != (a.TLSKeyPath != "") {
@@ -699,6 +703,14 @@ func validateHostPort(hp string) (string, uint16, error) {
 		return "", 0, fmt.Errorf("invalid port %q", portStr)
 	}
 	return host, uint16(p), nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Unmap().IsLoopback()
 }
 
 func isLoopbackOrOverlay(host, overlayAddr string) bool {

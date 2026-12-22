@@ -726,3 +726,161 @@ func TestAuthorityTLSALPNAndSubscriptionFormatOrder(t *testing.T) {
 		t.Fatalf("POST /v1/sub past per-IP burst status = %d, want 429", resp2.StatusCode)
 	}
 }
+
+func TestAuthorityPublicSubNonLoopbackRequiresTLSAndUnmatchedPaths(t *testing.T) {
+	t.Parallel()
+	tn := newTestNet(t)
+	clk := newFixedClock(time.Now().UnixMilli())
+
+	// Non-loopback or half-configured TLS cert/key must fail to start.
+	for _, tc := range []struct {
+		name string
+		addr string
+		cert string
+		key  string
+	}{
+		{"wildcard_no_tls", "0.0.0.0:0", "", ""},
+		{"ipv6_wildcard_no_tls", "[::]:0", "", ""},
+		{"empty_host_no_tls", ":0", "", ""},
+		{"public_ip_no_tls", "192.0.2.10:8444", "", ""},
+		{"cert_without_key", "127.0.0.1:0", "/nonexistent/cert.pem", ""},
+		{"key_without_cert", "127.0.0.1:0", "", "/nonexistent/key.pem"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv, err := NewServer(ServerConfig{
+				NetworkID:           tn.netID,
+				AuthorityID:         tn.auth1ID,
+				SignKey:             tn.auth1Sign,
+				IssuerKey:           tn.issuer1,
+				ListenAddr:          "127.0.0.1:0",
+				PublicSubListenAddr: tc.addr,
+				PublicTLSCertPath:   tc.cert,
+				PublicTLSKeyPath:    tc.key,
+				Store:               sync.NewMemStore(),
+				Clock:               clk,
+				Rand:                realRand{},
+				Secrets:             tn.secrets,
+				LeaseInterval:       -1,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = srv.Start(context.Background())
+			if err == nil {
+				_ = srv.Close()
+				t.Fatalf("Start(%s) = nil, want error", tc.name)
+			}
+			if !strings.Contains(err.Error(), "tls_cert_path") || !strings.Contains(err.Error(), "tls_key_path") {
+				t.Fatalf("Start(%s) err = %q, want mention of tls_cert_path and tls_key_path", tc.name, err)
+			}
+		})
+	}
+
+	// Unmatched paths on the public subscription listener answer like a plain web
+	// server with no Go ServeMux redirect markup.
+	limits := sync.DefaultRateLimits()
+	limits.GetSubscription = sync.RateLimitRule{RatePerMin: 1, Burst: 10}
+	tn2, srv, _ := newHardeningServer(t, nil, nil, sync.NewRateLimiter(clk, limits))
+	authPub := tn2.auth1Sign.Public()
+	pubClient := mTLSClient(t, crypto.PrivateKey{}, ed25519.PublicKey(authPub[:]))
+	pubClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	pubBase := "https://" + srv.pubLn.Addr().String()
+
+	// Reference response from an unknown subscription token.
+	bogusTok := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x07}, 24))
+	refResp, err := pubClient.Get(pubBase + sync.PathGetSubscription + "/" + bogusTok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refBody, _ := io.ReadAll(refResp.Body)
+	_ = refResp.Body.Close()
+
+	for _, p := range []string{"/", "/v1/health", "/v1/bundle", "/v1/sub/../health", "/robots.txt"} {
+		resp, err := pubClient.Get(pubBase + p)
+		if err != nil {
+			t.Fatalf("GET %s: %v", p, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != refResp.StatusCode || !bytes.Equal(body, refBody) {
+			t.Errorf("GET %s = (%d, %q), want (%d, %q)", p, resp.StatusCode, body, refResp.StatusCode, refBody)
+		}
+		if got := resp.Header.Get("Content-Type"); got != refResp.Header.Get("Content-Type") {
+			t.Errorf("GET %s Content-Type = %q, want %q", p, got, refResp.Header.Get("Content-Type"))
+		}
+		if strings.Contains(string(body), "<a ") {
+			t.Errorf("GET %s body contains HTML link markup: %q", p, body)
+		}
+
+		hReq, _ := http.NewRequest(http.MethodHead, pubBase+p, nil)
+		hResp, err := pubClient.Do(hReq)
+		if err != nil {
+			t.Fatalf("HEAD %s: %v", p, err)
+		}
+		hBody, _ := io.ReadAll(hResp.Body)
+		_ = hResp.Body.Close()
+		if hResp.StatusCode != http.StatusNotFound || len(hBody) != 0 {
+			t.Errorf("HEAD %s = (%d, %q), want (404, \"\")", p, hResp.StatusCode, hBody)
+		}
+
+		for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+			mReq, _ := http.NewRequest(method, pubBase+p, nil)
+			mResp, err := pubClient.Do(mReq)
+			if err != nil {
+				t.Fatalf("%s %s: %v", method, p, err)
+			}
+			_ = mResp.Body.Close()
+			if mResp.StatusCode != http.StatusMethodNotAllowed || mResp.Header.Get("Allow") != "GET, HEAD" {
+				t.Errorf("%s %s = (%d, Allow=%q), want (405, \"GET, HEAD\")", method, p, mResp.StatusCode, mResp.Header.Get("Allow"))
+			}
+		}
+	}
+
+	// Empty-store and wrong-length tokens must match an unknown token identically
+	// (status, headers, body, and per-IP rate limiting).
+	empLimits := sync.DefaultRateLimits()
+	empLimits.GetSubscription = sync.RateLimitRule{RatePerMin: 1, Burst: 2}
+	emptySrv, err := NewServer(ServerConfig{
+		NetworkID:     tn.netID,
+		AuthorityID:   tn.auth1ID,
+		SignKey:       tn.auth1Sign,
+		IssuerKey:     tn.issuer1,
+		ListenAddr:    "127.0.0.1:0",
+		Store:         sync.NewMemStore(),
+		Clock:         clk,
+		Rand:          realRand{},
+		RateLimiter:   sync.NewRateLimiter(clk, empLimits),
+		Secrets:       tn.secrets,
+		LeaseInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := emptySrv.publicSubHandler()
+	rec := func(tok string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "https://127.0.0.1"+sync.PathGetSubscription+"/"+tok, nil)
+		r.RemoteAddr = "198.51.100.9:12345"
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	wShort := rec("short")
+	wFull := rec(bogusTok)
+	if wShort.Code != refResp.StatusCode || wFull.Code != refResp.StatusCode {
+		t.Fatalf("empty store codes: short=%d full=%d, want %d", wShort.Code, wFull.Code, refResp.StatusCode)
+	}
+	if !bytes.Equal(wShort.Body.Bytes(), refBody) || !bytes.Equal(wFull.Body.Bytes(), refBody) {
+		t.Fatalf("empty store bodies: short=%q full=%q, want %q", wShort.Body.String(), wFull.Body.String(), refBody)
+	}
+	if wShort.Header().Get("Content-Type") != wFull.Header().Get("Content-Type") {
+		t.Fatalf("empty store Content-Type mismatch: %q vs %q", wShort.Header().Get("Content-Type"), wFull.Header().Get("Content-Type"))
+	}
+	// Third request from the same IP hits the shared per-IP rate limit.
+	wLimited := rec(bogusTok)
+	if wLimited.Code != http.StatusTooManyRequests {
+		t.Fatalf("empty store 3rd request status = %d, want 429", wLimited.Code)
+	}
+}

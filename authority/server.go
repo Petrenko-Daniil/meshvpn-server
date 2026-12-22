@@ -21,6 +21,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -446,7 +447,48 @@ func (s *Server) Start(ctx context.Context) error {
 	return nil
 }
 
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
+func (s *Server) publicSubHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		isSubPath := p == sync.PathGetSubscription
+		if !isSubPath && strings.HasPrefix(p, sync.PathGetSubscription+"/") {
+			rest := p[len(sync.PathGetSubscription)+1:]
+			isSubPath = !strings.Contains(rest, "/") && rest != "." && rest != ".."
+		}
+		if isSubPath {
+			s.handleGetSubscription(w, r)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusNotFound)
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, "not found\n")
+		}
+	})
+}
+
 func (s *Server) startPublicSubListener(leafReloader *ed25519CertReloader) error {
+	if (s.cfg.PublicTLSCertPath != "") != (s.cfg.PublicTLSKeyPath != "") {
+		return errors.New("authority: public_sub_listen_addr requires both tls_cert_path and tls_key_path or neither")
+	}
 	var pubTLSCfg *tls.Config
 	if s.cfg.PublicTLSCertPath != "" && s.cfg.PublicTLSKeyPath != "" {
 		reloader, err := newFileCertReloader(s.cfg.PublicTLSCertPath, s.cfg.PublicTLSKeyPath, s.cfg.Clock, s.log, defaultTLSCertCheckInterval)
@@ -459,6 +501,9 @@ func (s *Server) startPublicSubListener(leafReloader *ed25519CertReloader) error
 			GetCertificate: reloader.GetCertificate,
 		}
 	} else {
+		if !isLoopbackListenAddr(s.cfg.PublicSubListenAddr) {
+			return fmt.Errorf("authority: public_sub_listen_addr %q requires tls_cert_path and tls_key_path on a non-loopback address", s.cfg.PublicSubListenAddr)
+		}
 		pubTLSCfg = &tls.Config{
 			MinVersion:     tls.VersionTLS13,
 			NextProtos:     []string{"h2", "http/1.1"},
@@ -469,13 +514,10 @@ func (s *Server) startPublicSubListener(leafReloader *ed25519CertReloader) error
 	if err != nil {
 		return fmt.Errorf("authority: listen public sub %s: %w", s.cfg.PublicSubListenAddr, err)
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc(sync.PathGetSubscription, s.handleGetSubscription)
-	mux.HandleFunc(sync.PathGetSubscription+"/", s.handleGetSubscription)
 
 	s.mu.Lock()
 	s.pubLn = ln
-	s.pubSrv = s.newHTTPServer(mux, pubTLSCfg)
+	s.pubSrv = s.newHTTPServer(s.publicSubHandler(), pubTLSCfg)
 	s.mu.Unlock()
 
 	s.wg.Add(1)
@@ -1190,6 +1232,11 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 		var err error
 		snap, err = s.snapshot(nowMs)
 		if err != nil {
+			// Answer an unbootstrapped store the same as an unknown token.
+			if _, hasHead := s.cfg.Store.ChainHead(); !hasHead {
+				s.rejectSubscription(w, r, http.StatusNotFound, "not found")
+				return
+			}
 			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 			return
 		}

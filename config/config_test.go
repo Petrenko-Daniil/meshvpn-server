@@ -63,6 +63,52 @@ func TestParseValidDualConfig(t *testing.T) {
 	}
 }
 
+func TestPublicSubListenAddrTLSRequirement(t *testing.T) {
+	t.Parallel()
+	valid := []struct {
+		name string
+		json string
+	}{
+		{
+			name: "loopback_v4_no_tls",
+			json: `{"roles": ["authority"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "authority": {"listen_addr": "127.0.0.1:8443", "public_sub_listen_addr": "127.0.0.1:8444"}}`,
+		},
+		{
+			name: "loopback_v6_no_tls",
+			json: `{"roles": ["authority"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "authority": {"listen_addr": "127.0.0.1:8443", "public_sub_listen_addr": "[::1]:8444"}}`,
+		},
+		{
+			name: "loopback_mapped_v4_no_tls",
+			json: `{"roles": ["authority"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "authority": {"listen_addr": "127.0.0.1:8443", "public_sub_listen_addr": "[::ffff:127.0.0.1]:8444"}}`,
+		},
+		{
+			name: "localhost_no_tls",
+			json: `{"roles": ["authority"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "authority": {"listen_addr": "127.0.0.1:8443", "public_sub_listen_addr": "localhost:8444"}}`,
+		},
+		{
+			name: "non_loopback_with_tls",
+			json: `{"roles": ["authority"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "authority": {"listen_addr": "127.0.0.1:8443", "public_sub_listen_addr": "192.0.2.10:8444", "tls_cert_path": "/etc/meshd/fullchain.pem", "tls_key_path": "/etc/meshd/privkey.pem"}}`,
+		},
+	}
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := Parse([]byte(tc.json)); err != nil {
+				t.Fatalf("Parse valid config %s: %v", tc.name, err)
+			}
+		})
+	}
+
+	raw := `{"roles": ["authority"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "authority": {"listen_addr": "127.0.0.1:8443", "public_sub_listen_addr": "192.0.2.10:8444"}}`
+	_, err := Parse([]byte(raw))
+	if err == nil {
+		t.Fatal("expected error for non-loopback public_sub_listen_addr without TLS cert/key")
+	}
+	if !strings.Contains(err.Error(), "tls_cert_path") || !strings.Contains(err.Error(), "tls_key_path") {
+		t.Fatalf("error %q should mention tls_cert_path and tls_key_path", err)
+	}
+}
+
 func TestConfigValidationRejectsInvalid(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -116,6 +162,22 @@ func TestConfigValidationRejectsInvalid(t *testing.T) {
 		{
 			name: "entry authority with public_sub_listen_addr",
 			json: `{"roles": ["authority", "node"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "authority": {"listen_addr": "127.0.0.1:8443", "public_sub_listen_addr": "192.0.2.10:8444"}, "node": {"is_entry": true, "authorities": [{"node_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "url": "https://127.0.0.1:8443"}]}}`,
+		},
+		{
+			name: "non-loopback public_sub_listen_addr without tls cert",
+			json: `{"roles": ["authority"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "authority": {"listen_addr": "127.0.0.1:8443", "public_sub_listen_addr": "192.0.2.10:8444"}}`,
+		},
+		{
+			name: "wildcard public_sub_listen_addr without tls cert",
+			json: `{"roles": ["authority"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "authority": {"listen_addr": "127.0.0.1:8443", "public_sub_listen_addr": "0.0.0.0:8444"}}`,
+		},
+		{
+			name: "empty-host public_sub_listen_addr without tls cert",
+			json: `{"roles": ["authority"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "authority": {"listen_addr": "127.0.0.1:8443", "public_sub_listen_addr": ":8444"}}`,
+		},
+		{
+			name: "ipv6 wildcard public_sub_listen_addr without tls cert",
+			json: `{"roles": ["authority"], "network_id": "` + testNetID + `", "key_dir": "/tmp/k", "authority": {"listen_addr": "127.0.0.1:8443", "public_sub_listen_addr": "[::]:8444"}}`,
 		},
 		{
 			name: "node non-https authority url",
