@@ -554,7 +554,7 @@ func resolveSubDeviceID(st *compile.State, userID []byte) ([]byte, error) {
 		}
 	}
 	if len(cands) == 0 {
-		return nil, errors.New("authority: user has no active devices for subscription")
+		return nil, ErrNoActiveDevices
 	}
 	slices.SortFunc(cands, func(a, b cand) int {
 		return cmp.Or(cmp.Compare(a.slot, b.slot), bytes.Compare(a.id, b.id))

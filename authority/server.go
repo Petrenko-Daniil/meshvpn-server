@@ -1203,6 +1203,10 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unknown format", http.StatusBadRequest)
 			return
 		}
+		if errors.Is(err, ErrNoActiveDevices) {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
 		http.Error(w, "subscription unavailable", http.StatusServiceUnavailable)
 		return
 	}

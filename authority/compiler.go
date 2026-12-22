@@ -98,6 +98,10 @@ type Compiler interface {
 // ErrBadFormat indicates an unsupported subscription format query parameter.
 var ErrBadFormat = errors.New("authority: unsupported subscription format")
 
+// ErrNoActiveDevices indicates a user-scoped subscription matched an active
+// user who currently has no active devices.
+var ErrNoActiveDevices = errors.New("authority: user has no active devices for subscription")
+
 // DefaultBundleTTL is the default freshness window for issued bundles.
 const DefaultBundleTTL = 24 * time.Hour
 
