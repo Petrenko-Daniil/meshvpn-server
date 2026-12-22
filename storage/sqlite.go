@@ -38,7 +38,7 @@ func Open(path string) (*SQLite, error) {
 	}
 	// Create the file with the right mode before SQLite touches it; the
 	// -wal and -shm side files inherit the database file's mode.
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600) //nolint:gosec // G304: caller-configured database path
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +125,7 @@ func (s *SQLite) Keys(prefix string) []string {
 	if err != nil {
 		return nil
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []string
 	for rows.Next() {
 		var k string
@@ -151,7 +151,7 @@ func (s *SQLite) Apply(b *env.Batch) error {
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	// BEGIN IMMEDIATE takes the write lock up front, so the batch never
 	// fails halfway because another writer got in first.

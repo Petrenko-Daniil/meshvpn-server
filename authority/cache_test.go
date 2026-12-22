@@ -42,9 +42,9 @@ func newFixedClock(ms int64) *fixedClock {
 	return c
 }
 
-func (c *fixedClock) Now() int64                    { return c.ms.Load() }
-func (c *fixedClock) Set(ms int64)                  { c.ms.Store(ms) }
-func (c *fixedClock) Advance(d time.Duration)       { c.ms.Add(d.Milliseconds()) }
+func (c *fixedClock) Now() int64                        { return c.ms.Load() }
+func (c *fixedClock) Set(ms int64)                      { c.ms.Store(ms) }
+func (c *fixedClock) Advance(d time.Duration)           { c.ms.Add(d.Milliseconds()) }
 func (c *fixedClock) AfterFunc(int64, func()) env.Timer { return nil }
 
 type countingStore struct {
@@ -751,14 +751,14 @@ func TestSnapshotFailsClosedOnConcurrentMutations(t *testing.T) {
 	ms := loadStore(t, tn, true)
 	b := newOpBuilder(tn, 5, lastOpHash(t, tn))
 
-	var calls atomic.Int32
+	var calls atomic.Uint32
 	hs := &hookedStore{
 		Store: ms,
 		onOplogState: func() {
 			n := calls.Add(1)
 			uid := make([]byte, creds.UserIDSize)
 			uid[0] = 0x99
-			binary.BigEndian.PutUint32(uid[12:], uint32(n))
+			binary.BigEndian.PutUint32(uid[12:], n)
 			b.ingest(t, ms, oplog.EntityUser, uid, oplog.ActionPut, clk.Now()+int64(n), map[uint64]any{
 				oplog.UserStatus:  uint64(1),
 				oplog.UserCredGen: uint64(0),
@@ -808,7 +808,9 @@ func TestSnapshotRechecksKeyOnCacheHitAndRotation(t *testing.T) {
 		rot.SecretGen = base.SecretGen + 1
 		rot.SubSecret = newSub
 		rot.PrevSubSecret = nil
-		rot.GRotatedAtUnix = uint64(baseMs / 1000)
+		if baseMs > 0 {
+			rot.GRotatedAtUnix = uint64(baseMs / 1000)
+		}
 		rot.GGraceSec = 0
 		return rot, newSub
 	}

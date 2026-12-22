@@ -31,7 +31,7 @@ func TestImportLegacyDirStorageOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	if err := importLegacyDirStorage(dir, st); err != nil {
 		t.Fatalf("import: %v", err)
 	}
@@ -62,7 +62,7 @@ func TestImportLegacyDirStorageMissingDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	if err := importLegacyDirStorage(filepath.Join(dir, "absent"), st); err != nil {
 		t.Fatalf("missing legacy dir: %v", err)
 	}

@@ -1345,7 +1345,7 @@ func compileConfigDigest(c Compiler) string {
 
 func loadFirstSeqFile(path string, netID chain.Hash, cfgDigest string, log *slog.Logger) map[string]uint64 {
 	empty := make(map[string]uint64)
-	f, err := os.Open(path)
+	f, err := os.Open(path) //nolint:gosec // G304: authority-configured DataDir path
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			log.Warn("authority: open first_seq file failed", "path", path, "err", err)
@@ -1445,7 +1445,7 @@ func writeFileAtomic0600(path string, data []byte) error {
 		return err
 	}
 	cleanup = false
-	d, err := os.Open(dir)
+	d, err := os.Open(dir) //nolint:gosec // G304: authority-configured DataDir path
 	if err != nil {
 		return err
 	}

@@ -73,7 +73,7 @@ func writeTestCertPair(t *testing.T, certPath, keyPath string, serial int64, now
 	}
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
-	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
@@ -155,7 +155,7 @@ func TestFileCertReloaderHotReloadAndCorruptFallback(t *testing.T) {
 
 	// Corrupt cert file: keeps serving pair 2 and logs a warning.
 	logBuf.Reset()
-	if err := os.WriteFile(certPath, []byte("not-a-pem-cert"), 0o644); err != nil {
+	if err := os.WriteFile(certPath, []byte("not-a-pem-cert"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	bump := base.Add(10 * time.Second)
@@ -171,7 +171,7 @@ func TestFileCertReloaderHotReloadAndCorruptFallback(t *testing.T) {
 
 	// Mismatched cert/key pair: keeps serving pair 2 and logs a warning.
 	logBuf.Reset()
-	if err := os.WriteFile(certPath, cert1PEM, 0o644); err != nil {
+	if err := os.WriteFile(certPath, cert1PEM, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(keyPath, key2PEM, 0o600); err != nil {
@@ -323,7 +323,7 @@ func TestServerTLSRotatesWithoutRestart(t *testing.T) {
 	}
 
 	// Corrupt disk cert: public sub keeps serving serial 20.
-	if err := os.WriteFile(certPath, []byte("corrupt"), 0o644); err != nil {
+	if err := os.WriteFile(certPath, []byte("corrupt"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	bump := base.Add(60 * time.Second)

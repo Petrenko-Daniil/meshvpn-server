@@ -190,7 +190,7 @@ func TestCompileNodeBundleNoUserIdentityLeak(t *testing.T) {
 			Seq:          seq,
 			PrevByAuthor: prev,
 			TrustHead:    head[:],
-			Time:         hlc.New(nowMs+int64(seq), 0).Uint64(),
+			Time:         hlc.New(nowMs+int64(seq), 0).Uint64(), //nolint:gosec // G115: small test seq
 			Deps:         deps,
 			Body: oplog.OpBody{
 				Entity: oplog.EntityRef{Type: typ, ID: id},

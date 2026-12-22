@@ -40,7 +40,7 @@ func importLegacyDirStorage(dir string, st *storage.SQLite) error {
 		if err != nil {
 			continue
 		}
-		val, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		val, err := os.ReadFile(filepath.Join(dir, e.Name())) //nolint:gosec // G304: e.Name() is a hex-decoded entry from ReadDir(dir)
 		if err != nil {
 			return err
 		}

@@ -1275,7 +1275,7 @@ func TestNodePersistsStateAndStartsOffline(t *testing.T) {
 	}
 
 	// State file must not store decrypted K_N keys separately.
-	rawState, err := os.ReadFile(stateFile)
+	rawState, err := os.ReadFile(stateFile) //nolint:gosec // G304: test file inside t.TempDir()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1362,6 +1362,7 @@ func TestNodeAntiRollbackAcrossRestart(t *testing.T) {
 	defer func() { _ = ln.Close() }()
 
 	srv := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			reqBody, err := io.ReadAll(r.Body)
 			if err != nil {
@@ -1397,7 +1398,7 @@ func TestNodeAntiRollbackAcrossRestart(t *testing.T) {
 				},
 			}
 			defer fwdClient.CloseIdleConnections()
-			resp, err := fwdClient.Post("https://"+f.authSrv.Addr()+r.URL.Path, "application/cbor", bytes.NewReader(reqBody))
+			resp, err := fwdClient.Post("https://"+f.authSrv.Addr()+r.URL.Path, "application/cbor", bytes.NewReader(reqBody)) //nolint:gosec // G704: loopback test proxy forwards only to test authority
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadGateway)
 				return
@@ -1449,7 +1450,7 @@ func TestNodeAntiRollbackAcrossRestart(t *testing.T) {
 
 	// Confirm persisted Seq is 2.
 	readSeq := func() uint64 {
-		raw, err := os.ReadFile(stateFile)
+		raw, err := os.ReadFile(stateFile) //nolint:gosec // G304: test file inside t.TempDir()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1522,7 +1523,7 @@ func TestNodeCorruptOrMissingStateStartsAndSyncs(t *testing.T) {
 		t.Fatalf("seed SyncOnce: %v", err)
 	}
 	_ = seedND.Close()
-	validState, err := os.ReadFile(filepath.Join(seedDir, "state.json"))
+	validState, err := os.ReadFile(filepath.Join(seedDir, "state.json")) //nolint:gosec // G304: test file inside t.TempDir()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1640,6 +1641,7 @@ func TestNodeAntiRollbackSurvivesCorruptState(t *testing.T) {
 	defer func() { _ = ln.Close() }()
 
 	srv := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			reqBody, err := io.ReadAll(r.Body)
 			if err != nil {
@@ -1674,7 +1676,7 @@ func TestNodeAntiRollbackSurvivesCorruptState(t *testing.T) {
 				},
 			}
 			defer fwdClient.CloseIdleConnections()
-			resp, err := fwdClient.Post("https://"+f.authSrv.Addr()+r.URL.Path, "application/cbor", bytes.NewReader(reqBody))
+			resp, err := fwdClient.Post("https://"+f.authSrv.Addr()+r.URL.Path, "application/cbor", bytes.NewReader(reqBody)) //nolint:gosec // G704: loopback test proxy forwards only to test authority
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadGateway)
 				return
@@ -1700,7 +1702,7 @@ func TestNodeAntiRollbackSurvivesCorruptState(t *testing.T) {
 	if err := nd1.SyncOnce(context.Background()); err != nil {
 		t.Fatalf("SyncOnce(1): %v", err)
 	}
-	seq1State, err := os.ReadFile(stateFile)
+	seq1State, err := os.ReadFile(stateFile) //nolint:gosec // G304: test file inside t.TempDir()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1725,11 +1727,11 @@ func TestNodeAntiRollbackSurvivesCorruptState(t *testing.T) {
 	}
 	_ = nd1.Close()
 
-	seq2State, err := os.ReadFile(stateFile)
+	seq2State, err := os.ReadFile(stateFile) //nolint:gosec // G304: test file inside t.TempDir()
 	if err != nil {
 		t.Fatal(err)
 	}
-	seq2AR, err := os.ReadFile(arFile)
+	seq2AR, err := os.ReadFile(arFile) //nolint:gosec // G304: test file inside t.TempDir()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1741,7 +1743,7 @@ func TestNodeAntiRollbackSurvivesCorruptState(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte("{corrupt"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, "anti_rollback.json"), seq2AR, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "anti_rollback.json"), seq2AR, 0o600); err != nil { //nolint:gosec // G703: fixed filename in t.TempDir()
 			t.Fatal(err)
 		}
 
@@ -1793,7 +1795,7 @@ func TestNodeAntiRollbackSurvivesCorruptState(t *testing.T) {
 		if got := engOK.count(); got != 1 {
 			t.Fatalf("expected recovery apply, got %d", got)
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+		raw, err := os.ReadFile(filepath.Join(dir, "state.json")) //nolint:gosec // G304: test file inside t.TempDir()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1809,10 +1811,10 @@ func TestNodeAntiRollbackSurvivesCorruptState(t *testing.T) {
 	// refuses to apply Seq=1 and keeps Seq=2 floor.
 	t.Run("stale_state_behind_anti_rollback_rejected", func(t *testing.T) {
 		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, "state.json"), seq1State, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "state.json"), seq1State, 0o600); err != nil { //nolint:gosec // G703: fixed filename in t.TempDir()
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, "anti_rollback.json"), seq2AR, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "anti_rollback.json"), seq2AR, 0o600); err != nil { //nolint:gosec // G703: fixed filename in t.TempDir()
 			t.Fatal(err)
 		}
 
@@ -1853,7 +1855,7 @@ func TestNodeAntiRollbackSurvivesCorruptState(t *testing.T) {
 	// from verified state.json and rebuilds anti_rollback.json.
 	t.Run("corrupt_anti_rollback_heals_from_verified_state", func(t *testing.T) {
 		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, "state.json"), seq2State, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "state.json"), seq2State, 0o600); err != nil { //nolint:gosec // G703: fixed filename in t.TempDir()
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(dir, "anti_rollback.json"), []byte("{corrupt"), 0o600); err != nil {
@@ -1879,7 +1881,7 @@ func TestNodeAntiRollbackSurvivesCorruptState(t *testing.T) {
 		if !strings.Contains(logBuf.String(), "rebuilt corrupt anti-rollback metadata") {
 			t.Fatalf("expected rebuild warning, got: %s", logBuf.String())
 		}
-		healedRaw, err := os.ReadFile(filepath.Join(dir, "anti_rollback.json"))
+		healedRaw, err := os.ReadFile(filepath.Join(dir, "anti_rollback.json")) //nolint:gosec // G304: test file inside t.TempDir()
 		if err != nil {
 			t.Fatalf("read healed anti_rollback.json: %v", err)
 		}

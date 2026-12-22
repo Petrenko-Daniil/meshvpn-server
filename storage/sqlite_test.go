@@ -133,7 +133,7 @@ func TestReopenKeepsDataAndModes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
-	defer r.Close()
+	defer func() { _ = r.Close() }()
 	if got := r.Keys("aum/"); !reflect.DeepEqual(got, []string{"aum/1", "aum/2"}) {
 		t.Fatalf("Keys after reopen = %q", got)
 	}
@@ -177,7 +177,7 @@ func TestOpenStorageStoreIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Close()
+	defer func() { _ = r.Close() }()
 	if _, err := sync.OpenStorageStore(r); err != nil {
 		t.Fatalf("OpenStorageStore after reopen: %v", err)
 	}

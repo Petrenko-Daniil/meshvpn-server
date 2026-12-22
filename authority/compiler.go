@@ -60,13 +60,13 @@ func (s SecretsSnapshot) LookupExtsubSecret(g uint64) ([]byte, error) {
 
 // BundleRequest carries the verified chain/oplog inputs passed to Compiler.CompileBundle.
 type BundleRequest struct {
-	NetworkID  chain.Hash
-	Audience   bundle.Audience
-	Seq        uint64
-	NowHLC     uint64
-	NotAfter   uint64
-	Chain      [][]byte
-	ChainHead  chain.Hash
+	NetworkID     chain.Hash
+	Audience      bundle.Audience
+	Seq           uint64
+	NowHLC        uint64
+	NotAfter      uint64
+	Chain         [][]byte
+	ChainHead     chain.Hash
 	ChainState    *chain.State
 	OplogState    *oplog.State
 	CompiledState *compile.State

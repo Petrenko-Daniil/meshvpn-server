@@ -169,7 +169,7 @@ func (d *Daemon) restoreState(ctx context.Context) error {
 
 	failState := func(stateErr error) error {
 		if arErr != nil {
-			return fmt.Errorf("%w: %s: %v (state.json is also unusable: %v; remove the corrupt files or restore state to resync)", errAntiRollbackCorrupt, arPath, arErr, stateErr)
+			return fmt.Errorf("%w: %s: %w (state.json is also unusable: %w; remove the corrupt files or restore state to resync)", errAntiRollbackCorrupt, arPath, arErr, stateErr)
 		}
 		return stateErr
 	}
@@ -178,7 +178,7 @@ func (d *Daemon) restoreState(ctx context.Context) error {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if arErr != nil {
-				return fmt.Errorf("%w: %s: %v (state.json is also missing; remove the corrupt file or restore state to resync)", errAntiRollbackCorrupt, arPath, arErr)
+				return fmt.Errorf("%w: %s: %w (state.json is also missing; remove the corrupt file or restore state to resync)", errAntiRollbackCorrupt, arPath, arErr)
 			}
 			if arLocal != nil {
 				return fmt.Errorf("node: state.json missing; retained anti-rollback seq %d for safe resync", arLocal.Seq)
@@ -333,7 +333,7 @@ func checkAgainstAntiRollback(ver *bundle.Verified, ar *bundle.Local) error {
 }
 
 func readAntiRollback(path string) (*bundle.Local, error) {
-	f, err := os.Open(path)
+	f, err := os.Open(path) //nolint:gosec // G304: daemon-configured state directory path
 	if err != nil {
 		return nil, err
 	}
@@ -379,7 +379,7 @@ func readAntiRollback(path string) (*bundle.Local, error) {
 }
 
 func readPersistedState(path string) (*persistedState, error) {
-	f, err := os.Open(path)
+	f, err := os.Open(path) //nolint:gosec // G304: daemon-configured state directory path
 	if err != nil {
 		return nil, err
 	}
@@ -438,7 +438,7 @@ func writeAtomic0600(path string, data []byte) error {
 }
 
 func syncDir(dir string) error {
-	f, err := os.Open(dir)
+	f, err := os.Open(dir) //nolint:gosec // G304: daemon-configured state directory path
 	if err != nil {
 		return err
 	}
