@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -18,14 +19,18 @@ import (
 
 // Backup archive layout (tar, written with mode 0600):
 //
-//	state.db      consistent SQLite snapshot of the authority state
-//	keys/<name>   every regular file of key_dir (secret and public)
+//	state.db                 consistent SQLite snapshot of the authority state
+//	keys/<name>              every regular file of key_dir (secret and public)
+//	authority-secrets.json   authority.secrets_file, when one is configured
 //
 // The archive contains private keys. It is never printed; the command only
-// reports entry names and counts.
+// reports entry names and counts. Anything the daemon needs that cannot be
+// archived (inline authority.secrets lives in the config file, symlinks and
+// subdirectories in key_dir) makes backup fail instead of being skipped.
 const (
-	backupStateEntry = "state.db"
-	backupKeyPrefix  = "keys/"
+	backupStateEntry   = "state.db"
+	backupKeyPrefix    = "keys/"
+	backupSecretsEntry = "authority-secrets.json"
 )
 
 // authorityDBPath returns where the authority state lives for cfg, the same
@@ -37,6 +42,15 @@ func authorityDBPath(cfg *config.Config) (string, error) {
 	return filepath.Join(cfg.DataDir, "authority", "state.db"), nil
 }
 
+// authoritySecretsFile returns authority.secrets_file of cfg, or "" if none is
+// configured.
+func authoritySecretsFile(cfg *config.Config) string {
+	if cfg.Authority == nil {
+		return ""
+	}
+	return cfg.Authority.SecretsFile
+}
+
 func loadBackupConfig(cfgPath string) (*config.Config, error) {
 	if strings.TrimSpace(cfgPath) == "" {
 		return nil, errors.New("need --config FILE")
@@ -44,10 +58,10 @@ func loadBackupConfig(cfgPath string) (*config.Config, error) {
 	return config.Load(cfgPath)
 }
 
-// cmdBackup writes a consistent snapshot of the authority storage and key
-// directory to a new archive file restricted to the owner (mode 0600 on Unix,
-// protected owner/SYSTEM/Administrators DACL on Windows). An existing file is
-// never overwritten.
+// cmdBackup writes a consistent snapshot of the authority storage, the key
+// directory and the authority secrets file to a new archive file restricted to
+// the owner (mode 0600 on Unix, protected owner/SYSTEM/Administrators DACL on
+// Windows). An existing file is never overwritten.
 func cmdBackup(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -73,6 +87,20 @@ func cmdBackup(args []string, stdout, stderr io.Writer) error {
 	if cfg.KeyDir == "" {
 		return errors.New("config has no key_dir")
 	}
+	if cfg.Authority != nil && cfg.Authority.Secrets != nil {
+		return errors.New("authority.secrets is inline in the config file, which is not archived; " +
+			"move the secrets to an authority.secrets_file (see docs/PILOT.md section 9) and retry")
+	}
+	secretsPath := authoritySecretsFile(cfg)
+	if secretsPath != "" {
+		fi, err := os.Lstat(secretsPath)
+		if err != nil {
+			return fmt.Errorf("authority secrets_file %s: %w", secretsPath, err)
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("authority secrets_file %s is not a regular file (symlinks are refused)", secretsPath)
+		}
+	}
 	if _, err := os.Lstat(out); err == nil {
 		return fmt.Errorf("refusing to overwrite existing %s", out)
 	}
@@ -93,6 +121,13 @@ func cmdBackup(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
+	// Validate every key entry before anything is written, so a bad key_dir
+	// leaves no partial archive behind.
+	keyFiles, err := regularFiles(cfg.KeyDir)
+	if err != nil {
+		return err
+	}
+
 	tmpName := out + ".tmp"
 	f, err := privfile.CreateExclusive(tmpName)
 	if err != nil {
@@ -109,14 +144,17 @@ func cmdBackup(args []string, stdout, stderr io.Writer) error {
 	if err := addFileToTar(tw, backupStateEntry, snap); err != nil {
 		return err
 	}
-	keyFiles, err := regularFiles(cfg.KeyDir)
-	if err != nil {
-		return err
-	}
 	for _, name := range keyFiles {
 		if err := addFileToTar(tw, backupKeyPrefix+name, filepath.Join(cfg.KeyDir, name)); err != nil {
 			return err
 		}
+	}
+	secretsLine := "authority_secrets=none (no authority.secrets_file configured)"
+	if secretsPath != "" {
+		if err := addFileToTar(tw, backupSecretsEntry, secretsPath); err != nil {
+			return err
+		}
+		secretsLine = "authority_secrets=included"
 	}
 	if err := tw.Close(); err != nil {
 		return err
@@ -132,13 +170,27 @@ func cmdBackup(args []string, stdout, stderr io.Writer) error {
 	}
 	ok = true
 	_ = os.Remove(tmpName)
-	_, _ = fmt.Fprintf(stdout, "backup written: %s (mode 0600)\nentries=%d keys=%d\n", out, 1+len(keyFiles), len(keyFiles))
+	entries := 1 + len(keyFiles)
+	if secretsPath != "" {
+		entries++
+	}
+	_, _ = fmt.Fprintf(stdout, "backup written: %s (mode 0600)\nentries=%d keys=%d\n%s\n", out, entries, len(keyFiles), secretsLine)
 	return nil
 }
 
+// stagedBackup lists what extractBackup unpacked into the staging directory.
+type stagedBackup struct {
+	keys    []string // key file names, relative to key_dir
+	db      string   // staged state database
+	secrets string   // staged authority secrets file, "" if absent
+}
+
 // cmdRestore loads an archive produced by cmdBackup into an empty authority
-// state. It refuses if the state database already holds data or if any key
-// file already exists in key_dir.
+// state. It refuses if the state database already holds data, if any key file
+// already exists in key_dir, or if the archive carries authority secrets but
+// no authority.secrets_file is configured. Restored files take the owner of
+// the existing target directory, so a root-run restore does not leave the
+// daemon unable to read its own state.
 func cmdRestore(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -163,7 +215,7 @@ func cmdRestore(args []string, stdout, stderr io.Writer) error {
 	}
 
 	// Unpack into a staging directory next to the destinations first.
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+	if err := mkdirAllOwned(filepath.Dir(dbPath)); err != nil {
 		return err
 	}
 	stage, err := os.MkdirTemp(filepath.Dir(dbPath), ".meshd-restore-")
@@ -171,13 +223,13 @@ func cmdRestore(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	defer func() { _ = os.RemoveAll(stage) }()
-	stagedKeys, stagedDB, err := extractBackup(in, stage)
+	sb, err := extractBackup(in, stage)
 	if err != nil {
 		return err
 	}
 
 	// The staged database must open and pass the integrity check.
-	chk, err := storage.Open(stagedDB)
+	chk, err := storage.Open(sb.db)
 	if err != nil {
 		return fmt.Errorf("restore: archive state is not a valid database: %w", err)
 	}
@@ -205,81 +257,150 @@ func cmdRestore(args []string, stdout, stderr io.Writer) error {
 		}
 		// An empty database file is replaced.
 	}
-	for _, name := range stagedKeys {
+	for _, name := range sb.keys {
 		if _, err := os.Lstat(filepath.Join(cfg.KeyDir, name)); err == nil {
 			return fmt.Errorf("restore: refusing to overwrite existing key file %s", filepath.Join(cfg.KeyDir, name))
 		}
 	}
+	secretsDst := authoritySecretsFile(cfg)
+	if sb.secrets != "" {
+		if secretsDst == "" {
+			return errors.New("restore: archive contains authority secrets but the config has no authority.secrets_file")
+		}
+		if _, err := os.Lstat(secretsDst); err == nil {
+			return fmt.Errorf("restore: refusing to overwrite existing authority secrets file %s", secretsDst)
+		}
+	} else if secretsDst != "" {
+		_, _ = fmt.Fprintf(stderr, "warning: archive has no authority secrets; %s was not restored\n", secretsDst)
+	}
 
-	if err := os.MkdirAll(cfg.KeyDir, 0o700); err != nil {
+	if err := mkdirAllOwned(cfg.KeyDir); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+	if err := mkdirAllOwned(filepath.Dir(dbPath)); err != nil {
 		return err
 	}
-	for _, name := range stagedKeys {
-		if err := os.Rename(filepath.Join(stage, backupKeyPrefix+name), filepath.Join(cfg.KeyDir, name)); err != nil {
+	if sb.secrets != "" {
+		if err := mkdirAllOwned(filepath.Dir(secretsDst)); err != nil {
+			return err
+		}
+		data, err := os.ReadFile(sb.secrets) //nolint:gosec // G304: staged file this command just wrote
+		if err != nil {
+			return err
+		}
+		if err := privfile.WriteAtomic(secretsDst, data); err != nil {
+			return err
+		}
+		if err := adoptOwner(secretsDst, filepath.Dir(secretsDst)); err != nil {
+			return err
+		}
+	}
+	for _, name := range sb.keys {
+		src := filepath.Join(stage, backupKeyPrefix+name)
+		if err := adoptOwner(src, cfg.KeyDir); err != nil {
+			return err
+		}
+		if err := os.Rename(src, filepath.Join(cfg.KeyDir, name)); err != nil {
 			return err
 		}
 	}
 	// Remove stale WAL side files of an empty database before swapping it in.
 	_ = os.Remove(dbPath + "-wal")
 	_ = os.Remove(dbPath + "-shm")
-	if err := os.Rename(stagedDB, dbPath); err != nil {
+	if err := adoptOwner(sb.db, filepath.Dir(dbPath)); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(stdout, "restored: state=%s\nkeys=%d\n", dbPath, len(stagedKeys))
+	if err := os.Rename(sb.db, dbPath); err != nil {
+		return err
+	}
+	secretsLine := "authority_secrets=not in archive"
+	if sb.secrets != "" {
+		secretsLine = "authority_secrets=" + secretsDst
+	}
+	_, _ = fmt.Fprintf(stdout, "restored: state=%s\nkeys=%d\n%s\n", dbPath, len(sb.keys), secretsLine)
 	return nil
 }
 
-// extractBackup unpacks the archive into stage and returns the key file names
-// and the staged database path. Only the two known entry shapes are accepted.
-func extractBackup(in, stage string) ([]string, string, error) {
+// mkdirAllOwned creates dir and any missing parents with mode 0700. Each
+// directory it creates takes the owner of its parent, so a root-run restore
+// does not leave a directory the daemon cannot enter.
+func mkdirAllOwned(dir string) error {
+	var missing []string
+	for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
+		_, err := os.Lstat(d)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		missing = append(missing, d)
+		if filepath.Dir(d) == d {
+			break
+		}
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	// missing is ordered leaf first; parents are adopted before children.
+	for i := len(missing) - 1; i >= 0; i-- {
+		if err := adoptOwner(missing[i], filepath.Dir(missing[i])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// extractBackup unpacks the archive into stage. Only the known entry shapes are
+// accepted.
+func extractBackup(in, stage string) (stagedBackup, error) {
+	var sb stagedBackup
 	f, err := os.Open(in) //nolint:gosec // G304: operator-chosen archive path
 	if err != nil {
-		return nil, "", err
+		return sb, err
 	}
 	defer func() { _ = f.Close() }()
 	tr := tar.NewReader(f)
-	var keysOut []string
-	var dbOut string
 	for {
 		h, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return nil, "", fmt.Errorf("restore: read archive: %w", err)
+			return sb, fmt.Errorf("restore: read archive: %w", err)
 		}
 		if h.Typeflag != tar.TypeReg {
-			return nil, "", fmt.Errorf("restore: unexpected archive entry %q", h.Name)
+			return sb, fmt.Errorf("restore: unexpected archive entry %q", h.Name)
 		}
 		var dst string
 		switch {
 		case h.Name == backupStateEntry:
 			dst = filepath.Join(stage, backupStateEntry)
-			dbOut = dst
+			sb.db = dst
+		case h.Name == backupSecretsEntry:
+			dst = filepath.Join(stage, backupSecretsEntry)
+			sb.secrets = dst
 		case strings.HasPrefix(h.Name, backupKeyPrefix):
 			name := strings.TrimPrefix(h.Name, backupKeyPrefix)
 			if name == "" || name != path.Base(name) || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
-				return nil, "", fmt.Errorf("restore: unsafe key entry %q", h.Name)
+				return sb, fmt.Errorf("restore: unsafe key entry %q", h.Name)
 			}
 			dst = filepath.Join(stage, backupKeyPrefix+name)
-			keysOut = append(keysOut, name)
+			sb.keys = append(sb.keys, name)
 		default:
-			return nil, "", fmt.Errorf("restore: unexpected archive entry %q", h.Name)
+			return sb, fmt.Errorf("restore: unexpected archive entry %q", h.Name)
 		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-			return nil, "", err
+			return sb, err
 		}
 		if err := writeStaged(dst, tr); err != nil {
-			return nil, "", err
+			return sb, err
 		}
 	}
-	if dbOut == "" {
-		return nil, "", errors.New("restore: archive has no state.db")
+	if sb.db == "" {
+		return sb, errors.New("restore: archive has no state.db")
 	}
-	return keysOut, dbOut, nil
+	return sb, nil
 }
 
 func writeStaged(dst string, r io.Reader) error {
@@ -312,6 +433,10 @@ func addFileToTar(tw *tar.Writer, name, src string) error {
 	return err
 }
 
+// regularFiles lists the archivable files of dir. Dot-prefixed regular files
+// are leftovers of atomic writes and are skipped. Symlinks, subdirectories and
+// other special entries are an error: they would otherwise be left out of the
+// archive without notice.
 func regularFiles(dir string) ([]string, error) {
 	ents, err := os.ReadDir(dir)
 	if err != nil {
@@ -319,13 +444,27 @@ func regularFiles(dir string) ([]string, error) {
 	}
 	var names []string
 	for _, e := range ents {
-		if e.Type()&os.ModeType != 0 {
+		mode := e.Type()
+		if mode.IsRegular() {
+			if strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			names = append(names, e.Name())
 			continue
 		}
-		if strings.HasPrefix(e.Name(), ".") {
-			continue
-		}
-		names = append(names, e.Name())
+		return nil, fmt.Errorf("key_dir entry %s is not a regular file (%s); refusing to back up without it",
+			filepath.Join(dir, e.Name()), describeFileType(mode))
 	}
 	return names, nil
+}
+
+func describeFileType(mode fs.FileMode) string {
+	switch {
+	case mode&fs.ModeSymlink != 0:
+		return "symlink"
+	case mode.IsDir():
+		return "directory"
+	default:
+		return "special file"
+	}
 }
