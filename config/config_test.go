@@ -1,6 +1,9 @@
 package config
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -8,6 +11,7 @@ import (
 	"testing"
 
 	"meshvpn.local/core/chain"
+	"meshvpn.local/core/creds"
 )
 
 var testNetID = strings.Repeat("a", 64)
@@ -254,5 +258,101 @@ func TestResolveNetworkIDAndLoadSecretsFile(t *testing.T) {
 		sec.ExtsubSecretHex != strings.Repeat("4", 64) ||
 		sec.PrevExtsubSecretHex != strings.Repeat("5", 64) {
 		t.Fatalf("unexpected loaded secrets: gen=%d sec=%+v", gen, sec)
+	}
+}
+
+func TestAuthorityPeerValidatePinning(t *testing.T) {
+	t.Parallel()
+	pubA, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nidA, err := creds.NodeID(pubA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nidB, err := creds.NodeID(pubB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const peerURL = "https://127.0.0.1:8443"
+	hexPubA := hex.EncodeToString(pubA)
+	hexPubB := hex.EncodeToString(pubB)
+	hexNidA := hex.EncodeToString(nidA)
+	hexNidB := hex.EncodeToString(nidB)
+
+	cases := []struct {
+		name    string
+		peer    AuthorityPeer
+		wantErr bool
+	}{
+		{
+			name: "matching node_id only",
+			peer: AuthorityPeer{NodeID: hexNidA, URL: peerURL},
+		},
+		{
+			name: "matching sign_key only",
+			peer: AuthorityPeer{SignKey: hexPubA, URL: peerURL},
+		},
+		{
+			name: "matching node_id and sign_key",
+			peer: AuthorityPeer{NodeID: hexNidA, SignKey: hexPubA, URL: peerURL},
+		},
+		{
+			name:    "neither node_id nor sign_key",
+			peer:    AuthorityPeer{URL: peerURL},
+			wantErr: true,
+		},
+		{
+			name:    "malformed node_id",
+			peer:    AuthorityPeer{NodeID: "abcd", URL: peerURL},
+			wantErr: true,
+		},
+		{
+			name:    "uppercase node_id",
+			peer:    AuthorityPeer{NodeID: strings.ToUpper(hexNidA), URL: peerURL},
+			wantErr: true,
+		},
+		{
+			name:    "malformed sign_key",
+			peer:    AuthorityPeer{SignKey: "abcd", URL: peerURL},
+			wantErr: true,
+		},
+		{
+			name:    "uppercase sign_key",
+			peer:    AuthorityPeer{SignKey: strings.ToUpper(hexPubA), URL: peerURL},
+			wantErr: true,
+		},
+		{
+			name:    "inconsistent node_id A with sign_key B",
+			peer:    AuthorityPeer{NodeID: hexNidA, SignKey: hexPubB, URL: peerURL},
+			wantErr: true,
+		},
+		{
+			name:    "inconsistent node_id B with sign_key A",
+			peer:    AuthorityPeer{NodeID: hexNidB, SignKey: hexPubA, URL: peerURL},
+			wantErr: true,
+		},
+		{
+			name:    "arbitrary node_id with valid sign_key",
+			peer:    AuthorityPeer{NodeID: strings.Repeat("0", 64), SignKey: hexPubA, URL: peerURL},
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := tc.peer.validate()
+			if tc.wantErr && err == nil {
+				t.Fatalf("validate(%+v) = nil, want error", tc.peer)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("validate(%+v) unexpected error: %v", tc.peer, err)
+			}
+		})
 	}
 }
