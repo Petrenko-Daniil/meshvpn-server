@@ -1643,3 +1643,137 @@ func TestAuthoritySnapshotConcurrencyAndRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestNodeCandidateOpsIncrementalAndMatchesFilter(t *testing.T) {
+	t.Parallel()
+	fx := newScaledFixture(t, 4)
+	cs := &rawOpsCountingStore{Store: fx.store}
+	srv, err := NewServer(ServerConfig{
+		NetworkID:     fx.tn.netID,
+		AuthorityID:   fx.tn.auth1ID,
+		SignKey:       fx.tn.auth1Sign,
+		IssuerKey:     fx.tn.issuer1,
+		ListenAddr:    "127.0.0.1:0",
+		Store:         cs,
+		Compiler:      &DefaultCompiler{Rand: realRand{}},
+		Clock:         fx.clk,
+		Rand:          realRand{},
+		Secrets:       fx.tn.secrets,
+		LeaseInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertMatches := func() {
+		t.Helper()
+		opsDig, err := cs.OpsDigest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := filterNodeOps(fx.tn.nodeID[:], srv.nodeCandidateOps(opsDig, cs.OpCount()))
+		want := filterNodeOps(fx.tn.nodeID[:], srv.rawOps())
+		if len(got) != len(want) {
+			t.Fatalf("filtered node ops len = %d, want %d", len(got), len(want))
+		}
+		for i := range want {
+			if !bytes.Equal(got[i], want[i]) {
+				t.Fatalf("filtered node ops[%d] mismatch", i)
+			}
+		}
+	}
+
+	// Cold call scans all ops once.
+	opsDig, err := cs.OpsDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := srv.nodeCandidateOps(opsDig, cs.OpCount())
+	if cs.opHashesCalls.Load() != 1 {
+		t.Fatalf("cold OpHashes calls = %d, want 1", cs.opHashesCalls.Load())
+	}
+	if got := cs.getOpsCalls.Load(); got < 0 || uint64(got) != cs.OpCount() {
+		t.Fatalf("cold GetOps calls = %d, want %d", got, cs.OpCount())
+	}
+	assertMatches()
+
+	// Repeated call at the same digest hits the fast path with zero store scans.
+	cs.opHashesCalls.Store(0)
+	cs.getOpsCalls.Store(0)
+	again := srv.nodeCandidateOps(opsDig, cs.OpCount())
+	if cs.opHashesCalls.Load() != 0 || cs.getOpsCalls.Load() != 0 {
+		t.Fatalf("warm call hit store: OpHashes=%d GetOps=%d", cs.opHashesCalls.Load(), cs.getOpsCalls.Load())
+	}
+	if len(again) != len(first) {
+		t.Fatalf("warm len = %d, want %d", len(again), len(first))
+	}
+
+	// Adding a single revoke op decodes only the 1 new op.
+	fx.clk.Advance(time.Second)
+	fx.builder.ingest(t, fx.store, oplog.EntityDevice, fx.devices[0], oplog.ActionRevoke, fx.clk.Now(), nil)
+	opsDig2, err := cs.OpsDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs.opHashesCalls.Store(0)
+	cs.getOpsCalls.Store(0)
+	_ = srv.nodeCandidateOps(opsDig2, cs.OpCount())
+	if cs.opHashesCalls.Load() != 1 || cs.getOpsCalls.Load() != 1 {
+		t.Fatalf("after 1 revoke op: OpHashes=%d GetOps=%d, want 1/1",
+			cs.opHashesCalls.Load(), cs.getOpsCalls.Load())
+	}
+	assertMatches()
+
+	// Adding a node-relevant op (AwgLease) includes it immediately.
+	fx.clk.Advance(time.Second)
+	uid, err := creds.UID(fx.tn.secrets.PseudoSecret[:], fx.tn.nodeID[:], fx.devUser[string(fx.devices[1])])
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaseID := oplog.AwgLeaseID(fx.tn.nodeID[:], uid, 0, 0)
+	fx.builder.ingest(t, fx.store, oplog.EntityAwgLease, leaseID[:], oplog.ActionPut, fx.clk.Now(), map[uint64]any{
+		oplog.AwgLeaseNode:    fx.tn.nodeID[:],
+		oplog.AwgLeaseUID:     uid,
+		oplog.AwgLeaseSlot:    uint64(0),
+		oplog.AwgLeaseSlotGen: uint64(0),
+		oplog.AwgLeaseIPv4:    []byte{100, 64, 1, 2},
+	})
+	opsDig3, err := cs.OpsDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs.getOpsCalls.Store(0)
+	afterLease := srv.nodeCandidateOps(opsDig3, cs.OpCount())
+	if cs.getOpsCalls.Load() != 1 {
+		t.Fatalf("after 1 lease op: GetOps=%d, want 1", cs.getOpsCalls.Load())
+	}
+	if len(afterLease) != len(first)+1 {
+		t.Fatalf("after lease len = %d, want %d", len(afterLease), len(first)+1)
+	}
+	assertMatches()
+
+	// Concurrent node bundle fetches stay race-free.
+	var wg gosync.WaitGroup
+	errCh := make(chan error, 8)
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				if _, err := srv.serveGetBundle(context.Background(), &sync.GetBundleRequest{
+					Version:   sync.ProtocolVersion,
+					NetworkID: fx.tn.netID[:],
+					Audience:  sync.Audience{Kind: sync.AudienceNode, ID: fx.tn.nodeID[:]},
+				}); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent node serveGetBundle: %v", err)
+	}
+}

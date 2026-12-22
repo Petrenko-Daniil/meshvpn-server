@@ -132,6 +132,12 @@ type Server struct {
 	snapMu   gosync.RWMutex
 	snap     *authoritySnapshot
 
+	// nodeOpCache caches op entity classification for DefaultCompiler node
+	// bundles so node sync does not re-decode user/device ops on every fetch;
+	// leaf lock, never acquire mu or snapMu while holding nodeOpCacheMu.
+	nodeOpCacheMu gosync.Mutex
+	nodeOpCache   *nodeOpCache
+
 	ln      net.Listener
 	httpSrv *http.Server
 	pubLn   net.Listener
@@ -971,10 +977,13 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 		return nil, err
 	}
 	chainState, _ := s.cfg.Store.ChainState(head)
-	// Node bundles carry the ops; device bundles only need them for the seat
-	// projection of gateway exits (ADR-0032 §6) when a snapshot source is active.
+	// Node bundles carry only allowlisted ops; device bundles only need raw ops
+	// for the seat projection of gateway exits (ADR-0032 §6) when a snapshot
+	// source is active.
 	var rawOps [][]byte
-	if s.needsRawOps(req.Audience.Kind) {
+	if dc, ok := s.cfg.Compiler.(*DefaultCompiler); ok && dc.Snapshots == nil && req.Audience.Kind == sync.AudienceNode {
+		rawOps = s.nodeCandidateOps(opsDig, opCount)
+	} else if s.needsRawOps(req.Audience.Kind) {
 		rawOps = s.rawOps()
 	}
 
@@ -1387,6 +1396,120 @@ func (s *Server) needsRawOps(kind uint8) bool {
 	}
 	dc, ok := s.cfg.Compiler.(*DefaultCompiler)
 	return !ok || dc.Snapshots != nil
+}
+
+type keptNodeOp struct {
+	copiesHash crypto.Hash
+	raw        []byte
+}
+
+type nodeOpCache struct {
+	hasDigest bool
+	opsDigest crypto.Hash
+	opCount   uint64
+	skip      map[oplog.Hash]struct{}
+	kept      map[oplog.Hash]keptNodeOp
+	rawOps    [][]byte
+}
+
+// nodeCandidateOps returns stored ops whose entity type passes the node bundle
+// allowlist (EntityNetwork, EntityNode, EntityTransportProfile, EntityAwgLease)
+// in strictly ascending op_hash order, caching classification per op_hash.
+// The returned slice is shared and immutable; callers must not mutate it.
+func (s *Server) nodeCandidateOps(opsDig crypto.Hash, opCount uint64) [][]byte {
+	s.nodeOpCacheMu.Lock()
+	defer s.nodeOpCacheMu.Unlock()
+
+	if c := s.nodeOpCache; c != nil && c.hasDigest && c.opsDigest == opsDig && c.opCount == opCount {
+		return c.rawOps
+	}
+	opsDig1, err1 := s.cfg.Store.OpsDigest()
+	opCount1 := s.cfg.Store.OpCount()
+	if err1 == nil {
+		if c := s.nodeOpCache; c != nil && c.hasDigest && c.opsDigest == opsDig1 && c.opCount == opCount1 {
+			return c.rawOps
+		}
+	}
+
+	c := s.nodeOpCache
+	if c == nil {
+		c = &nodeOpCache{
+			skip: make(map[oplog.Hash]struct{}),
+			kept: make(map[oplog.Hash]keptNodeOp),
+		}
+		s.nodeOpCache = c
+	}
+
+	hashes := s.cfg.Store.OpHashes()
+	rawOps := make([][]byte, 0, len(c.kept))
+	needPrune := len(c.skip)+len(c.kept) > len(hashes)
+	var live map[oplog.Hash]struct{}
+	if needPrune {
+		live = make(map[oplog.Hash]struct{}, len(hashes))
+	}
+
+	for _, h := range hashes {
+		if needPrune {
+			live[h] = struct{}{}
+		}
+		if _, isSkip := c.skip[h]; isSkip {
+			continue
+		}
+		ch, hasCH := s.cfg.Store.CopiesHash(h)
+		if k, isKept := c.kept[h]; isKept && hasCH && k.copiesHash == ch {
+			rawOps = append(rawOps, k.raw)
+			continue
+		}
+		copies, ok := s.cfg.Store.GetOps(h)
+		if !ok || len(copies) == 0 {
+			continue
+		}
+		raw := copies[0]
+		op, err := oplog.Decode(raw)
+		if err != nil {
+			continue
+		}
+		switch op.Body.Entity.Type {
+		case oplog.EntityNetwork, oplog.EntityNode, oplog.EntityTransportProfile, oplog.EntityAwgLease:
+			if hasCH {
+				c.kept[h] = keptNodeOp{copiesHash: ch, raw: raw}
+			}
+			rawOps = append(rawOps, raw)
+		default:
+			if hasCH {
+				c.skip[h] = struct{}{}
+			}
+		}
+	}
+
+	if needPrune {
+		for h := range c.skip {
+			if _, ok := live[h]; !ok {
+				delete(c.skip, h)
+			}
+		}
+		for h := range c.kept {
+			if _, ok := live[h]; !ok {
+				delete(c.kept, h)
+			}
+		}
+	}
+
+	opsDig2, err2 := s.cfg.Store.OpsDigest()
+	opCount2 := s.cfg.Store.OpCount()
+	if err1 == nil && err2 == nil && opsDig1 == opsDig2 && opCount1 == opCount2 {
+		c.hasDigest = true
+		c.opsDigest = opsDig1
+		c.opCount = opCount1
+		c.rawOps = rawOps
+	} else {
+		// Store changed mid-scan; keep per-hash entries but do not pin a digest.
+		c.hasDigest = false
+		c.opsDigest = crypto.Hash{}
+		c.opCount = 0
+		c.rawOps = nil
+	}
+	return rawOps
 }
 
 func (s *Server) rawOps() [][]byte {
