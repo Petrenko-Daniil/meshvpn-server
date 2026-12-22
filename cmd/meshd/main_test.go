@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	gosync "sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -755,10 +756,27 @@ func newMTLSClient(t *testing.T, signKey crypto.PrivateKey) *http.Client {
 	}
 }
 
+type syncBuffer struct {
+	mu  gosync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func TestHandleReloadSignal(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
-	var buf bytes.Buffer
+	var buf syncBuffer
 	log := newLogger(&buf, "info")
 	hup := make(chan os.Signal, 2)
 	done := make(chan struct{})

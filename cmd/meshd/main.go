@@ -176,13 +176,27 @@ func cmdRun(args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	log := newLogger(stderr, cfg.LogLevel)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	hupCtx, hupCancel := context.WithCancel(ctx)
 	hupCh := make(chan os.Signal, 1)
 	signal.Notify(hupCh, syscall.SIGHUP)
-	defer signal.Stop(hupCh)
-	go handleReloadSignal(ctx, hupCh, newLogger(stderr, cfg.LogLevel))
-	return runDaemon(ctx, cfg, stderr)
+	var hupWG gosync.WaitGroup
+	hupWG.Add(1)
+	go func() {
+		defer hupWG.Done()
+		handleReloadSignal(hupCtx, hupCh, log)
+	}()
+	defer func() {
+		signal.Stop(hupCh)
+		hupCancel()
+		stop()
+		hupWG.Wait()
+	}()
+	return runDaemonWithOptions(ctx, cfg, stderr, daemonOptions{
+		netIDPoll: time.Second,
+		log:       log,
+	})
 }
 
 // handleReloadSignal catches SIGHUP so the default OS disposition does not
@@ -207,6 +221,7 @@ type daemonOptions struct {
 	extsubTick  time.Duration
 	extsubFetch fetch.Options
 	onAuthority func(*authority.Server)
+	log         *slog.Logger
 }
 
 func runDaemon(ctx context.Context, cfg *config.Config, stderr io.Writer) error {
@@ -218,7 +233,10 @@ func runDaemonWithPoll(ctx context.Context, cfg *config.Config, stderr io.Writer
 }
 
 func runDaemonWithOptions(ctx context.Context, cfg *config.Config, stderr io.Writer, opts daemonOptions) error {
-	log := newLogger(stderr, cfg.LogLevel)
+	log := opts.log
+	if log == nil {
+		log = newLogger(stderr, cfg.LogLevel)
+	}
 	ks, err := keys.LoadKeys(cfg.KeyDir)
 	if err != nil {
 		return err
