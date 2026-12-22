@@ -11,8 +11,15 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
+	"meshvpn.local/core/cbor"
+	"meshvpn.local/core/chain"
+	"meshvpn.local/core/crypto"
 	"meshvpn.local/core/env"
+	"meshvpn.local/core/hlc"
+	"meshvpn.local/core/oplog"
+	"meshvpn.local/core/sync"
 	"meshvpn.local/server/config"
 	"meshvpn.local/server/keys"
 	"meshvpn.local/server/storage"
@@ -242,6 +249,287 @@ func TestRunDaemonRejectsCorruptAuthorityDBAndPayload(t *testing.T) {
 		defer func() { _ = reopen.Close() }()
 		if v, ok := reopen.Get("aum/bad"); !ok || string(v) != "not-valid-cbor" {
 			t.Fatalf("corrupt record altered or removed: %q, %v", v, ok)
+		}
+	})
+}
+
+func TestImportLegacyDirStorageOriginMainShapes(t *testing.T) {
+	dir := t.TempDir()
+
+	// Build a real Genesis AUM and signed op matching what origin/main wrote
+	// through core/sync into dirStorage.
+	rootPriv, err := crypto.NewKeyFromSeed(bytes.Repeat([]byte{0x11}, crypto.SeedSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootPub := rootPriv.Public()
+	nowMs := time.Now().UnixMilli()
+	genAUM := &chain.AUM{
+		Version: 1, Kind: chain.KindGenesis,
+		Key: &chain.KeyDef{
+			Type:   chain.KeyTypeEd25519,
+			Public: bytes.Clone(rootPub[:]),
+			Role:   chain.RoleRoot,
+			Weight: 100,
+			Scopes: []string{chain.ScopeChain},
+		},
+		Params:  &chain.Params{NetworkName: "legacy-net", ChainThreshold: 100},
+		Created: hlc.New(nowMs-1000, 0).Uint64(),
+	}
+	if err := genAUM.Sign(rootPriv); err != nil {
+		t.Fatal(err)
+	}
+	genRaw, err := genAUM.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	netID, err := genAUM.Hash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootKID := genAUM.Key.ID()
+	nameRaw, err := cbor.Marshal("legacy-net")
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := &oplog.Op{
+		Version:   1,
+		Network:   bytes.Clone(netID[:]),
+		Author:    oplog.SignerID{Key: bytes.Clone(rootKID[:])},
+		Seq:       1,
+		TrustHead: bytes.Clone(netID[:]),
+		Time:      hlc.New(nowMs, 0).Uint64(),
+		Body: oplog.OpBody{
+			Entity: oplog.EntityRef{Type: oplog.EntityNetwork, ID: bytes.Clone(netID[:])},
+			Action: oplog.ActionPut,
+			Fields: map[uint64]cbor.RawMessage{oplog.NetworkName: nameRaw},
+		},
+	}
+	if err := op.Sign(rootPriv); err != nil {
+		t.Fatal(err)
+	}
+	opRaw, err := op.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	opHash, err := op.Hash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyHash := crypto.Sum(opRaw)
+
+	aumKey := "aum/" + hex.EncodeToString(netID[:])
+	opKey := "op/" + hex.EncodeToString(opHash[:]) + "/" + hex.EncodeToString(copyHash[:8])
+	binVal := []byte{0x00, 0x01, 0xfe, 0xff}
+	upperOnlyKey := "z/upper"
+
+	legacyFiles := map[string][]byte{
+		hex.EncodeToString([]byte(aumKey)):                        genRaw,
+		hex.EncodeToString([]byte(opKey)):                         opRaw,
+		hex.EncodeToString([]byte("empty")):                       {},
+		hex.EncodeToString([]byte("bin")):                         binVal,
+		strings.ToUpper(hex.EncodeToString([]byte(upperOnlyKey))): []byte("upper"),
+		strings.ToUpper(hex.EncodeToString([]byte("dup"))):        []byte("from-upper"),
+		hex.EncodeToString([]byte("dup")):                         []byte("from-lower"),
+	}
+	for name, val := range legacyFiles {
+		if err := os.WriteFile(filepath.Join(dir, name), val, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Entries that must be ignored without blocking migration.
+	if err := os.Mkdir(filepath.Join(dir, hex.EncodeToString([]byte("aum/subdir"))), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tmpDot := filepath.Join(dir, ".tmp-leftover")
+	if err := os.WriteFile(tmpDot, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		if err := os.Chmod(tmpDot, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(tmpDot, 0o600) })
+	}
+	for name, val := range map[string]string{
+		".first_seq-1.tmp": "x",
+		"first_seq.json":   "{}",
+		"notes.txt":        "ignored",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(val), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dbPath := filepath.Join(dir, "state.db")
+	st, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := importLegacyDirStorage(dir, st); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+
+	if v, ok := st.Get("empty"); !ok || len(v) != 0 {
+		t.Fatalf("empty = %q, %v; want [], true", v, ok)
+	}
+	if v, ok := st.Get("bin"); !ok || !bytes.Equal(v, binVal) {
+		t.Fatalf("bin = %x, %v; want %x, true", v, ok, binVal)
+	}
+	if v, ok := st.Get(upperOnlyKey); !ok || string(v) != "upper" {
+		t.Fatalf("%s = %q, %v; want upper, true", upperOnlyKey, v, ok)
+	}
+	// When both uppercase and lowercase hex filenames exist, lowercase (the
+	// canonical dirStorage.keyPath form) wins.
+	if v, ok := st.Get("dup"); !ok || string(v) != "from-lower" {
+		t.Fatalf("dup = %q, %v; want from-lower, true", v, ok)
+	}
+	if _, ok := st.Get("aum/subdir"); ok {
+		t.Fatal("hex-named subdirectory was imported")
+	}
+
+	ms, err := sync.OpenStorageStore(st)
+	if err != nil {
+		t.Fatalf("OpenStorageStore after import: %v", err)
+	}
+	gotNet, ok := ms.NetworkID()
+	if !ok || gotNet != netID {
+		t.Fatalf("NetworkID = %x, %v; want %x, true", gotNet, ok, netID)
+	}
+	gotHead, ok := ms.ChainHead()
+	if !ok || gotHead != netID {
+		t.Fatalf("ChainHead = %x, %v; want %x, true", gotHead, ok, netID)
+	}
+	if hashes := ms.OpHashes(); len(hashes) != 1 || hashes[0] != opHash {
+		t.Fatalf("OpHashes = %x; want [%x]", hashes, opHash)
+	}
+
+	// Source files must remain intact on disk.
+	for name, want := range legacyFiles {
+		got, err := os.ReadFile(filepath.Join(dir, name)) //nolint:gosec // test temp dir
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("legacy file %s changed or missing: err=%v len=%d want=%d", name, err, len(got), len(want))
+		}
+	}
+
+	// Reopening after a restart must not re-import or overwrite newer state.
+	st.Put("empty", []byte("updated"))
+	if err := st.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, hex.EncodeToString([]byte("empty"))), []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if err := importLegacyDirStorage(dir, reopened); err != nil {
+		t.Fatalf("re-import after restart: %v", err)
+	}
+	if v, ok := reopened.Get("empty"); !ok || string(v) != "updated" {
+		t.Fatalf("after restart empty = %q, %v; want updated, true", v, ok)
+	}
+}
+
+func TestImportLegacyDirStorageRestartAfterFailures(t *testing.T) {
+	t.Run("retry after fixing unreadable file", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("0000 file mode is only read-only on Windows and remains readable")
+		}
+		if os.Geteuid() == 0 {
+			t.Skip("running as root bypasses 0000 file mode")
+		}
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "state.db")
+		k1 := hex.EncodeToString([]byte("aum/1"))
+		k2 := hex.EncodeToString([]byte("aum/2"))
+		if err := os.WriteFile(filepath.Join(dir, k1), []byte("one"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p2 := filepath.Join(dir, k2)
+		if err := os.WriteFile(p2, []byte("two"), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(p2, 0o600) })
+
+		st, err := storage.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := importLegacyDirStorage(dir, st); err == nil {
+			t.Fatal("expected error for unreadable file")
+		}
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Chmod(p2, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		st, err = storage.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+		if err := importLegacyDirStorage(dir, st); err != nil {
+			t.Fatalf("retry import after chmod: %v", err)
+		}
+		if got := st.Keys(""); !reflect.DeepEqual(got, []string{"aum/1", "aum/2"}) {
+			t.Fatalf("Keys after retry = %q", got)
+		}
+	})
+
+	t.Run("retry after apply rollback", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "state.db")
+		k1 := hex.EncodeToString([]byte("aum/1"))
+		k2 := hex.EncodeToString([]byte("op/fail"))
+		if err := os.WriteFile(filepath.Join(dir, k1), []byte("one"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, k2), []byte("two"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		st, err := storage.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawDB, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rawDB.Close() }()
+		if _, err := rawDB.Exec(`CREATE TRIGGER fail_once BEFORE INSERT ON kv WHEN NEW.k = 'op/fail'
+			BEGIN SELECT RAISE(ABORT, 'simulated crash'); END;`); err != nil {
+			t.Fatal(err)
+		}
+		if err := importLegacyDirStorage(dir, st); err == nil {
+			t.Fatal("expected error with failing trigger")
+		}
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rawDB.Exec(`DROP TRIGGER fail_once`); err != nil {
+			t.Fatal(err)
+		}
+
+		st, err = storage.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+		if err := importLegacyDirStorage(dir, st); err != nil {
+			t.Fatalf("retry import after rollback: %v", err)
+		}
+		if got := st.Keys(""); !reflect.DeepEqual(got, []string{"aum/1", "op/fail"}) {
+			t.Fatalf("Keys after retry = %q", got)
 		}
 	})
 }
