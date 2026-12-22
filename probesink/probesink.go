@@ -11,6 +11,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"math"
 	"net"
 	"net/http"
@@ -287,6 +289,7 @@ type Server struct {
 	mu      sync.Mutex
 	srv     *http.Server
 	ln      net.Listener
+	cancel  context.CancelFunc
 	wg      sync.WaitGroup
 	// Unexported HTTP server timeout overrides for loopback tests.
 	readHeaderTimeout time.Duration
@@ -316,6 +319,13 @@ func (s *Server) Start(listenAddr string, allowedOverlay *netip.Addr) error {
 	if err != nil || (!ip.IsLoopback() && (allowedOverlay == nil || ip != *allowedOverlay)) {
 		return fmt.Errorf("probesink: listen host %q must be loopback or node overlay address", host)
 	}
+	s.mu.Lock()
+	if s.srv != nil {
+		s.mu.Unlock()
+		return errors.New("probesink: server already started")
+	}
+	s.mu.Unlock()
+
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		return fmt.Errorf("probesink: listen %s: %w", listenAddr, err)
@@ -332,16 +342,28 @@ func (s *Server) Start(listenAddr string, allowedOverlay *netip.Addr) error {
 	if it <= 0 {
 		it = defaultIdleTimeout
 	}
+	runCtx, cancel := context.WithCancel(context.Background())
 	srv := &http.Server{
-		Handler:           s.handler,
+		Handler:  s.handler,
+		ErrorLog: log.New(io.Discard, "", 0),
+		BaseContext: func(net.Listener) context.Context {
+			return runCtx
+		},
 		ReadHeaderTimeout: rht,
 		ReadTimeout:       rt,
 		IdleTimeout:       it,
 		// WriteTimeout is intentionally unset because GET /hold streams for up to MaxHoldSeconds.
 	}
 	s.mu.Lock()
+	if s.srv != nil {
+		s.mu.Unlock()
+		cancel()
+		_ = ln.Close()
+		return errors.New("probesink: server already started")
+	}
 	s.ln = ln
 	s.srv = srv
+	s.cancel = cancel
 	s.mu.Unlock()
 
 	s.wg.Add(1)
@@ -369,14 +391,19 @@ func (s *Server) Addr() string {
 func (s *Server) Close() error {
 	s.mu.Lock()
 	srv := s.srv
+	cancel := s.cancel
 	s.srv = nil
 	s.ln = nil
+	s.cancel = nil
 	s.mu.Unlock()
 	if srv == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
+	if cancel != nil {
+		cancel()
+	}
+	ctx, cancelTimeout := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelTimeout()
 	err := srv.Shutdown(ctx)
 	s.wg.Wait()
 	return err
