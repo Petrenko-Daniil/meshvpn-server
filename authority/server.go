@@ -895,11 +895,28 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 		writeCBORError(w, err)
 		return
 	}
+	s.warnLargeBundle(req.Audience, len(out))
 	if len(out) > sync.MaxGetBundleResponseBytes {
 		writeCBORError(w, &sync.Error{Code: sync.CodePayloadTooLarge, HTTPStatus: sync.HTTPStatusPayloadTooLarge, Detail: "bundle response exceeds 8 MiB"})
 		return
 	}
 	writeCBORRaw(w, sync.HTTPStatusOK, out)
+}
+
+// bundleSizeWarnBytes is the GetBundle response size above which the authority
+// warns: the hard limit is sync.MaxGetBundleResponseBytes, past which the
+// audience stops receiving updates, revocations included.
+const bundleSizeWarnBytes = 4 << 20
+
+func (s *Server) warnLargeBundle(aud sync.Audience, size int) {
+	if size <= bundleSizeWarnBytes {
+		return
+	}
+	s.log.Warn("authority bundle response is large",
+		"audience_kind", aud.Kind,
+		"audience_id", hex.EncodeToString(aud.ID),
+		"bytes", size,
+		"limit_bytes", sync.MaxGetBundleResponseBytes)
 }
 
 func mapPopError(err error) error {
@@ -1446,7 +1463,7 @@ type nodeOpCache struct {
 }
 
 // nodeCandidateOps returns stored ops whose entity type passes the node bundle
-// allowlist (EntityNetwork, EntityNode, EntityTransportProfile, EntityAwgLease)
+// allowlist (EntityNetwork, EntityNode, EntityTransportProfile)
 // in strictly ascending op_hash order, caching classification per op_hash.
 // The returned slice is shared and immutable; callers must not mutate it.
 func (s *Server) nodeCandidateOps(opsDig crypto.Hash, opCount uint64) [][]byte {
@@ -1503,7 +1520,7 @@ func (s *Server) nodeCandidateOps(opsDig crypto.Hash, opCount uint64) [][]byte {
 			continue
 		}
 		switch op.Body.Entity.Type {
-		case oplog.EntityNetwork, oplog.EntityNode, oplog.EntityTransportProfile, oplog.EntityAwgLease:
+		case oplog.EntityNetwork, oplog.EntityNode, oplog.EntityTransportProfile:
 			if hasCH {
 				c.kept[h] = keptNodeOp{copiesHash: ch, raw: raw}
 			}

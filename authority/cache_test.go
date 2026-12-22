@@ -1674,8 +1674,8 @@ func TestNodeCandidateOpsIncrementalAndMatchesFilter(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := filterNodeOps(fx.tn.nodeID[:], srv.nodeCandidateOps(opsDig, cs.OpCount()))
-		want := filterNodeOps(fx.tn.nodeID[:], srv.rawOps())
+		got := filterNodeOps(srv.nodeCandidateOps(opsDig, cs.OpCount()))
+		want := filterNodeOps(srv.rawOps())
 		if len(got) != len(want) {
 			t.Fatalf("filtered node ops len = %d, want %d", len(got), len(want))
 		}
@@ -1727,7 +1727,7 @@ func TestNodeCandidateOpsIncrementalAndMatchesFilter(t *testing.T) {
 	}
 	assertMatches()
 
-	// Adding a node-relevant op (AwgLease) includes it immediately.
+	// An AwgLease op is scanned once and never enters the node candidates.
 	fx.clk.Advance(time.Second)
 	uid, err := creds.UID(fx.tn.secrets.PseudoSecret[:], fx.tn.nodeID[:], fx.devUser[string(fx.devices[1])])
 	if err != nil {
@@ -1750,8 +1750,8 @@ func TestNodeCandidateOpsIncrementalAndMatchesFilter(t *testing.T) {
 	if cs.getOpsCalls.Load() != 1 {
 		t.Fatalf("after 1 lease op: GetOps=%d, want 1", cs.getOpsCalls.Load())
 	}
-	if len(afterLease) != len(first)+1 {
-		t.Fatalf("after lease len = %d, want %d", len(afterLease), len(first)+1)
+	if len(afterLease) != len(first) {
+		t.Fatalf("after lease len = %d, want %d", len(afterLease), len(first))
 	}
 	assertMatches()
 

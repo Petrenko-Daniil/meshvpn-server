@@ -66,8 +66,7 @@ func TestFilterNodeOps(t *testing.T) {
 		action uint8
 		id     []byte
 		// fields may be nil; fixtures are built with the minimal fields the
-		// decoder needs, since filterNodeOps only inspects the entity type
-		// and, for AwgLease, the lease node (or owning Put for tombstones).
+		// decoder needs, since filterNodeOps only inspects the entity type.
 		fields map[uint64]any
 		keep   bool
 	}{
@@ -76,8 +75,8 @@ func TestFilterNodeOps(t *testing.T) {
 		{"transport profile", oplog.EntityTransportProfile, oplog.ActionPut, id16, map[uint64]any{oplog.ProfileProtocol: "reality"}, true},
 		{"user", oplog.EntityUser, oplog.ActionPut, id16, map[uint64]any{oplog.UserDisplayName: "x", oplog.UserStatus: uint64(1), oplog.UserCredGen: uint64(1)}, false},
 		{"device", oplog.EntityDevice, oplog.ActionPut, id16, map[uint64]any{oplog.DeviceUser: id16}, false},
-		{"awg lease of this node", oplog.EntityAwgLease, oplog.ActionPut, id32, map[uint64]any{oplog.AwgLeaseNode: nodeID}, true},
-		{"awg lease tombstone of this node", oplog.EntityAwgLease, oplog.ActionTombstone, id32, nil, true},
+		{"awg lease of this node", oplog.EntityAwgLease, oplog.ActionPut, id32, map[uint64]any{oplog.AwgLeaseNode: nodeID}, false},
+		{"awg lease tombstone of this node", oplog.EntityAwgLease, oplog.ActionTombstone, id32, nil, false},
 		{"awg lease of other node", oplog.EntityAwgLease, oplog.ActionPut, otherLeaseID, map[uint64]any{oplog.AwgLeaseNode: otherNode}, false},
 		{"awg lease tombstone of other node", oplog.EntityAwgLease, oplog.ActionTombstone, otherLeaseID, nil, false},
 		{"awg lease without node", oplog.EntityAwgLease, oplog.ActionPut, orphanLeaseID, nil, false},
@@ -96,7 +95,7 @@ func TestFilterNodeOps(t *testing.T) {
 		want = append(want, tc.keep)
 	}
 
-	got := filterNodeOps(nodeID, raws)
+	got := filterNodeOps(raws)
 
 	kept := map[string]bool{}
 	for _, raw := range got {
@@ -339,7 +338,7 @@ func TestCompileNodeBundleNoUserIdentityLeak(t *testing.T) {
 			t.Fatalf("Ops[%d] decode: %v", i, err)
 		}
 		switch op.Body.Entity.Type {
-		case oplog.EntityNetwork, oplog.EntityNode, oplog.EntityTransportProfile, oplog.EntityAwgLease:
+		case oplog.EntityNetwork, oplog.EntityNode, oplog.EntityTransportProfile:
 		default:
 			t.Fatalf("Ops[%d] has forbidden entity type %d", i, op.Body.Entity.Type)
 		}
