@@ -1263,8 +1263,15 @@ func TestNodePersistsStateAndStartsOffline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 || entries[0].Name() != "state.json" {
+	if len(entries) != 2 || entries[0].Name() != "anti_rollback.json" || entries[1].Name() != "state.json" {
 		t.Fatalf("unexpected files in state dir: %v", entries)
+	}
+	arInfo, err := os.Stat(filepath.Join(stateDir, "anti_rollback.json"))
+	if err != nil {
+		t.Fatalf("stat anti_rollback.json: %v", err)
+	}
+	if perm := arInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("anti_rollback.json mode = %04o, want 0600", perm)
 	}
 
 	// State file must not store decrypted K_N keys separately.
@@ -1600,6 +1607,318 @@ func TestNodeCorruptOrMissingStateStartsAndSyncs(t *testing.T) {
 			}
 			if perm := info.Mode().Perm(); perm != 0o600 {
 				t.Fatalf("state.json mode = %04o, want 0600", perm)
+			}
+		})
+	}
+}
+
+func TestNodeAntiRollbackSurvivesCorruptState(t *testing.T) {
+	t.Parallel()
+	f := newNodePersistenceFixture(t, 0x80)
+	stateDir := filepath.Join(t.TempDir(), "node-state")
+	stateFile := filepath.Join(stateDir, "state.json")
+	arFile := filepath.Join(stateDir, "anti_rollback.json")
+
+	// Capture Seq=1 response so we can replay it later.
+	var capturedSeq1 atomic.Value
+	var lastKnownSeq atomic.Uint64
+	var replayMode atomic.Bool
+	replayed := make(chan struct{}, 4)
+
+	authCert, err := keys.Ed25519LeafCert(f.authSign, rand.Reader, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{authCert},
+		ClientAuth:   tls.RequestClientCert,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reqBody, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if gbr, err := sync.DecodeGetBundleRequest(reqBody); err == nil {
+				lastKnownSeq.Store(gbr.KnownSeq)
+			}
+			if replayMode.Load() {
+				respBody := capturedSeq1.Load().([]byte)
+				w.Header().Set("Content-Type", "application/cbor")
+				_, _ = w.Write(respBody)
+				select {
+				case replayed <- struct{}{}:
+				default:
+				}
+				return
+			}
+			nodeCert, err := keys.Ed25519LeafCert(f.nodeSign, rand.Reader, time.Now())
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			fwdClient := &http.Client{
+				Transport: &http.Transport{
+					TLSClientConfig: &tls.Config{
+						MinVersion:         tls.VersionTLS13,
+						Certificates:       []tls.Certificate{nodeCert},
+						InsecureSkipVerify: true, //nolint:gosec // loopback test
+					},
+				},
+			}
+			defer fwdClient.CloseIdleConnections()
+			resp, err := fwdClient.Post("https://"+f.authSrv.Addr()+r.URL.Path, "application/cbor", bytes.NewReader(reqBody))
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			defer func() { _ = resp.Body.Close() }()
+			respBody, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode == http.StatusOK && capturedSeq1.Load() == nil {
+				capturedSeq1.Store(bytes.Clone(respBody))
+			}
+			w.Header().Set("Content-Type", "application/cbor")
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(respBody)
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+
+	proxyURL := "https://" + ln.Addr().String()
+
+	// Sync Seq=1 and snapshot the valid Seq=1 state.json.
+	eng1 := newSyncMockEngine()
+	nd1 := f.newDaemon(t, stateDir, proxyURL, eng1, nil)
+	if err := nd1.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce(1): %v", err)
+	}
+	seq1State, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance to Seq=2.
+	user2 := bytes.Repeat([]byte{0x8f}, 16)
+	var dev2BoxPK crypto.BoxPublicKey
+	copy(dev2BoxPK[:], bytes.Repeat([]byte{0x8e}, 32))
+	f.addOp(t, oplog.EntityUser, user2, oplog.ActionPut, map[uint64]any{
+		oplog.UserStatus:  uint64(1),
+		oplog.UserCredGen: uint64(0),
+	})
+	f.addOp(t, oplog.EntityDevice, []byte("dev-ar-1"), oplog.ActionPut, map[uint64]any{
+		oplog.DeviceUser:    user2,
+		oplog.DeviceBoxKey:  dev2BoxPK[:],
+		oplog.DeviceKind:    uint64(3),
+		oplog.DeviceSlot:    uint64(0),
+		oplog.DeviceSlotGen: uint64(0),
+	})
+	if err := nd1.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce(2): %v", err)
+	}
+	_ = nd1.Close()
+
+	seq2State, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq2AR, err := os.ReadFile(arFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: corrupt state.json + intact anti_rollback.json rejects replayed Seq=1
+	// and recovers cleanly from the live authority.
+	t.Run("corrupt_state_blocks_rollback_and_heals", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte("{corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "anti_rollback.json"), seq2AR, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		replayMode.Store(true)
+		var logBuf syncBuffer
+		eng := newSyncMockEngine()
+		nd := f.newDaemon(t, dir, proxyURL, eng, slog.New(slog.NewTextHandler(&logBuf, nil)))
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- nd.Run(ctx) }()
+		select {
+		case <-replayed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for replay hit")
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && !strings.Contains(logBuf.String(), bundle.CodeRollback) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("nd.Run: %v", err)
+		}
+		_ = nd.Close()
+
+		if got := lastKnownSeq.Load(); got != 2 {
+			t.Fatalf("KnownSeq = %d, want 2", got)
+		}
+		if !strings.Contains(logBuf.String(), bundle.CodeRollback) {
+			t.Fatalf("expected rollback rejection log, got: %s", logBuf.String())
+		}
+		if got := eng.count(); got != 0 {
+			t.Fatalf("replayed Seq=1 must not be applied, apply count = %d", got)
+		}
+
+		// Recovery against the live authority succeeds and rewrites state.json.
+		replayMode.Store(false)
+		engOK := newSyncMockEngine()
+		ndOK := f.newDaemon(t, dir, proxyURL, engOK, nil)
+		ctxOK, cancelOK := context.WithCancel(context.Background())
+		doneOK := make(chan error, 1)
+		go func() { doneOK <- ndOK.Run(ctxOK) }()
+		_ = engOK.waitApplied(t, 5*time.Second)
+		cancelOK()
+		if err := <-doneOK; err != nil {
+			t.Fatalf("recovery ndOK.Run: %v", err)
+		}
+		_ = ndOK.Close()
+		if got := engOK.count(); got != 1 {
+			t.Fatalf("expected recovery apply, got %d", got)
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var st struct {
+			Seq uint64 `json:"seq"`
+		}
+		if err := json.Unmarshal(raw, &st); err != nil || st.Seq <= 2 {
+			t.Fatalf("healed state.json = (%s, %v), want seq > 2", raw, err)
+		}
+	})
+
+	// Case 2: valid older state.json (Seq=1) + intact anti_rollback.json (Seq=2)
+	// refuses to apply Seq=1 and keeps Seq=2 floor.
+	t.Run("stale_state_behind_anti_rollback_rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "state.json"), seq1State, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "anti_rollback.json"), seq2AR, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		replayMode.Store(true)
+		var logBuf syncBuffer
+		eng := newSyncMockEngine()
+		nd := f.newDaemon(t, dir, proxyURL, eng, slog.New(slog.NewTextHandler(&logBuf, nil)))
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- nd.Run(ctx) }()
+		select {
+		case <-replayed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for replay hit")
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && !strings.Contains(logBuf.String(), bundle.CodeRollback) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("nd.Run: %v", err)
+		}
+		_ = nd.Close()
+
+		if !strings.Contains(logBuf.String(), "older than anti-rollback seq 2") {
+			t.Fatalf("expected stale state warning, got: %s", logBuf.String())
+		}
+		if !strings.Contains(logBuf.String(), bundle.CodeRollback) {
+			t.Fatalf("expected rollback rejection log, got: %s", logBuf.String())
+		}
+		if got := eng.count(); got != 0 {
+			t.Fatalf("stale state.json / replayed Seq=1 must not be applied, apply count = %d", got)
+		}
+	})
+
+	// Case 3: corrupt anti_rollback.json + valid state.json (Seq=2) recovers
+	// from verified state.json and rebuilds anti_rollback.json.
+	t.Run("corrupt_anti_rollback_heals_from_verified_state", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "state.json"), seq2State, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "anti_rollback.json"), []byte("{corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var logBuf syncBuffer
+		eng := newSyncMockEngine()
+		nd := f.newDaemon(t, dir, "https://127.0.0.1:1", eng, slog.New(slog.NewTextHandler(&logBuf, nil)))
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- nd.Run(ctx) }()
+		restored := eng.waitApplied(t, 5*time.Second)
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("nd.Run: %v", err)
+		}
+		_ = nd.Close()
+
+		if got := len(restored.Inbounds[0].Users); got != 2 {
+			t.Fatalf("restored users = %d, want 2", got)
+		}
+		if !strings.Contains(logBuf.String(), "rebuilt corrupt anti-rollback metadata") {
+			t.Fatalf("expected rebuild warning, got: %s", logBuf.String())
+		}
+		healedRaw, err := os.ReadFile(filepath.Join(dir, "anti_rollback.json"))
+		if err != nil {
+			t.Fatalf("read healed anti_rollback.json: %v", err)
+		}
+		var healed struct {
+			Seq uint64 `json:"seq"`
+		}
+		if err := json.Unmarshal(healedRaw, &healed); err != nil || healed.Seq != 2 {
+			t.Fatalf("healed anti_rollback = (%s, %v), want seq 2", healedRaw, err)
+		}
+	})
+
+	// Case 4: corrupt anti_rollback.json + corrupt/missing state.json fails
+	// closed with a clear error message.
+	for _, tc := range []struct {
+		name      string
+		stateData []byte
+	}{
+		{name: "corrupt_anti_rollback_missing_state", stateData: nil},
+		{name: "corrupt_anti_rollback_and_corrupt_state", stateData: []byte("{bad")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "anti_rollback.json"), []byte("{corrupt"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.stateData != nil {
+				if err := os.WriteFile(filepath.Join(dir, "state.json"), tc.stateData, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			eng := newSyncMockEngine()
+			nd := f.newDaemon(t, dir, proxyURL, eng, nil)
+			err := nd.Run(context.Background())
+			_ = nd.Close()
+			if err == nil || !strings.Contains(err.Error(), "corrupt anti-rollback metadata") || !strings.Contains(err.Error(), "anti_rollback.json") {
+				t.Fatalf("Run error = %v, want corrupt anti-rollback metadata error mentioning anti_rollback.json", err)
+			}
+			if got := eng.count(); got != 0 {
+				t.Fatalf("engine must not be applied on fail-closed error, got %d", got)
 			}
 		})
 	}

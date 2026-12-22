@@ -171,6 +171,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}()
 
 	if err := d.restoreState(ctx); err != nil {
+		if errors.Is(err, errAntiRollbackCorrupt) {
+			return err
+		}
 		d.log.Warn("failed to restore persisted node state", "err", err)
 	}
 
