@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -24,6 +25,7 @@ import (
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/compile"
 	"meshvpn.local/core/creds"
+	"meshvpn.local/core/crypto"
 	"meshvpn.local/core/env"
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/oplog"
@@ -719,6 +721,285 @@ func TestFirstSeqPersistenceAcrossRestarts(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+type hookedStore struct {
+	sync.Store
+	onOplogState  func()
+	onStateDigest func()
+}
+
+func (s *hookedStore) OplogState(now hlc.Timestamp) (*oplog.State, error) {
+	st, err := s.Store.OplogState(now)
+	if s.onOplogState != nil {
+		s.onOplogState()
+	}
+	return st, err
+}
+
+func (s *hookedStore) StateDigest(now hlc.Timestamp) (crypto.Hash, error) {
+	if s.onStateDigest != nil {
+		s.onStateDigest()
+	}
+	return s.Store.StateDigest(now)
+}
+
+func TestSnapshotFailsClosedOnConcurrentMutations(t *testing.T) {
+	t.Parallel()
+	tn := newTestNet(t)
+	clk := newFixedClock(time.Now().UnixMilli())
+	ms := loadStore(t, tn, true)
+	b := newOpBuilder(tn, 5, lastOpHash(t, tn))
+
+	var calls atomic.Int32
+	hs := &hookedStore{
+		Store: ms,
+		onOplogState: func() {
+			n := calls.Add(1)
+			uid := make([]byte, creds.UserIDSize)
+			uid[0] = 0x99
+			binary.BigEndian.PutUint32(uid[12:], uint32(n))
+			b.ingest(t, ms, oplog.EntityUser, uid, oplog.ActionPut, clk.Now()+int64(n), map[uint64]any{
+				oplog.UserStatus:  uint64(1),
+				oplog.UserCredGen: uint64(0),
+			})
+		},
+	}
+
+	srv, err := NewServer(ServerConfig{
+		NetworkID:     tn.netID,
+		AuthorityID:   tn.auth1ID,
+		SignKey:       tn.auth1Sign,
+		IssuerKey:     tn.issuer1,
+		ListenAddr:    "127.0.0.1:0",
+		Store:         hs,
+		Clock:         clk,
+		Rand:          realRand{},
+		Secrets:       tn.secrets,
+		LeaseInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := srv.snapshot(clk.Now())
+	if !errors.Is(err, sync.ErrUnavailable) || snap != nil {
+		t.Fatalf("snapshot under continuous writes = (%v, %v), want (nil, ErrUnavailable)", snap, err)
+	}
+	if got := calls.Load(); got != maxSnapshotRetries {
+		t.Fatalf("OplogState calls = %d, want %d", got, maxSnapshotRetries)
+	}
+	srv.snapMu.RLock()
+	cached := srv.snap
+	srv.snapMu.RUnlock()
+	if cached != nil {
+		t.Fatal("failed snapshot must not populate cache")
+	}
+}
+
+func TestSnapshotRechecksKeyOnCacheHitAndRotation(t *testing.T) {
+	t.Parallel()
+	newRotated := func(base SecretsSnapshot, baseMs int64) (SecretsSnapshot, [32]byte) {
+		var newSub [32]byte
+		if _, err := rand.Read(newSub[:]); err != nil {
+			t.Fatal(err)
+		}
+		rot := base
+		rot.SecretGen = base.SecretGen + 1
+		rot.SubSecret = newSub
+		rot.PrevSubSecret = nil
+		rot.GRotatedAtUnix = uint64(baseMs / 1000)
+		rot.GGraceSec = 0
+		return rot, newSub
+	}
+
+	t.Run("revoke_during_cache_hit_recheck", func(t *testing.T) {
+		tn := newTestNet(t)
+		baseMs := time.Now().UnixMilli()
+		clk := newFixedClock(baseMs)
+		ms := loadStore(t, tn, true)
+		b := newOpBuilder(tn, 5, lastOpHash(t, tn))
+
+		var armed atomic.Bool
+		var digestCalls atomic.Int32
+		hs := &hookedStore{
+			Store: ms,
+			onStateDigest: func() {
+				if !armed.Load() {
+					return
+				}
+				if digestCalls.Add(1) == 2 {
+					armed.Store(false)
+					b.ingest(t, ms, oplog.EntityDevice, tn.deviceID, oplog.ActionRevoke, clk.Now()+1000, nil)
+				}
+			},
+		}
+		srv, err := NewServer(ServerConfig{
+			NetworkID:     tn.netID,
+			AuthorityID:   tn.auth1ID,
+			SignKey:       tn.auth1Sign,
+			IssuerKey:     tn.issuer1,
+			ListenAddr:    "127.0.0.1:0",
+			Store:         hs,
+			Clock:         clk,
+			Rand:          realRand{},
+			Secrets:       tn.secrets,
+			LeaseInterval: -1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, bTok, err := sync.BundleToken(tn.secrets.SubSecret[:], tn.userID, tn.deviceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap1, err := srv.snapshot(clk.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := snap1.matchBundleToken(bTok); !ok {
+			t.Fatal("expected initial token to match")
+		}
+
+		armed.Store(true)
+		snap2, err := srv.snapshot(clk.Now())
+		if err != nil {
+			t.Fatalf("snapshot: %v", err)
+		}
+		if snap2 == snap1 {
+			t.Fatal("must not return stale cached snapshot after concurrent revoke")
+		}
+		if _, ok := snap2.matchBundleToken(bTok); ok {
+			t.Fatal("revoked device token must not match returned snapshot")
+		}
+	})
+
+	t.Run("rotate_during_cache_hit_recheck", func(t *testing.T) {
+		tn := newTestNet(t)
+		baseMs := time.Now().UnixMilli()
+		clk := newFixedClock(baseMs)
+		ms := loadStore(t, tn, true)
+		rot, newSub := newRotated(tn.secrets, baseMs)
+
+		var srv *Server
+		var armed atomic.Bool
+		var digestCalls atomic.Int32
+		hs := &hookedStore{
+			Store: ms,
+			onStateDigest: func() {
+				if !armed.Load() {
+					return
+				}
+				if digestCalls.Add(1) == 2 {
+					armed.Store(false)
+					srv.UpdateSecrets(rot)
+				}
+			},
+		}
+		var err error
+		srv, err = NewServer(ServerConfig{
+			NetworkID:     tn.netID,
+			AuthorityID:   tn.auth1ID,
+			SignKey:       tn.auth1Sign,
+			IssuerKey:     tn.issuer1,
+			ListenAddr:    "127.0.0.1:0",
+			Store:         hs,
+			Clock:         clk,
+			Rand:          realRand{},
+			Secrets:       tn.secrets,
+			LeaseInterval: -1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, oldTok, err := sync.BundleToken(tn.secrets.SubSecret[:], tn.userID, tn.deviceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, newTok, err := sync.BundleToken(newSub[:], tn.userID, tn.deviceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap1, err := srv.snapshot(clk.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		armed.Store(true)
+		snap2, err := srv.snapshot(clk.Now())
+		if err != nil {
+			t.Fatalf("snapshot: %v", err)
+		}
+		if snap2 == snap1 {
+			t.Fatal("must not return stale cached snapshot after concurrent secret rotation")
+		}
+		if _, ok := snap2.matchBundleToken(oldTok); ok {
+			t.Fatal("old secret token must be rejected after rotation")
+		}
+		if _, ok := snap2.matchBundleToken(newTok); !ok {
+			t.Fatal("new secret token must match after rotation")
+		}
+	})
+
+	t.Run("rotate_during_build_does_not_cache_stale", func(t *testing.T) {
+		tn := newTestNet(t)
+		baseMs := time.Now().UnixMilli()
+		clk := newFixedClock(baseMs)
+		ms := loadStore(t, tn, true)
+		rot, newSub := newRotated(tn.secrets, baseMs)
+
+		var srv *Server
+		var once atomic.Bool
+		hs := &hookedStore{
+			Store: ms,
+			onOplogState: func() {
+				if once.CompareAndSwap(false, true) {
+					srv.UpdateSecrets(rot)
+				}
+			},
+		}
+		var err error
+		srv, err = NewServer(ServerConfig{
+			NetworkID:     tn.netID,
+			AuthorityID:   tn.auth1ID,
+			SignKey:       tn.auth1Sign,
+			IssuerKey:     tn.issuer1,
+			ListenAddr:    "127.0.0.1:0",
+			Store:         hs,
+			Clock:         clk,
+			Rand:          realRand{},
+			Secrets:       tn.secrets,
+			LeaseInterval: -1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, oldTok, err := sync.BundleToken(tn.secrets.SubSecret[:], tn.userID, tn.deviceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, newTok, err := sync.BundleToken(newSub[:], tn.userID, tn.deviceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		snap, err := srv.snapshot(clk.Now())
+		if err != nil {
+			t.Fatalf("snapshot: %v", err)
+		}
+		if _, ok := snap.matchBundleToken(oldTok); ok {
+			t.Fatal("old secret token must be rejected")
+		}
+		if _, ok := snap.matchBundleToken(newTok); !ok {
+			t.Fatal("new secret token must match")
+		}
+		srv.snapMu.RLock()
+		cached := srv.snap
+		srv.snapMu.RUnlock()
+		if cached == nil || cached.key.secretsVer != srv.secretsVerAtomic.Load() {
+			t.Fatalf("cached secretsVer mismatch: cached=%v cur=%d", cached, srv.secretsVerAtomic.Load())
+		}
+	})
 }
 
 func BenchmarkRejectInvalidBundleToken(b *testing.B) {

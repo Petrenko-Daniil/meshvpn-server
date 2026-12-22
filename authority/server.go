@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 	gosync "sync"
+	"sync/atomic"
 	"time"
 
 	"meshvpn.local/core/bundle"
@@ -94,10 +95,11 @@ type Server struct {
 	popStore *pop.Store
 	log      *slog.Logger
 
-	mu         gosync.Mutex
-	secrets    SecretsSnapshot
-	secretsVer uint64
-	lastSeq    map[string]uint64 // audienceKey -> monotonic Seq
+	mu               gosync.Mutex
+	secrets          SecretsSnapshot
+	secretsVer       uint64
+	secretsVerAtomic atomic.Uint64
+	lastSeq          map[string]uint64 // audienceKey -> monotonic Seq
 	// firstSeq is the Seq of the first bundle this process issued to an
 	// audience. Compile inputs outside the log (overlay, chains, probe
 	// sink: meshd config) are fixed for the process, so only a bundle with
@@ -257,6 +259,7 @@ func (s *Server) UpdateSecrets(sec SecretsSnapshot) {
 	s.mu.Lock()
 	s.secrets = sec
 	s.secretsVer++
+	s.secretsVerAtomic.Store(s.secretsVer)
 	s.mu.Unlock()
 	s.snapMu.Lock()
 	s.snap = nil

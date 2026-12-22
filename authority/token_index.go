@@ -309,12 +309,17 @@ func (s *Server) snapshotKey(sec SecretsSnapshot, secVer uint64, nowMs int64) (s
 func (s *Server) snapshotMatchesKey(key snapshotKey, nowMs int64) bool {
 	sec, secVer := s.currentSecrets()
 	cur, err := s.snapshotKey(sec, secVer, nowMs)
-	return err == nil && cur == key
+	if err != nil || cur != key {
+		return false
+	}
+	return s.secretsVerAtomic.Load() == key.secretsVer
 }
 
 // snapshot returns the cached authoritySnapshot if its key still matches the
 // current chain head, oplog digest, state digest at nowMs, secret version, and
 // g_grace state; otherwise it lazily rebuilds and caches a fresh snapshot.
+// Under sustained concurrent mutations it fails closed with sync.ErrUnavailable
+// rather than caching or serving an unverified snapshot.
 func (s *Server) snapshot(nowMs int64) (*authoritySnapshot, error) {
 	for range maxSnapshotRetries {
 		sec, secVer := s.currentSecrets()
@@ -327,6 +332,9 @@ func (s *Server) snapshot(nowMs int64) (*authoritySnapshot, error) {
 		cached := s.snap
 		s.snapMu.RUnlock()
 		if cached != nil && cached.key == keyBefore {
+			if !s.snapshotMatchesKey(cached.key, nowMs) {
+				continue
+			}
 			return cached, nil
 		}
 
@@ -344,22 +352,26 @@ func (s *Server) snapshot(nowMs int64) (*authoritySnapshot, error) {
 		}
 
 		built := buildAuthoritySnapshot(keyAfter, s.indexKey, ost, secAfter, nowMs)
+		if !s.snapshotMatchesKey(keyAfter, nowMs) {
+			continue
+		}
 		s.snapMu.Lock()
+		if s.secretsVerAtomic.Load() != keyAfter.secretsVer {
+			s.snapMu.Unlock()
+			continue
+		}
 		s.snap = built
 		s.snapMu.Unlock()
+		if !s.snapshotMatchesKey(keyAfter, nowMs) {
+			s.snapMu.Lock()
+			if s.snap == built {
+				s.snap = nil
+			}
+			s.snapMu.Unlock()
+			continue
+		}
 		return built, nil
 	}
 
-	// Under continuous concurrent writes, return a consistent point-in-time
-	// snapshot without poisoning the shared cache.
-	sec, secVer := s.currentSecrets()
-	key, err := s.snapshotKey(sec, secVer, nowMs)
-	if err != nil {
-		return nil, err
-	}
-	ost, err := s.cfg.Store.OplogState(hlc.New(nowMs, 0))
-	if err != nil {
-		return nil, sync.ErrUnavailable
-	}
-	return buildAuthoritySnapshot(key, s.indexKey, ost, sec, nowMs), nil
+	return nil, sync.ErrUnavailable
 }
