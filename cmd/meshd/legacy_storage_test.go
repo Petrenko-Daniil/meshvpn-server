@@ -581,3 +581,50 @@ func TestImportLegacyDirStorageDoesNotReimportAfterDBDelete(t *testing.T) {
 		t.Fatalf("legacy backup file %s = %q, %v; want old-cred, nil", legacyName, got, err)
 	}
 }
+
+func TestImportLegacyDirStorageNoMarkerWhenNothingImported(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "state.db")
+	markerPath := filepath.Join(dir, legacyImportedMarker)
+
+	// Non-legacy files must not trigger writing the import marker.
+	for name, val := range map[string]string{
+		".tmp-123":  "x",
+		"notes.txt": "ignored",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(val), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	st, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if err := importLegacyDirStorage(dir, st); err != nil {
+		t.Fatalf("import with no legacy files: %v", err)
+	}
+	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("import marker state after empty import = %v; want not exist", err)
+	}
+	if empty, err := st.IsEmpty(); err != nil || !empty {
+		t.Fatalf("store after empty import: empty=%v err=%v; want true, nil", empty, err)
+	}
+
+	// Restoring legacy files later into the still-empty DB must import them
+	// and only then write the marker.
+	if err := os.WriteFile(filepath.Join(dir, hex.EncodeToString([]byte("aum/1"))), []byte("restored"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := importLegacyDirStorage(dir, st); err != nil {
+		t.Fatalf("import after restoring legacy file: %v", err)
+	}
+	if v, ok := st.Get("aum/1"); !ok || string(v) != "restored" {
+		t.Fatalf("aum/1 after restored import = %q, %v; want restored, true", v, ok)
+	}
+	if _, err := os.Stat(markerPath); err != nil {
+		t.Fatalf("import marker missing after importing restored legacy file: %v", err)
+	}
+}
