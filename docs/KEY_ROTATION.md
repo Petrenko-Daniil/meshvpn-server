@@ -63,9 +63,9 @@ No files on disk are read or written, and no operator action is needed for leaf 
 
 ## 3. Hysteria2 certificate (`hy2.crt`, keeping `hy2.key`)
 
-Supported via `meshd renew-hy2-cert`. It keeps `hy2.key`, `hy2_public_key`, and `hy2_spki_sha256` unchanged, re-issues `hy2.crt` (`0644`) with CN and DNS SAN `meshvpn-hy2`, and updates `public.json` if present.
+Supported via `meshd renew-hy2-cert`. It keeps `hy2.key`, `hy2_public_key`, and `hy2_spki_sha256` unchanged, re-issues `hy2.crt` (`0644`) with a fresh neutral per-install `.internal` DNS name as CN and DNS SAN, and updates `public.json` if present.
 
-Without `--force`, it is a no-op (`renewed=false`) when `hy2.crt` already has the `meshvpn-hy2` DNS SAN and matches `hy2.key`.
+Without `--force`, it is a no-op (`renewed=false`) when `hy2.crt` already has a non-legacy DNS SAN and matches `hy2.key`. Legacy certificates without a SAN or with a project-specific name (`meshvpn-hy2`) are re-issued automatically.
 
 **Rotate:**
 

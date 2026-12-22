@@ -146,10 +146,10 @@ func cmdInitKeys(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
-// cmdRenewHy2Cert re-issues hy2.crt with the Hy2ServerName subjectAltName
-// for key directories created before it was added (issue #21). The key and
-// SPKI pin are kept; the printed hy2_cert_sha256 must be put into the node
-// record.
+// cmdRenewHy2Cert re-issues hy2.crt with a neutral per-install DNS
+// subjectAltName for key directories created before SANs were added (issue #21)
+// or carrying a legacy project-specific name (issue #28). The key and SPKI pin
+// are kept; the printed hy2_cert_sha256 must be put into the node record.
 func cmdRenewHy2Cert(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("renew-hy2-cert", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -257,8 +257,9 @@ func runDaemonWithOptions(ctx context.Context, cfg *config.Config, stderr io.Wri
 	}
 	defer ks.Close()
 	if !ks.Hy2CertHasSANs {
-		log.Warn("hy2.crt has no subjectAltName; Hysteria2 clients that verify the server name reject it; run meshd renew-hy2-cert and update the node's hy2 cert SHA-256",
-			"server_name", keys.Hy2ServerName)
+		log.Warn("hy2.crt has no subjectAltName; Hysteria2 clients that verify the server name reject it; run meshd renew-hy2-cert and update the node's hy2 cert SHA-256")
+	} else if ks.Hy2CertLegacyName {
+		log.Warn("hy2.crt carries a legacy project-specific name; run meshd renew-hy2-cert and update the node's hy2 cert SHA-256")
 	}
 
 	if cfg.HasRole(config.RoleAuthority) && ks.IssuerKey == nil {

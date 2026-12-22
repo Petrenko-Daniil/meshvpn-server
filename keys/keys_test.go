@@ -13,9 +13,23 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
+
+func assertNeutralCertName(t *testing.T, name string) {
+	t.Helper()
+	if name == "" {
+		t.Fatal("certificate name is empty")
+	}
+	lower := strings.ToLower(name)
+	for _, forbidden := range []string{"meshvpn", "meshbox", "meshd", "hy2", "hysteria", "vpn"} {
+		if strings.Contains(lower, forbidden) {
+			t.Fatalf("certificate name %q contains forbidden token %q", name, forbidden)
+		}
+	}
+}
 
 func TestInitAndLoadKeysPermissions(t *testing.T) {
 	t.Parallel()
@@ -115,32 +129,70 @@ func TestInitAndLoadKeysPermissions(t *testing.T) {
 
 func TestHy2CertHasServerNameSAN(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	info, err := InitKeys(dir, InitOptions{Rand: rand.Reader, Now: func() int64 { return 1_700_000_000_000 }})
+	dir1 := t.TempDir()
+	dir2 := t.TempDir()
+	now := func() int64 { return 1_700_000_000_000 }
+	info, err := InitKeys(dir1, InitOptions{Rand: rand.Reader, Now: now})
 	if err != nil {
-		t.Fatalf("InitKeys: %v", err)
+		t.Fatalf("InitKeys(dir1): %v", err)
 	}
-	cert := readHy2Cert(t, dir)
-	if !slices.Equal(cert.DNSNames, []string{Hy2ServerName}) {
-		t.Fatalf("DNSNames = %v, want [%s]", cert.DNSNames, Hy2ServerName)
+	if _, err := InitKeys(dir2, InitOptions{Rand: rand.Reader, Now: now}); err != nil {
+		t.Fatalf("InitKeys(dir2): %v", err)
 	}
-	if err := cert.VerifyHostname(Hy2ServerName); err != nil {
-		t.Fatalf("VerifyHostname(%s): %v", Hy2ServerName, err)
+	cert1 := readHy2Cert(t, dir1)
+	cert2 := readHy2Cert(t, dir2)
+	if len(cert1.DNSNames) != 1 || cert1.Subject.CommonName != cert1.DNSNames[0] {
+		t.Fatalf("cert1 CN=%q DNSNames=%v, want single matching DNS SAN", cert1.Subject.CommonName, cert1.DNSNames)
 	}
-	ks, err := LoadKeys(dir)
+	if len(cert2.DNSNames) != 1 || cert2.Subject.CommonName != cert2.DNSNames[0] {
+		t.Fatalf("cert2 CN=%q DNSNames=%v, want single matching DNS SAN", cert2.Subject.CommonName, cert2.DNSNames)
+	}
+	assertNeutralCertName(t, cert1.DNSNames[0])
+	assertNeutralCertName(t, cert2.DNSNames[0])
+	if cert1.DNSNames[0] == cert2.DNSNames[0] {
+		t.Fatalf("two installs generated identical Hy2 cert DNS name %q", cert1.DNSNames[0])
+	}
+	if err := cert1.VerifyHostname(cert1.DNSNames[0]); err != nil {
+		t.Fatalf("VerifyHostname(%s): %v", cert1.DNSNames[0], err)
+	}
+	assertNeutralCertName(t, Hy2ServerName)
+
+	ks, err := LoadKeys(dir1)
 	if err != nil {
 		t.Fatalf("LoadKeys: %v", err)
 	}
 	if !ks.Hy2CertHasSANs {
 		t.Fatal("LoadKeys: certificate reported without SAN")
 	}
-	// Already has SANs: RenewHy2Cert is a no-op and reports the same pins.
-	ri, err := RenewHy2Cert(dir, rand.Reader, time.Now(), false)
+	if ks.Hy2CertLegacyName {
+		t.Fatal("LoadKeys: fresh certificate reported with legacy project name")
+	}
+	// Already has neutral SANs: RenewHy2Cert is a no-op and reports the same pins.
+	ri, err := RenewHy2Cert(dir1, rand.Reader, time.Now(), false)
 	if err != nil {
 		t.Fatalf("RenewHy2Cert: %v", err)
 	}
 	if ri.Renewed || ri.Hy2CertSHA256 != info.Hy2CertSHA256 || ri.Hy2SPKISHA256 != info.Hy2SPKISHA256 {
 		t.Fatalf("RenewHy2Cert on SAN cert = %+v, want unchanged %s", ri, info.Hy2CertSHA256)
+	}
+	// Force renewal keeps key/SPKI pins while issuing a fresh neutral name.
+	fi, err := RenewHy2Cert(dir1, rand.Reader, time.Now(), true)
+	if err != nil {
+		t.Fatalf("RenewHy2Cert(force): %v", err)
+	}
+	if !fi.Renewed {
+		t.Fatal("RenewHy2Cert(force): Renewed = false")
+	}
+	if fi.Hy2SPKISHA256 != info.Hy2SPKISHA256 || fi.Hy2PublicKey != info.Hy2PublicKey {
+		t.Fatalf("force renew changed SPKI: %+v, want %s", fi, info.Hy2SPKISHA256)
+	}
+	renewed := readHy2Cert(t, dir1)
+	if len(renewed.DNSNames) != 1 || renewed.Subject.CommonName != renewed.DNSNames[0] {
+		t.Fatalf("renewed CN=%q DNSNames=%v, want single matching DNS SAN", renewed.Subject.CommonName, renewed.DNSNames)
+	}
+	assertNeutralCertName(t, renewed.DNSNames[0])
+	if renewed.DNSNames[0] == cert1.DNSNames[0] {
+		t.Fatalf("force renew reused DNS name %q", renewed.DNSNames[0])
 	}
 }
 
@@ -163,7 +215,7 @@ func TestRenewHy2CertLegacyCommonNameOnly(t *testing.T) {
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(7),
-		Subject:      pkix.Name{CommonName: Hy2ServerName},
+		Subject:      pkix.Name{CommonName: "meshvpn-hy2"},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
 	}
@@ -193,9 +245,10 @@ func TestRenewHy2CertLegacyCommonNameOnly(t *testing.T) {
 		t.Fatalf("SPKI changed: %+v, want %s", ri, info.Hy2SPKISHA256)
 	}
 	cert := readHy2Cert(t, dir)
-	if !slices.Contains(cert.DNSNames, Hy2ServerName) {
-		t.Fatalf("renewed DNSNames = %v", cert.DNSNames)
+	if len(cert.DNSNames) != 1 || cert.Subject.CommonName != cert.DNSNames[0] {
+		t.Fatalf("renewed CN=%q DNSNames=%v, want single matching DNS SAN", cert.Subject.CommonName, cert.DNSNames)
 	}
+	assertNeutralCertName(t, cert.DNSNames[0])
 	leaf := sha256.Sum256(cert.Raw)
 	if hex.EncodeToString(leaf[:]) != ri.Hy2CertSHA256 {
 		t.Fatalf("Hy2CertSHA256 = %s, want %x", ri.Hy2CertSHA256, leaf)
@@ -204,8 +257,8 @@ func TestRenewHy2CertLegacyCommonNameOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadKeys after renew: %v", err)
 	}
-	if !ks.Hy2CertHasSANs || hex.EncodeToString(ks.Hy2CertSHA256[:]) != ri.Hy2CertSHA256 {
-		t.Fatalf("LoadKeys after renew: sans=%t cert=%x want %s", ks.Hy2CertHasSANs, ks.Hy2CertSHA256, ri.Hy2CertSHA256)
+	if !ks.Hy2CertHasSANs || ks.Hy2CertLegacyName || hex.EncodeToString(ks.Hy2CertSHA256[:]) != ri.Hy2CertSHA256 {
+		t.Fatalf("LoadKeys after renew: sans=%t legacy=%t cert=%x want %s", ks.Hy2CertHasSANs, ks.Hy2CertLegacyName, ks.Hy2CertSHA256, ri.Hy2CertSHA256)
 	}
 	pubRaw, err := os.ReadFile(filepath.Join(dir, filePublicJSON)) //nolint:gosec // test temp dir
 	if err != nil {
@@ -217,6 +270,105 @@ func TestRenewHy2CertLegacyCommonNameOnly(t *testing.T) {
 	}
 	if pub.Hy2CertSHA256 != ri.Hy2CertSHA256 || pub.NodeID != info.NodeID {
 		t.Fatalf("public.json = %+v, want hy2_cert_sha256 %s", pub, ri.Hy2CertSHA256)
+	}
+}
+
+func TestRenewHy2CertLegacyProjectName(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	info, err := InitKeys(dir, InitOptions{Rand: rand.Reader, Now: func() int64 { return 1_700_000_000_000 }})
+	if err != nil {
+		t.Fatalf("InitKeys: %v", err)
+	}
+	keyRaw, err := os.ReadFile(filepath.Join(dir, fileHy2Key)) //nolint:gosec // test temp dir
+	if err != nil {
+		t.Fatal(err)
+	}
+	kb, _ := pem.Decode(keyRaw)
+	key, err := x509.ParseECPrivateKey(kb.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(9),
+		Subject:      pkix.Name{CommonName: "meshvpn-hy2"},
+		DNSNames:     []string{"meshvpn-hy2"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, fileHy2Cert), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil { //nolint:gosec // test cert
+		t.Fatal(err)
+	}
+	ks, err := LoadKeys(dir)
+	if err != nil {
+		t.Fatalf("LoadKeys: %v", err)
+	}
+	if !ks.Hy2CertHasSANs || !ks.Hy2CertLegacyName {
+		t.Fatalf("LoadKeys: sans=%t legacy=%t, want true/true", ks.Hy2CertHasSANs, ks.Hy2CertLegacyName)
+	}
+	ri, err := RenewHy2Cert(dir, rand.Reader, time.Now(), false)
+	if err != nil {
+		t.Fatalf("RenewHy2Cert: %v", err)
+	}
+	if !ri.Renewed {
+		t.Fatal("RenewHy2Cert: Renewed = false for a legacy meshvpn-hy2 cert")
+	}
+	if ri.Hy2SPKISHA256 != info.Hy2SPKISHA256 || ri.Hy2PublicKey != info.Hy2PublicKey {
+		t.Fatalf("SPKI changed: %+v, want %s", ri, info.Hy2SPKISHA256)
+	}
+	cert := readHy2Cert(t, dir)
+	if len(cert.DNSNames) != 1 || cert.Subject.CommonName != cert.DNSNames[0] {
+		t.Fatalf("renewed CN=%q DNSNames=%v, want single matching DNS SAN", cert.Subject.CommonName, cert.DNSNames)
+	}
+	assertNeutralCertName(t, cert.DNSNames[0])
+	ks, err = LoadKeys(dir)
+	if err != nil {
+		t.Fatalf("LoadKeys after renew: %v", err)
+	}
+	if !ks.Hy2CertHasSANs || ks.Hy2CertLegacyName || hex.EncodeToString(ks.Hy2CertSHA256[:]) != ri.Hy2CertSHA256 {
+		t.Fatalf("LoadKeys after renew: sans=%t legacy=%t cert=%x want %s", ks.Hy2CertHasSANs, ks.Hy2CertLegacyName, ks.Hy2CertSHA256, ri.Hy2CertSHA256)
+	}
+}
+
+func TestEd25519LeafCertNeutralPerInstallName(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if _, err := InitKeys(dir, InitOptions{Rand: rand.Reader, Now: func() int64 { return 1_700_000_000_000 }}); err != nil {
+		t.Fatalf("InitKeys: %v", err)
+	}
+	ks, err := LoadKeys(dir)
+	if err != nil {
+		t.Fatalf("LoadKeys: %v", err)
+	}
+	defer ks.Close()
+	now := time.Unix(1_700_000_000, 0)
+	c1, err := Ed25519LeafCert(ks.SignKey, rand.Reader, now)
+	if err != nil {
+		t.Fatalf("Ed25519LeafCert(1): %v", err)
+	}
+	c2, err := Ed25519LeafCert(ks.SignKey, rand.Reader, now)
+	if err != nil {
+		t.Fatalf("Ed25519LeafCert(2): %v", err)
+	}
+	x1, err := x509.ParseCertificate(c1.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	x2, err := x509.ParseCertificate(c2.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNeutralCertName(t, x1.Subject.CommonName)
+	assertNeutralCertName(t, x2.Subject.CommonName)
+	if x1.Subject.CommonName == x2.Subject.CommonName {
+		t.Fatalf("Ed25519LeafCert reused CN %q", x1.Subject.CommonName)
+	}
+	if !slices.Equal(x1.RawSubjectPublicKeyInfo, x2.RawSubjectPublicKeyInfo) {
+		t.Fatal("Ed25519LeafCert SPKI changed between issuances")
 	}
 }
 

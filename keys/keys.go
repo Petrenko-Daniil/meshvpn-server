@@ -45,13 +45,13 @@ const (
 	filePublicJSON = "public.json"
 )
 
-// Hy2ServerName is the TLS server name of the self-signed Hysteria2
-// certificate. It is the certificate's only DNS subjectAltName (and its
-// Common Name), so Hysteria2 profiles must set the "sni" parameter to this
-// value: clients that verify the server name (the official hysteria CLI
-// rejects certificates without SANs) then accept the certificate together
-// with the pinSHA256 / SPKI pin.
-const Hy2ServerName = "meshvpn-hy2"
+// Hy2ServerName is kept as a neutral default SNI for callers and tests.
+// New self-signed Hysteria2 certificates no longer use this constant; each
+// install generates its own neutral DNS name for Common Name and DNS SAN.
+//
+// Deprecated: use the certificate's own SAN when hostname matching is needed,
+// or configure a neutral profile sni parameter.
+const Hy2ServerName = "www.example.com"
 
 // InitOptions configures key generation in InitKeys.
 type InitOptions struct {
@@ -95,9 +95,12 @@ type KeySet struct {
 	Hy2KeyPEM     string
 	Hy2CertSHA256 [32]byte
 	Hy2SPKISHA256 [32]byte
-	// Hy2CertHasSANs is false for a hy2.crt issued without the
-	// Hy2ServerName subjectAltName; see RenewHy2Cert.
+	// Hy2CertHasSANs is false for a hy2.crt issued without any DNS
+	// subjectAltName; see RenewHy2Cert.
 	Hy2CertHasSANs bool
+	// Hy2CertLegacyName is true when hy2.crt carries a legacy project-specific
+	// name in its Common Name or DNS subjectAltName; see RenewHy2Cert.
+	Hy2CertLegacyName bool
 }
 
 // KeyResolver resolves logical KeyRef names from DesiredNode to local key material.
@@ -335,7 +338,8 @@ func LoadKeys(dir string) (*KeySet, error) {
 		Hy2CertSHA256: sha256.Sum256(block.Bytes),
 		Hy2SPKISHA256: sha256.Sum256(hy2Cert.RawSubjectPublicKeyInfo),
 
-		Hy2CertHasSANs: slices.Contains(hy2Cert.DNSNames, Hy2ServerName),
+		Hy2CertHasSANs:    len(hy2Cert.DNSNames) > 0,
+		Hy2CertLegacyName: certHasLegacyName(hy2Cert),
 	}, nil
 }
 
@@ -349,12 +353,12 @@ type Hy2CertInfo struct {
 }
 
 // RenewHy2Cert re-issues hy2.crt in dir from the existing hy2.key when the
-// current certificate lacks the Hy2ServerName subjectAltName (or when force
-// is set); otherwise it leaves the files untouched. The private key is kept,
-// so hy2_public_key and hy2_spki_sha256 do not change, but a re-issued
-// certificate has a new hy2_cert_sha256: the node record must be updated
-// with it, or clients that pin the leaf certificate (pinSHA256) reject the
-// node. public.json, when present, is updated as well.
+// current certificate lacks a DNS subjectAltName or carries a legacy
+// project-specific name (or when force is set); otherwise it leaves the files
+// untouched. The private key is kept, so hy2_public_key and hy2_spki_sha256 do
+// not change, but a re-issued certificate has a new hy2_cert_sha256: the node
+// record must be updated with it, or clients that pin the leaf certificate
+// (pinSHA256) reject the node. public.json, when present, is updated as well.
 func RenewHy2Cert(dir string, rand io.Reader, now time.Time, force bool) (*Hy2CertInfo, error) {
 	if rand == nil {
 		return nil, errors.New("keys: nil random reader")
@@ -390,7 +394,7 @@ func RenewHy2Cert(dir string, rand io.Reader, now time.Time, force bool) (*Hy2Ce
 	}
 	if block, _ := pem.Decode(certRaw); block != nil && block.Type == "CERTIFICATE" {
 		if cert, perr := x509.ParseCertificate(block.Bytes); perr == nil && !force &&
-			slices.Contains(cert.DNSNames, Hy2ServerName) && bytes.Equal(cert.RawSubjectPublicKeyInfo, spki) {
+			len(cert.DNSNames) > 0 && !certHasLegacyName(cert) && bytes.Equal(cert.RawSubjectPublicKeyInfo, spki) {
 			sum := sha256.Sum256(block.Bytes)
 			info.Hy2CertSHA256 = hex.EncodeToString(sum[:])
 			return info, nil
@@ -485,9 +489,13 @@ func Ed25519LeafCert(priv crypto.PrivateKey, rand io.Reader, now time.Time) (tls
 	if err != nil {
 		return tls.Certificate{}, err
 	}
+	cn, err := randomNeutralServerName(rand)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: "meshvpn-node"},
+		Subject:      pkix.Name{CommonName: cn},
 		NotBefore:    now.Add(-1 * time.Hour),
 		NotAfter:     now.Add(365 * 24 * time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
@@ -577,23 +585,56 @@ func generateHy2Cert(rand io.Reader, now time.Time) (certPEM, keyPEM string, sha
 	return string(certBytes), string(keyBytes), sha256.Sum256(der), spki, sha256.Sum256(spki), nil
 }
 
-// issueHy2Cert self-signs the Hysteria2 certificate (DER) for key, with
-// Hy2ServerName as Common Name and DNS subjectAltName.
+// issueHy2Cert self-signs the Hysteria2 certificate (DER) for key, with a
+// neutral per-install DNS name as Common Name and DNS subjectAltName.
 func issueHy2Cert(rand io.Reader, key *ecdsa.PrivateKey, now time.Time) ([]byte, error) {
 	serial, err := randomSerial(rand)
 	if err != nil {
 		return nil, err
 	}
+	name, err := randomNeutralServerName(rand)
+	if err != nil {
+		return nil, err
+	}
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: Hy2ServerName},
-		DNSNames:     []string{Hy2ServerName},
+		Subject:      pkix.Name{CommonName: name},
+		DNSNames:     []string{name},
 		NotBefore:    now.Add(-1 * time.Hour),
 		NotAfter:     now.Add(3650 * 24 * time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	return x509.CreateCertificate(rand, tmpl, tmpl, &key.PublicKey, key)
+}
+
+func certHasLegacyName(cert *x509.Certificate) bool {
+	if isLegacyCertName(cert.Subject.CommonName) {
+		return true
+	}
+	return slices.ContainsFunc(cert.DNSNames, isLegacyCertName)
+}
+
+func isLegacyCertName(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.Contains(lower, "meshvpn") ||
+		strings.Contains(lower, "meshbox") ||
+		strings.Contains(lower, "meshd")
+}
+
+// randomNeutralServerName returns a per-install RFC 952/1123 DNS name using
+// only lowercase hex characters (with digits 0-9 mapped to a-j for the leading
+// character) so it cannot carry project or protocol identifiers.
+func randomNeutralServerName(rand io.Reader) (string, error) {
+	var b [8]byte
+	if _, err := io.ReadFull(rand, b[:]); err != nil {
+		return "", err
+	}
+	s := hex.EncodeToString(b[:])
+	if s[0] < 'a' {
+		return string('a'+(s[0]-'0')) + s[1:] + ".internal", nil
+	}
+	return s + ".internal", nil
 }
 
 func randomSerial(rand io.Reader) (*big.Int, error) {

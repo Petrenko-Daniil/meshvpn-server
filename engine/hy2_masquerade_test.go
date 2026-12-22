@@ -42,7 +42,7 @@ func newLoopbackH3Client(t *testing.T) *http.Client {
 		OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
 			TLS: &option.OutboundTLSOptions{
 				Enabled:    true,
-				ServerName: "meshvpn-hy2",
+				ServerName: "www.example.com",
 				Insecure:   true,
 			},
 		},
