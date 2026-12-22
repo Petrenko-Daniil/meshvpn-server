@@ -37,7 +37,7 @@ func backupFixture(t *testing.T, base string) (cfgPath, keyDir, dbPath string) {
 		t.Fatalf("Close: %v", err)
 	}
 	cfgPath = filepath.Join(base, "meshd.json")
-	cfg := `{"roles":["authority"],"network_id":"` + testNetworkID + `","authority":{"listen_addr":"127.0.0.1:9443"},"key_dir":"` + keyDir + `","data_dir":"` + dataDir + `"}`
+	cfg := `{"roles":["authority"],"network_id":"` + testNetworkID + `","authority":{"listen_addr":"127.0.0.1:9443"},"key_dir":"` + filepath.ToSlash(keyDir) + `","data_dir":"` + filepath.ToSlash(dataDir) + `"}`
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func restoreTarget(t *testing.T, base string) (cfgPath, keyDir, dbPath string) {
 	keyDir = filepath.Join(base, "keys")
 	dbPath = filepath.Join(dataDir, "authority", "state.db")
 	cfgPath = filepath.Join(base, "meshd.json")
-	cfg := `{"roles":["authority"],"network_id":"` + testNetworkID + `","authority":{"listen_addr":"127.0.0.1:9443"},"key_dir":"` + keyDir + `","data_dir":"` + dataDir + `"}`
+	cfg := `{"roles":["authority"],"network_id":"` + testNetworkID + `","authority":{"listen_addr":"127.0.0.1:9443"},"key_dir":"` + filepath.ToSlash(keyDir) + `","data_dir":"` + filepath.ToSlash(dataDir) + `"}`
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
