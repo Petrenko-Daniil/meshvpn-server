@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	gosync "sync"
@@ -658,8 +659,10 @@ func TestFirstSeqPersistenceAcrossRestarts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat first_seq.json: %v", err)
 	}
-	if mode := info.Mode().Perm(); mode != 0o600 {
-		t.Fatalf("first_seq.json mode = %o, want 0600", mode)
+	if runtime.GOOS != "windows" {
+		if mode := info.Mode().Perm(); mode != 0o600 {
+			t.Fatalf("first_seq.json mode = %o, want 0600", mode)
+		}
 	}
 
 	// Restart with identical compile config: persisted firstSeq avoids rebuild.

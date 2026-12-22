@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -22,8 +23,11 @@ func TestFileStorePersistenceAndPermissions(t *testing.T) {
 		t.Fatalf("OpenFileStore: %v", err)
 	}
 	info, err := os.Stat(dir)
-	if err != nil || info.Mode().Perm() != 0o700 {
-		t.Fatalf("store dir mode = (%v, %v), want 0700", info, err)
+	if err != nil {
+		t.Fatalf("stat store dir: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
+		t.Fatalf("store dir mode = %04o, want 0700", info.Mode().Perm())
 	}
 
 	if _, err := OpenFileStore("", clk); err == nil {
@@ -58,7 +62,7 @@ func TestFileStorePersistenceAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("entry info: %v", err)
 	}
-	if fi.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Fatalf("record mode = %04o, want 0600", fi.Mode().Perm())
 	}
 

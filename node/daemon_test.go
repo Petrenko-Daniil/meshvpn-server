@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	gosync "sync"
 	"sync/atomic"
@@ -1256,8 +1257,10 @@ func TestNodePersistsStateAndStartsOffline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat state.json: %v", err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("state.json mode = %04o, want 0600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("state.json mode = %04o, want 0600", perm)
+		}
 	}
 	entries, err := os.ReadDir(stateDir)
 	if err != nil {
@@ -1270,8 +1273,10 @@ func TestNodePersistsStateAndStartsOffline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat anti_rollback.json: %v", err)
 	}
-	if perm := arInfo.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("anti_rollback.json mode = %04o, want 0600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := arInfo.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("anti_rollback.json mode = %04o, want 0600", perm)
+		}
 	}
 
 	// State file must not store decrypted K_N keys separately.
@@ -1606,8 +1611,10 @@ func TestNodeCorruptOrMissingStateStartsAndSyncs(t *testing.T) {
 			if err != nil {
 				t.Fatalf("expected state.json to be written after sync: %v", err)
 			}
-			if perm := info.Mode().Perm(); perm != 0o600 {
-				t.Fatalf("state.json mode = %04o, want 0600", perm)
+			if runtime.GOOS != "windows" {
+				if perm := info.Mode().Perm(); perm != 0o600 {
+					t.Fatalf("state.json mode = %04o, want 0600", perm)
+				}
 			}
 		})
 	}

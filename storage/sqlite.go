@@ -50,7 +50,10 @@ func Open(path string) (*SQLite, error) {
 		return nil, err
 	}
 
-	dsn := "file:" + path +
+	// Pass the native filesystem path (not a file: URI) so Windows drive
+	// letters, backslashes, spaces, '#', and '%' are not misinterpreted by
+	// SQLite's URI parser; modernc.org/sqlite strips ?_pragma=... before open.
+	dsn := path +
 		"?_pragma=journal_mode(WAL)" +
 		"&_pragma=synchronous(FULL)" +
 		"&_pragma=busy_timeout(5000)"

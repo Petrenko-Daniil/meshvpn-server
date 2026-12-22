@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	gosync "sync"
 	"sync/atomic"
 	"time"
@@ -25,7 +24,7 @@ const (
 )
 
 func readFileWithDigest(path string) ([]byte, [sha256.Size]byte, error) {
-	f, err := os.Open(path) //nolint:gosec // G304: operator-configured TLS cert/key path
+	f, err := openSharedRead(path)
 	if err != nil {
 		return nil, [sha256.Size]byte{}, err
 	}

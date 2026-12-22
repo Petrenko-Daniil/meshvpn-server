@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -93,7 +94,7 @@ func TestImportLegacyDirStorageRollbackOnApplyFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rawDB, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+	rawDB, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,6 +126,9 @@ func TestImportLegacyDirStorageRollbackOnApplyFailure(t *testing.T) {
 }
 
 func TestImportLegacyDirStorageUnreadableFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("0000 file mode is only read-only on Windows and remains readable")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("running as root bypasses 0000 file mode")
 	}

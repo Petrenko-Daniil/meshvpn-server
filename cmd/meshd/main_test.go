@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	gosync "sync"
@@ -36,6 +37,7 @@ import (
 	"meshvpn.local/server/config"
 	"meshvpn.local/server/extsub/authfetch"
 	"meshvpn.local/server/extsub/fetch"
+	"meshvpn.local/server/internal/privfile"
 	"meshvpn.local/server/keys"
 )
 
@@ -60,8 +62,11 @@ func TestCLIInitKeysAndVersion(t *testing.T) {
 		t.Fatalf("unexpected public info: %+v", info)
 	}
 	st, err := os.Stat(filepath.Join(dir, "sign.key"))
-	if err != nil || st.Mode().Perm() != 0o600 {
-		t.Fatalf("sign.key stat = (%v, %v), want 0600", st, err)
+	if err != nil {
+		t.Fatalf("stat sign.key: %v", err)
+	}
+	if runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
+		t.Fatalf("sign.key mode = %04o, want 0600", st.Mode().Perm())
 	}
 
 	// Non-JSON init-keys prints all public values.
@@ -162,7 +167,7 @@ func TestRunPendingNetworkIDFileAndSecretsFile(t *testing.T) {
 		"pseudo_secret_hex": "` + strings.Repeat("2", 64) + `",
 		"sub_secret_hex": "` + strings.Repeat("3", 64) + `"
 	}`
-	if err := os.WriteFile(secPath, []byte(secJSON), 0o600); err != nil {
+	if err := privfile.WriteAtomic(secPath, []byte(secJSON)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -410,7 +415,7 @@ func TestAuthorityExtsubFetchAndGatewayBundle(t *testing.T) {
 		"sub_secret_hex": "` + hex.EncodeToString(subSec) + `",
 		"extsub_secret_hex": "` + extsubSecHex + `"
 	}`
-	if err := os.WriteFile(secPath, []byte(secJSON), 0o600); err != nil {
+	if err := privfile.WriteAtomic(secPath, []byte(secJSON)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -618,8 +623,12 @@ func TestAuthorityExtsubFetchAndGatewayBundle(t *testing.T) {
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("extsub dir entries = (%d, %v), want 1", len(entries), err)
 	}
-	if fi, err := entries[0].Info(); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("snapshot file mode = (%v, %v), want 0600", fi, err)
+	fi, err := entries[0].Info()
+	if err != nil {
+		t.Fatalf("snapshot file info: %v", err)
+	}
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
+		t.Fatalf("snapshot file mode = %04o, want 0600", fi.Mode().Perm())
 	}
 	snap, _, err := extsub.OpenSnapshot(func(uint64) ([]byte, error) { return extsubSec, nil }, netID[:], resID, snapRaw)
 	if err != nil {
@@ -686,8 +695,10 @@ func TestAuthorityExtsubFetchAndGatewayBundle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected authority first_seq.json at %s: %v", firstSeqPath, err)
 	}
-	if mode := fsInfo.Mode().Perm(); mode != 0o600 {
-		t.Fatalf("first_seq.json mode = %04o, want 0600", mode)
+	if runtime.GOOS != "windows" {
+		if mode := fsInfo.Mode().Perm(); mode != 0o600 {
+			t.Fatalf("first_seq.json mode = %04o, want 0600", mode)
+		}
 	}
 
 	// 9. Clean shutdown and verify no secret leaked into logs.

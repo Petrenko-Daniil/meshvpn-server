@@ -7,11 +7,13 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/creds"
+	"meshvpn.local/server/internal/privfile"
 )
 
 var testNetID = strings.Repeat("a", 64)
@@ -239,13 +241,16 @@ func TestResolveNetworkIDAndLoadSecretsFile(t *testing.T) {
 		"extsub_secret_hex": "` + strings.Repeat("4", 64) + `",
 		"prev_extsub_secret_hex": "` + strings.Repeat("5", 64) + `"
 	}`
-	if err := os.WriteFile(secPath, []byte(secJSON), 0o644); err != nil { //nolint:gosec // testing insecure permission check
-		t.Fatal(err)
+	if runtime.GOOS != "windows" {
+		if err := os.WriteFile(secPath, []byte(secJSON), 0o644); err != nil { //nolint:gosec // testing insecure permission check
+			t.Fatal(err)
+		}
+		if _, _, err := LoadAuthoritySecretsFile(secPath, netHash); err == nil {
+			t.Fatal("expected LoadAuthoritySecretsFile to reject 0644 permissions")
+		}
 	}
-	if _, _, err := LoadAuthoritySecretsFile(secPath, netHash); err == nil {
-		t.Fatal("expected LoadAuthoritySecretsFile to reject 0644 permissions")
-	}
-	if err := os.Chmod(secPath, 0o600); err != nil {
+	// Write with owner-only ACLs (0600 on POSIX, protected DACL on Windows).
+	if err := privfile.WriteAtomic(secPath, []byte(secJSON)); err != nil {
 		t.Fatal(err)
 	}
 	wrongNet := chain.Hash{0xff}
@@ -265,7 +270,7 @@ func TestResolveNetworkIDAndLoadSecretsFile(t *testing.T) {
 
 	badPrevPath := filepath.Join(dir, "secrets-bad-prev.json")
 	badPrevJSON := `{"version":1,"network_id":"` + testNetID + `","prev_cred_secret_hex":"not-hex"}`
-	if err := os.WriteFile(badPrevPath, []byte(badPrevJSON), 0o600); err != nil {
+	if err := privfile.WriteAtomic(badPrevPath, []byte(badPrevJSON)); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := LoadAuthoritySecretsFile(badPrevPath, netHash); err == nil {

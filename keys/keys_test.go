@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -58,14 +59,16 @@ func TestInitAndLoadKeysPermissions(t *testing.T) {
 		t.Fatal("InitKeys without Force succeeded on existing dir")
 	}
 
-	// Verify all secret files have 0600 permissions.
-	for _, name := range []string{fileSignKey, fileBoxKey, fileIssuerKey, fileRealityKey, fileAWGKey, fileOverlayKey, fileHy2Key} {
-		st, err := os.Stat(filepath.Join(dir, name))
-		if err != nil {
-			t.Fatalf("Stat(%s): %v", name, err)
-		}
-		if st.Mode().Perm() != 0o600 {
-			t.Fatalf("%s mode = %04o, want 0600", name, st.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		// Verify all secret files have 0600 permissions.
+		for _, name := range []string{fileSignKey, fileBoxKey, fileIssuerKey, fileRealityKey, fileAWGKey, fileOverlayKey, fileHy2Key} {
+			st, err := os.Stat(filepath.Join(dir, name))
+			if err != nil {
+				t.Fatalf("Stat(%s): %v", name, err)
+			}
+			if st.Mode().Perm() != 0o600 {
+				t.Fatalf("%s mode = %04o, want 0600", name, st.Mode().Perm())
+			}
 		}
 	}
 
@@ -99,12 +102,14 @@ func TestInitAndLoadKeysPermissions(t *testing.T) {
 		t.Fatalf("expected 1 leaf cert with key, got %d", len(cert.Certificate))
 	}
 
-	// Insecure permission check on LoadKeys.
-	if err := os.Chmod(filepath.Join(dir, fileSignKey), 0o644); err != nil { //nolint:gosec // intentionally testing insecure permission rejection
-		t.Fatal(err)
-	}
-	if _, err := LoadKeys(dir); err == nil {
-		t.Fatal("LoadKeys accepted 0644 private key")
+	if runtime.GOOS != "windows" {
+		// Insecure permission check on LoadKeys (Windows ACL rejection is tested in internal/privfile).
+		if err := os.Chmod(filepath.Join(dir, fileSignKey), 0o644); err != nil { //nolint:gosec // intentionally testing insecure permission rejection
+			t.Fatal(err)
+		}
+		if _, err := LoadKeys(dir); err == nil {
+			t.Fatal("LoadKeys accepted 0644 private key")
+		}
 	}
 }
 

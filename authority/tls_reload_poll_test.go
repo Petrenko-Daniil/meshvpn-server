@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	gosync "sync"
 	"sync/atomic"
 	"testing"
@@ -83,7 +84,15 @@ func atomicWriteFile(t *testing.T, path string, data []byte) {
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	var err error
+	for range 20 {
+		err = os.Rename(tmp, path)
+		if err == nil || runtime.GOOS != "windows" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 }
@@ -332,6 +341,9 @@ func TestFileCertReloaderSymlinkAndSameStampSwap(t *testing.T) {
 	}
 
 	if err := os.Symlink(arch1Cert, certLink); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unavailable on Windows: %v", err)
+		}
 		t.Fatal(err)
 	}
 	if err := os.Symlink(arch1Key, keyLink); err != nil {
