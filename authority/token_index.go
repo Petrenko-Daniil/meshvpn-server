@@ -1,0 +1,365 @@
+package authority
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"crypto/subtle"
+
+	"meshvpn.local/core/cbor"
+	"meshvpn.local/core/chain"
+	"meshvpn.local/core/compile"
+	"meshvpn.local/core/creds"
+	"meshvpn.local/core/crypto"
+	"meshvpn.local/core/hlc"
+	"meshvpn.local/core/oplog"
+	"meshvpn.local/core/sync"
+)
+
+const (
+	bundleTokenEncodedLen = 32 // base64url_nopad of 24-byte token (§5.4)
+	subTokenEncodedLen    = 32 // base64url_nopad of 24-byte token (§5.5)
+	maxSnapshotRetries    = 3
+)
+
+// snapshotKey identifies the exact authority inputs from which an
+// authoritySnapshot was materialized. Any change to the chain head, oplog
+// digest, materialized state digest at now (catching future-op activation and
+// KeyDef.NotAfter bounds), secret version, or g_grace expiry flips the key and
+// forces a lazy rebuild.
+type snapshotKey struct {
+	hasHead     bool
+	chainHead   chain.Hash
+	opsDigest   crypto.Hash
+	stateDigest crypto.Hash
+	secretsVer  uint64
+	secretGen   uint64
+	graceActive bool
+}
+
+type bundleTokenEntry struct {
+	token [bundleTokenEncodedLen]byte
+	auth  *deviceAuth
+}
+
+type subTokenEntry struct {
+	token  [subTokenEncodedLen]byte
+	userID []byte
+	devID  []byte
+}
+
+// authoritySnapshot is an immutable, lazily rebuilt view of the authority's
+// compiled compile.State and O(1) token indexes.
+type authoritySnapshot struct {
+	key           snapshotKey
+	indexKey      [32]byte
+	secrets       SecretsSnapshot
+	compiledState *compile.State
+	bundleTokens  map[[32]byte][]bundleTokenEntry
+	subTokens     map[[32]byte][]subTokenEntry
+}
+
+func tokenDigest(key [32]byte, tok string) [32]byte {
+	var buf [64]byte
+	copy(buf[:32], key[:])
+	copy(buf[32:], tok)
+	return sha256.Sum256(buf[:])
+}
+
+func isPrevSubSecretActive(sec SecretsSnapshot, nowMs int64) bool {
+	if sec.PrevSubSecret == nil || sec.SecretGen < 1 {
+		return false
+	}
+	var nowSec uint64
+	if nowMs > 0 {
+		nowSec = uint64(nowMs / 1000)
+	}
+	// Exact equivalent of nowSec < sec.GRotatedAtUnix + sec.GGraceSec without
+	// uint64 overflow.
+	if nowSec < sec.GRotatedAtUnix {
+		return true
+	}
+	return nowSec-sec.GRotatedAtUnix < sec.GGraceSec
+}
+
+func activeSubSecrets(sec SecretsSnapshot, nowMs int64) [][]byte {
+	var list [][]byte
+	if sec.HasSubSecret {
+		list = append(list, sec.SubSecret[:])
+	}
+	if isPrevSubSecretActive(sec, nowMs) {
+		list = append(list, sec.PrevSubSecret[:])
+	}
+	return list
+}
+
+func (a *deviceAuth) clone() *deviceAuth {
+	if a == nil {
+		return nil
+	}
+	return &deviceAuth{
+		deviceID: bytes.Clone(a.deviceID),
+		manual:   a.manual,
+		boxKey:   bytes.Clone(a.boxKey),
+	}
+}
+
+func buildAuthoritySnapshot(key snapshotKey, indexKey [32]byte, ost *oplog.State, sec SecretsSnapshot, nowMs int64) *authoritySnapshot {
+	snap := &authoritySnapshot{
+		key:      key,
+		indexKey: indexKey,
+		secrets:  sec,
+	}
+	if st, err := compile.FromOplog(ost, compile.MetaFromOplog(ost)); err == nil {
+		snap.compiledState = st
+	}
+	subSecrets := activeSubSecrets(sec, nowMs)
+	if len(subSecrets) == 0 || ost == nil {
+		return snap
+	}
+
+	bundleTokens := make(map[[32]byte][]bundleTokenEntry)
+	subTokens := make(map[[32]byte][]subTokenEntry)
+
+	// Index active users first so user-level subscription tokens take
+	// precedence on a hypothetical collision.
+	for ek, fields := range ost.Entities {
+		if ek.Type != oplog.EntityUser {
+			continue
+		}
+		if ost.Revoked[ek] {
+			continue
+		}
+		if !userActive(fields) {
+			continue
+		}
+		uid := []byte(ek.ID)
+		if len(uid) != creds.UserIDSize {
+			continue
+		}
+		for _, ss := range subSecrets {
+			_, candidate, err := sync.SubToken(ss, uid, nil)
+			if err != nil || len(candidate) != subTokenEncodedLen {
+				continue
+			}
+			var tokArr [subTokenEncodedLen]byte
+			copy(tokArr[:], candidate)
+			dig := tokenDigest(indexKey, candidate)
+			subTokens[dig] = append(subTokens[dig], subTokenEntry{
+				token:  tokArr,
+				userID: bytes.Clone(uid),
+			})
+		}
+	}
+
+	// Index active devices of active users for both bundle_token and sub_token.
+	for ek, fields := range ost.Entities {
+		if ek.Type != oplog.EntityDevice {
+			continue
+		}
+		if ost.Revoked[ek] {
+			continue
+		}
+		var userID []byte
+		if raw, has := fields[oplog.DeviceUser]; has {
+			_ = cbor.Unmarshal(raw, &userID)
+		}
+		if len(userID) != creds.UserIDSize {
+			continue
+		}
+		uKey := oplog.EntityKey{Type: oplog.EntityUser, ID: string(userID)}
+		if ost.Revoked[uKey] {
+			continue
+		}
+		uf, uok := ost.Entities[uKey]
+		if !uok || !userActive(uf) {
+			continue
+		}
+		devID := []byte(ek.ID)
+		var manual bool
+		if rawM, hasM := fields[oplog.DeviceManual]; hasM {
+			_ = cbor.Unmarshal(rawM, &manual)
+		}
+		var boxKey []byte
+		if rawB, hasB := fields[oplog.DeviceBoxKey]; hasB {
+			_ = cbor.Unmarshal(rawB, &boxKey)
+		}
+		auth := &deviceAuth{
+			deviceID: bytes.Clone(devID),
+			manual:   manual,
+			boxKey:   bytes.Clone(boxKey),
+		}
+		for _, ss := range subSecrets {
+			_, candidate, err := sync.BundleToken(ss, userID, devID)
+			if err == nil && len(candidate) == bundleTokenEncodedLen {
+				var tokArr [bundleTokenEncodedLen]byte
+				copy(tokArr[:], candidate)
+				dig := tokenDigest(indexKey, candidate)
+				bundleTokens[dig] = append(bundleTokens[dig], bundleTokenEntry{
+					token: tokArr,
+					auth:  auth,
+				})
+			}
+			_, subCand, err := sync.SubToken(ss, userID, devID)
+			if err == nil && len(subCand) == subTokenEncodedLen {
+				var tokArr [subTokenEncodedLen]byte
+				copy(tokArr[:], subCand)
+				dig := tokenDigest(indexKey, subCand)
+				subTokens[dig] = append(subTokens[dig], subTokenEntry{
+					token:  tokArr,
+					userID: bytes.Clone(userID),
+					devID:  bytes.Clone(devID),
+				})
+			}
+		}
+	}
+
+	snap.bundleTokens = bundleTokens
+	snap.subTokens = subTokens
+	return snap
+}
+
+func userActive(fields map[uint64]cbor.RawMessage) bool {
+	var status uint64 = 1
+	if rawS, hasS := fields[oplog.UserStatus]; hasS {
+		_ = cbor.Unmarshal(rawS, &status)
+	}
+	return status == 1
+}
+
+// matchBundleToken performs an O(1) keyed-hash lookup followed by constant-time
+// comparison across the entire bucket with no early exit. Unknown, revoked,
+// and suspended-user tokens are absent from the index and return (nil, false).
+func (snap *authoritySnapshot) matchBundleToken(tok string) (*deviceAuth, bool) {
+	if len(tok) != bundleTokenEncodedLen || snap == nil || len(snap.bundleTokens) == 0 {
+		return nil, false
+	}
+	var tokArr [bundleTokenEncodedLen]byte
+	copy(tokArr[:], tok)
+	dig := tokenDigest(snap.indexKey, tok)
+	entries := snap.bundleTokens[dig]
+	var matched *deviceAuth
+	for i := range entries {
+		if subtle.ConstantTimeCompare(entries[i].token[:], tokArr[:]) == 1 {
+			matched = entries[i].auth
+		}
+	}
+	if matched == nil {
+		return nil, false
+	}
+	return matched.clone(), true
+}
+
+// matchSubToken performs an O(1) keyed-hash lookup followed by constant-time
+// comparison across the entire bucket with no early exit. Unknown, revoked,
+// and suspended-user tokens are absent from the index and return false.
+func (snap *authoritySnapshot) matchSubToken(tok string) (userID, devID []byte, ok bool) {
+	if len(tok) != subTokenEncodedLen || snap == nil || len(snap.subTokens) == 0 {
+		return nil, nil, false
+	}
+	var tokArr [subTokenEncodedLen]byte
+	copy(tokArr[:], tok)
+	dig := tokenDigest(snap.indexKey, tok)
+	entries := snap.subTokens[dig]
+	var matched *subTokenEntry
+	for i := range entries {
+		if subtle.ConstantTimeCompare(entries[i].token[:], tokArr[:]) == 1 {
+			if matched == nil || (len(matched.devID) > 0 && len(entries[i].devID) == 0) {
+				matched = &entries[i]
+			}
+		}
+	}
+	if matched == nil {
+		return nil, nil, false
+	}
+	return bytes.Clone(matched.userID), bytes.Clone(matched.devID), true
+}
+
+func (s *Server) currentSecrets() (SecretsSnapshot, uint64) {
+	s.mu.Lock()
+	sec := s.secrets
+	ver := s.secretsVer
+	s.mu.Unlock()
+	return sec, ver
+}
+
+func (s *Server) snapshotKey(sec SecretsSnapshot, secVer uint64, nowMs int64) (snapshotKey, error) {
+	head, hasHead := s.cfg.Store.ChainHead()
+	if !hasHead {
+		return snapshotKey{}, sync.ErrUnavailable
+	}
+	opsDig, err := s.cfg.Store.OpsDigest()
+	if err != nil {
+		return snapshotKey{}, sync.ErrUnavailable
+	}
+	stateDig, err := s.cfg.Store.StateDigest(hlc.New(nowMs, 0))
+	if err != nil {
+		return snapshotKey{}, sync.ErrUnavailable
+	}
+	return snapshotKey{
+		hasHead:     hasHead,
+		chainHead:   head,
+		opsDigest:   opsDig,
+		stateDigest: stateDig,
+		secretsVer:  secVer,
+		secretGen:   sec.SecretGen,
+		graceActive: isPrevSubSecretActive(sec, nowMs),
+	}, nil
+}
+
+func (s *Server) snapshotMatchesKey(key snapshotKey, nowMs int64) bool {
+	sec, secVer := s.currentSecrets()
+	cur, err := s.snapshotKey(sec, secVer, nowMs)
+	return err == nil && cur == key
+}
+
+// snapshot returns the cached authoritySnapshot if its key still matches the
+// current chain head, oplog digest, state digest at nowMs, secret version, and
+// g_grace state; otherwise it lazily rebuilds and caches a fresh snapshot.
+func (s *Server) snapshot(nowMs int64) (*authoritySnapshot, error) {
+	for range maxSnapshotRetries {
+		sec, secVer := s.currentSecrets()
+		keyBefore, err := s.snapshotKey(sec, secVer, nowMs)
+		if err != nil {
+			return nil, err
+		}
+
+		s.snapMu.RLock()
+		cached := s.snap
+		s.snapMu.RUnlock()
+		if cached != nil && cached.key == keyBefore {
+			return cached, nil
+		}
+
+		ost, err := s.cfg.Store.OplogState(hlc.New(nowMs, 0))
+		if err != nil {
+			return nil, sync.ErrUnavailable
+		}
+		secAfter, secVerAfter := s.currentSecrets()
+		keyAfter, err := s.snapshotKey(secAfter, secVerAfter, nowMs)
+		if err != nil {
+			return nil, err
+		}
+		if keyAfter != keyBefore {
+			continue
+		}
+
+		built := buildAuthoritySnapshot(keyAfter, s.indexKey, ost, secAfter, nowMs)
+		s.snapMu.Lock()
+		s.snap = built
+		s.snapMu.Unlock()
+		return built, nil
+	}
+
+	// Under continuous concurrent writes, return a consistent point-in-time
+	// snapshot without poisoning the shared cache.
+	sec, secVer := s.currentSecrets()
+	key, err := s.snapshotKey(sec, secVer, nowMs)
+	if err != nil {
+		return nil, err
+	}
+	ost, err := s.cfg.Store.OplogState(hlc.New(nowMs, 0))
+	if err != nil {
+		return nil, sync.ErrUnavailable
+	}
+	return buildAuthoritySnapshot(key, s.indexKey, ost, sec, nowMs), nil
+}

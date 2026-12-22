@@ -24,6 +24,7 @@ import (
 	"meshvpn.local/core/bundle"
 	"meshvpn.local/core/cbor"
 	"meshvpn.local/core/chain"
+	"meshvpn.local/core/compile"
 	"meshvpn.local/core/creds"
 	"meshvpn.local/core/crypto"
 	"meshvpn.local/core/env"
@@ -83,14 +84,21 @@ type Server struct {
 	popStore *pop.Store
 	log      *slog.Logger
 
-	mu      gosync.Mutex
-	secrets SecretsSnapshot
-	lastSeq map[string]uint64 // audienceKey -> monotonic Seq
+	mu         gosync.Mutex
+	secrets    SecretsSnapshot
+	secretsVer uint64
+	lastSeq    map[string]uint64 // audienceKey -> monotonic Seq
 	// firstSeq is the Seq of the first bundle this process issued to an
 	// audience. Compile inputs outside the log (overlay, chains, probe
 	// sink: meshd config) are fixed for the process, so only a bundle with
 	// Seq >= firstSeq is known to reflect them (issue #22).
 	firstSeq map[string]uint64
+
+	// snap caches compiled compile.State and O(1) token indexes; never
+	// acquire mu while holding snapMu.
+	indexKey [32]byte
+	snapMu   gosync.RWMutex
+	snap     *authoritySnapshot
 
 	ln        net.Listener
 	httpSrv   *http.Server
@@ -174,6 +182,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		}
 	}
 
+	var indexKey [32]byte
+	if _, err := io.ReadFull(cfg.Rand, indexKey[:]); err != nil {
+		return nil, fmt.Errorf("authority: token index key: %w", err)
+	}
+
 	s := &Server{
 		cfg:      cfg,
 		hlcClock: hlc.NewClock(cfg.Clock.Now),
@@ -182,6 +195,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		secrets:  cfg.Secrets,
 		lastSeq:  make(map[string]uint64),
 		firstSeq: make(map[string]uint64),
+		indexKey: indexKey,
 		syncCh:   make(chan struct{}, 1),
 		inFlight: make(map[string]bool),
 		leaseCh:  make(chan struct{}, 1),
@@ -218,7 +232,11 @@ func (s *Server) PopStore() *pop.Store { return s.popStore }
 func (s *Server) UpdateSecrets(sec SecretsSnapshot) {
 	s.mu.Lock()
 	s.secrets = sec
+	s.secretsVer++
 	s.mu.Unlock()
+	s.snapMu.Lock()
+	s.snap = nil
+	s.snapMu.Unlock()
 }
 
 // ExtsubSecret returns extsub_secret[g] from the authority's active secrets.
@@ -794,9 +812,13 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 		}
 	}
 
-	ost, err := s.oplogState()
+	nowMs := s.cfg.Clock.Now()
+	nowHLC := hlc.New(nowMs, 0).Uint64()
+	notAfterHLC := hlc.New(nowMs+s.cfg.BundleTTL.Milliseconds(), 0).Uint64()
+
+	ost, err := s.cfg.Store.OplogState(hlc.New(nowMs, 0))
 	if err != nil {
-		return nil, err
+		return nil, sync.ErrUnavailable
 	}
 
 	// Verify target audience entity exists and is not revoked.
@@ -836,11 +858,15 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 	seq := max(s.lastSeq[audKey], req.KnownSeq) + 1
 	s.lastSeq[audKey] = seq
 	sec := s.secrets
+	secVer := s.secretsVer
 	s.mu.Unlock()
 
-	nowMs := s.cfg.Clock.Now()
-	nowHLC := hlc.New(nowMs, 0).Uint64()
-	notAfterHLC := hlc.New(nowMs+s.cfg.BundleTTL.Milliseconds(), 0).Uint64()
+	var compiled *compile.State
+	if snap, snapErr := s.snapshot(nowMs); snapErr == nil && snap != nil &&
+		snap.key.hasHead && snap.key.chainHead == head && snap.key.opsDigest == opsDig &&
+		snap.key.secretsVer == secVer && s.snapshotMatchesKey(snap.key, nowMs) {
+		compiled = snap.compiledState
+	}
 
 	b, err := s.cfg.Compiler.CompileBundle(ctx, BundleRequest{
 		NetworkID: s.cfg.NetworkID,
@@ -848,15 +874,16 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 			Kind: req.Audience.Kind,
 			ID:   bytes.Clone(req.Audience.ID),
 		},
-		Seq:        seq,
-		NowHLC:     nowHLC,
-		NotAfter:   notAfterHLC,
-		Chain:      chainPath,
-		ChainHead:  head,
-		ChainState: chainState,
-		OplogState: ost,
-		RawOps:     rawOps,
-		Secrets:    sec,
+		Seq:           seq,
+		NowHLC:        nowHLC,
+		NotAfter:      notAfterHLC,
+		Chain:         chainPath,
+		ChainHead:     head,
+		ChainState:    chainState,
+		OplogState:    ost,
+		CompiledState: compiled,
+		RawOps:        rawOps,
+		Secrets:       sec,
 	})
 	if err != nil {
 		return nil, err
@@ -968,30 +995,57 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ost, err := s.oplogState()
+	nowMs := s.cfg.Clock.Now()
+	snap, err := s.snapshot(nowMs)
 	if err != nil {
 		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 		return
 	}
 
-	s.mu.Lock()
-	sec := s.secrets
-	s.mu.Unlock()
-
-	userID, devID, matched := s.matchSubToken(ost, sec, token)
+	userID, devID, matched := snap.matchSubToken(token)
 	if !matched {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
 
+	ost, err := s.cfg.Store.OplogState(hlc.New(nowMs, 0))
+	if err != nil {
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	var compiled *compile.State
+	if s.snapshotMatchesKey(snap.key, nowMs) {
+		compiled = snap.compiledState
+	} else {
+		snap, err = s.snapshot(nowMs)
+		if err != nil {
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		userID, devID, matched = snap.matchSubToken(token)
+		if !matched {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		ost, err = s.cfg.Store.OplogState(hlc.New(nowMs, 0))
+		if err != nil {
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if s.snapshotMatchesKey(snap.key, nowMs) {
+			compiled = snap.compiledState
+		}
+	}
+
 	body, ct, err := s.cfg.Compiler.CompileSubscription(r.Context(), SubscriptionRequest{
-		NetworkID:  s.cfg.NetworkID,
-		UserID:     userID,
-		DeviceID:   devID,
-		Format:     format,
-		NowHLC:     nowHLCFromMs(s.cfg.Clock.Now()),
-		OplogState: ost,
-		Secrets:    sec,
+		NetworkID:     s.cfg.NetworkID,
+		UserID:        userID,
+		DeviceID:      devID,
+		Format:        format,
+		NowHLC:        nowHLCFromMs(nowMs),
+		OplogState:    ost,
+		CompiledState: compiled,
+		Secrets:       snap.secrets,
 	})
 	if err != nil {
 		if errors.Is(err, ErrBadFormat) {
@@ -1029,14 +1083,11 @@ func (s *Server) authenticateDeviceBearer(r *http.Request) (*deviceAuth, error) 
 	if tok == "" {
 		return nil, sync.ErrUnauthorized
 	}
-	ost, err := s.oplogState()
+	snap, err := s.snapshot(s.cfg.Clock.Now())
 	if err != nil {
 		return nil, sync.ErrUnavailable
 	}
-	s.mu.Lock()
-	sec := s.secrets
-	s.mu.Unlock()
-	dev, ok := s.matchBundleToken(ost, sec, tok)
+	dev, ok := snap.matchBundleToken(tok)
 	if !ok {
 		return nil, sync.ErrUnauthorized
 	}
@@ -1100,14 +1151,11 @@ func (s *Server) authenticateRequestWithDevice(r *http.Request, allowBearer bool
 
 	if allowBearer {
 		if tok := parseBearerToken(r.Header.Get("Authorization")); tok != "" {
-			ost, err := s.oplogState()
+			snap, err := s.snapshot(s.cfg.Clock.Now())
 			if err != nil {
 				return sync.Caller{}, nil, sync.ErrUnavailable
 			}
-			s.mu.Lock()
-			sec := s.secrets
-			s.mu.Unlock()
-			dev, ok := s.matchBundleToken(ost, sec, tok)
+			dev, ok := snap.matchBundleToken(tok)
 			if !ok {
 				return sync.Caller{}, nil, sync.ErrUnauthorized
 			}
@@ -1116,155 +1164,6 @@ func (s *Server) authenticateRequestWithDevice(r *http.Request, allowBearer bool
 	}
 
 	return sync.Caller{Role: sync.CallerAnonymous, ID: "ip:" + remoteHost(r.RemoteAddr)}, nil, nil
-}
-
-const bundleTokenEncodedLen = 32 // base64url_nopad of 24-byte token (§5.4)
-
-func (s *Server) activeSubSecrets(sec SecretsSnapshot) [][]byte {
-	var list [][]byte
-	if sec.HasSubSecret {
-		list = append(list, sec.SubSecret[:])
-	}
-	if sec.PrevSubSecret != nil && sec.SecretGen >= 1 {
-		nowMs := s.cfg.Clock.Now()
-		var nowSec uint64
-		if nowMs > 0 {
-			nowSec = uint64(nowMs / 1000)
-		}
-		if nowSec < sec.GRotatedAtUnix+sec.GGraceSec {
-			list = append(list, sec.PrevSubSecret[:])
-		}
-	}
-	return list
-}
-
-// matchBundleToken scans every device entity without early exit and compares
-// tokens in constant time. Unknown, revoked-device, and suspended-user tokens
-// all yield (nil, false) so callers cannot distinguish whether a token or
-// device exists.
-func (s *Server) matchBundleToken(st *oplog.State, sec SecretsSnapshot, tok string) (*deviceAuth, bool) {
-	if len(tok) != bundleTokenEncodedLen {
-		return nil, false
-	}
-	secrets := s.activeSubSecrets(sec)
-	if len(secrets) == 0 {
-		return nil, false
-	}
-	tokBytes := []byte(tok)
-	var matched *deviceAuth
-	for ek, fields := range st.Entities {
-		if ek.Type != oplog.EntityDevice {
-			continue
-		}
-		var userID []byte
-		if raw, has := fields[oplog.DeviceUser]; has {
-			_ = cbor.Unmarshal(raw, &userID)
-		}
-		if len(userID) != creds.UserIDSize {
-			continue
-		}
-		devID := []byte(ek.ID)
-		for _, ss := range secrets {
-			_, candidate, err := sync.BundleToken(ss, userID, devID)
-			if err != nil || len(candidate) != bundleTokenEncodedLen {
-				continue
-			}
-			if subtle.ConstantTimeCompare([]byte(candidate), tokBytes) != 1 {
-				continue
-			}
-			uKey := oplog.EntityKey{Type: oplog.EntityUser, ID: string(userID)}
-			if st.Revoked[ek] || st.Revoked[uKey] {
-				continue
-			}
-			uf, uok := st.Entities[uKey]
-			if !uok {
-				continue
-			}
-			var status uint64 = 1
-			if rawS, hasS := uf[oplog.UserStatus]; hasS {
-				_ = cbor.Unmarshal(rawS, &status)
-			}
-			if status != 1 {
-				continue
-			}
-			var manual bool
-			if rawM, hasM := fields[oplog.DeviceManual]; hasM {
-				_ = cbor.Unmarshal(rawM, &manual)
-			}
-			var boxKey []byte
-			if rawB, hasB := fields[oplog.DeviceBoxKey]; hasB {
-				_ = cbor.Unmarshal(rawB, &boxKey)
-			}
-			matched = &deviceAuth{
-				deviceID: bytes.Clone(devID),
-				manual:   manual,
-				boxKey:   bytes.Clone(boxKey),
-			}
-		}
-	}
-	return matched, matched != nil
-}
-
-func (s *Server) matchSubToken(st *oplog.State, sec SecretsSnapshot, tok string) (userID, devID []byte, ok bool) {
-	secrets := s.activeSubSecrets(sec)
-	if len(secrets) == 0 {
-		return nil, nil, false
-	}
-	// Check active users (user-level subscription, device_id = b"").
-	for ek, fields := range st.Entities {
-		if ek.Type != oplog.EntityUser {
-			continue
-		}
-		var status uint64 = 1
-		if rawS, hasS := fields[oplog.UserStatus]; hasS {
-			_ = cbor.Unmarshal(rawS, &status)
-		}
-		if status != 1 {
-			continue
-		}
-		uid := []byte(ek.ID)
-		if len(uid) != creds.UserIDSize {
-			continue
-		}
-		for _, ss := range secrets {
-			_, candidate, err := sync.SubToken(ss, uid, nil)
-			if err == nil && len(candidate) == len(tok) && subtle.ConstantTimeCompare([]byte(candidate), []byte(tok)) == 1 {
-				return uid, nil, true
-			}
-		}
-	}
-	// Check active devices of active users.
-	for ek, fields := range st.Entities {
-		if ek.Type != oplog.EntityDevice {
-			continue
-		}
-		var uid []byte
-		if raw, has := fields[oplog.DeviceUser]; has {
-			_ = cbor.Unmarshal(raw, &uid)
-		}
-		if len(uid) != creds.UserIDSize {
-			continue
-		}
-		uFields, uok := st.Entities[oplog.EntityKey{Type: oplog.EntityUser, ID: string(uid)}]
-		if !uok {
-			continue
-		}
-		var status uint64 = 1
-		if rawS, hasS := uFields[oplog.UserStatus]; hasS {
-			_ = cbor.Unmarshal(rawS, &status)
-		}
-		if status != 1 {
-			continue
-		}
-		did := []byte(ek.ID)
-		for _, ss := range secrets {
-			_, candidate, err := sync.SubToken(ss, uid, did)
-			if err == nil && len(candidate) == len(tok) && subtle.ConstantTimeCompare([]byte(candidate), []byte(tok)) == 1 {
-				return uid, did, true
-			}
-		}
-	}
-	return nil, nil, false
 }
 
 func (s *Server) oplogState() (*oplog.State, error) {

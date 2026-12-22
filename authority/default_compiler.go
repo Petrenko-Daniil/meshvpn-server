@@ -122,9 +122,9 @@ func (c *DefaultCompiler) compileNodeBundle(req BundleRequest) (*bundle.NetworkB
 		nodeKeys = append(nodeKeys, nk)
 	}
 
-	st, err := compile.FromOplog(req.OplogState, compile.MetaFromOplog(req.OplogState))
+	st, err := compiledStateOf(req.OplogState, req.CompiledState)
 	if err != nil {
-		return nil, fmt.Errorf("authority: compile state: %w", err)
+		return nil, err
 	}
 
 	var nodeSlots *bundle.NodeSlots
@@ -248,9 +248,9 @@ func (c *DefaultCompiler) compileDeviceBundle(req BundleRequest) (*bundle.Networ
 	var boxPK crypto.BoxPublicKey
 	copy(boxPK[:], boxPubRaw)
 
-	st, err := compile.FromOplog(req.OplogState, compile.MetaFromOplog(req.OplogState))
+	st, err := compiledStateOf(req.OplogState, req.CompiledState)
 	if err != nil {
-		return nil, fmt.Errorf("authority: compile state: %w", err)
+		return nil, err
 	}
 	nowUnixSec := hlc.FromUint64(req.NowHLC).Physical() / 1000
 	vin, err := c.viewInput(st, bundle.VariantLogical)
@@ -310,9 +310,9 @@ func (c *DefaultCompiler) CompileSubscription(_ context.Context, req Subscriptio
 		return nil, "", fmt.Errorf("%w: %q", ErrBadFormat, format)
 	}
 
-	st, err := compile.FromOplog(req.OplogState, compile.MetaFromOplog(req.OplogState))
+	st, err := compiledStateOf(req.OplogState, req.CompiledState)
 	if err != nil {
-		return nil, "", fmt.Errorf("authority: compile state: %w", err)
+		return nil, "", err
 	}
 	devID := req.DeviceID
 	if len(devID) == 0 {
@@ -356,6 +356,17 @@ func (c *DefaultCompiler) CompileSubscription(_ context.Context, req Subscriptio
 	default:
 		return nil, "", fmt.Errorf("%w: %q", ErrBadFormat, format)
 	}
+}
+
+func compiledStateOf(ost *oplog.State, cached *compile.State) (*compile.State, error) {
+	if cached != nil {
+		return cached, nil
+	}
+	st, err := compile.FromOplog(ost, compile.MetaFromOplog(ost))
+	if err != nil {
+		return nil, fmt.Errorf("authority: compile state: %w", err)
+	}
+	return st, nil
 }
 
 func resolveSubDeviceID(st *compile.State, userID []byte) ([]byte, error) {

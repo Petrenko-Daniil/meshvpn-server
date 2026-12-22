@@ -12,6 +12,7 @@ import (
 
 	"meshvpn.local/core/bundle"
 	"meshvpn.local/core/chain"
+	"meshvpn.local/core/compile"
 	"meshvpn.local/core/crypto"
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/oplog"
@@ -66,21 +67,23 @@ type BundleRequest struct {
 	NotAfter   uint64
 	Chain      [][]byte
 	ChainHead  chain.Hash
-	ChainState *chain.State
-	OplogState *oplog.State
-	RawOps     [][]byte
-	Secrets    SecretsSnapshot
+	ChainState    *chain.State
+	OplogState    *oplog.State
+	CompiledState *compile.State
+	RawOps        [][]byte
+	Secrets       SecretsSnapshot
 }
 
 // SubscriptionRequest carries the inputs passed to Compiler.CompileSubscription.
 type SubscriptionRequest struct {
-	NetworkID  chain.Hash
-	UserID     []byte
-	DeviceID   []byte
-	Format     string
-	NowHLC     uint64
-	OplogState *oplog.State
-	Secrets    SecretsSnapshot
+	NetworkID     chain.Hash
+	UserID        []byte
+	DeviceID      []byte
+	Format        string
+	NowHLC        uint64
+	OplogState    *oplog.State
+	CompiledState *compile.State
+	Secrets       SecretsSnapshot
 }
 
 // Compiler abstracts core/compile for building NetworkBundles and third-party
