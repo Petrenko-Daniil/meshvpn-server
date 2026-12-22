@@ -174,12 +174,13 @@ func TestAuthoritySecretsRedacted(t *testing.T) {
 	t.Parallel()
 	s := AuthoritySecrets{
 		CredSecretHex:       strings.Repeat("1", 64),
+		PrevCredSecretHex:   strings.Repeat("6", 64),
 		PseudoSecretHex:     strings.Repeat("2", 64),
 		SubSecretHex:        strings.Repeat("3", 64),
 		ExtsubSecretHex:     strings.Repeat("4", 64),
 		PrevExtsubSecretHex: strings.Repeat("5", 64),
 	}
-	if strings.Contains(s.String(), "1111") || strings.Contains(s.GoString(), "2222") || strings.Contains(s.String(), "4444") {
+	if strings.Contains(s.String(), "1111") || strings.Contains(s.GoString(), "2222") || strings.Contains(s.String(), "4444") || strings.Contains(s.String(), "6666") {
 		t.Fatalf("AuthoritySecrets leaked secret in String/GoString")
 	}
 	if lv := s.LogValue(); lv.Kind() != slog.KindString || lv.String() != "[redacted]" {
@@ -232,6 +233,7 @@ func TestResolveNetworkIDAndLoadSecretsFile(t *testing.T) {
 		"network_id": "` + testNetID + `",
 		"secret_gen": 2,
 		"cred_secret_hex": "` + strings.Repeat("1", 64) + `",
+		"prev_cred_secret_hex": "` + strings.Repeat("6", 64) + `",
 		"pseudo_secret_hex": "` + strings.Repeat("2", 64) + `",
 		"sub_secret_hex": "` + strings.Repeat("3", 64) + `",
 		"extsub_secret_hex": "` + strings.Repeat("4", 64) + `",
@@ -255,9 +257,19 @@ func TestResolveNetworkIDAndLoadSecretsFile(t *testing.T) {
 		t.Fatalf("LoadAuthoritySecretsFile: %v", err)
 	}
 	if gen != 2 || sec.CredSecretHex != strings.Repeat("1", 64) ||
+		sec.PrevCredSecretHex != strings.Repeat("6", 64) ||
 		sec.ExtsubSecretHex != strings.Repeat("4", 64) ||
 		sec.PrevExtsubSecretHex != strings.Repeat("5", 64) {
 		t.Fatalf("unexpected loaded secrets: gen=%d sec=%+v", gen, sec)
+	}
+
+	badPrevPath := filepath.Join(dir, "secrets-bad-prev.json")
+	badPrevJSON := `{"version":1,"network_id":"` + testNetID + `","prev_cred_secret_hex":"not-hex"}`
+	if err := os.WriteFile(badPrevPath, []byte(badPrevJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadAuthoritySecretsFile(badPrevPath, netHash); err == nil {
+		t.Fatal("expected LoadAuthoritySecretsFile to reject invalid prev_cred_secret_hex")
 	}
 }
 

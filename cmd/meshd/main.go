@@ -583,6 +583,16 @@ func secretsFromConfig(gen uint64, cfg *config.AuthoritySecrets) (authority.Secr
 		out.HasCredSecret = true
 		keys.Zeroize(b)
 	}
+	if cfg.PrevCredSecretHex != "" {
+		b, err := hex.DecodeString(cfg.PrevCredSecretHex)
+		if err != nil || len(b) != 32 {
+			return out, errors.New("invalid prev_cred_secret_hex")
+		}
+		var prev [32]byte
+		copy(prev[:], b)
+		out.PrevCredSecret = &prev
+		keys.Zeroize(b)
+	}
 	if cfg.PseudoSecretHex != "" {
 		b, err := hex.DecodeString(cfg.PseudoSecretHex)
 		if err != nil || len(b) != 32 {

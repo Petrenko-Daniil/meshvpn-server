@@ -118,6 +118,7 @@ type AuthorityConfig struct {
 // or paths to files containing them. Redacted in logs/strings.
 type AuthoritySecrets struct {
 	CredSecretHex       string `json:"cred_secret_hex,omitempty"`
+	PrevCredSecretHex   string `json:"prev_cred_secret_hex,omitempty"`
 	PseudoSecretHex     string `json:"pseudo_secret_hex,omitempty"`
 	SubSecretHex        string `json:"sub_secret_hex,omitempty"`
 	PrevSubSecretHex    string `json:"prev_sub_secret_hex,omitempty"`
@@ -287,6 +288,7 @@ type secretsFileDoc struct {
 	NetworkID           string `json:"network_id,omitempty"`
 	SecretGen           uint64 `json:"secret_gen,omitempty"`
 	CredSecretHex       string `json:"cred_secret_hex,omitempty"`
+	PrevCredSecretHex   string `json:"prev_cred_secret_hex,omitempty"`
 	PseudoSecretHex     string `json:"pseudo_secret_hex,omitempty"`
 	SubSecretHex        string `json:"sub_secret_hex,omitempty"`
 	PrevSubSecretHex    string `json:"prev_sub_secret_hex,omitempty"`
@@ -336,6 +338,7 @@ func LoadAuthoritySecretsFile(path string, expectedNetID chain.Hash) (uint64, *A
 	}
 	sec := &AuthoritySecrets{
 		CredSecretHex:       doc.CredSecretHex,
+		PrevCredSecretHex:   doc.PrevCredSecretHex,
 		PseudoSecretHex:     doc.PseudoSecretHex,
 		SubSecretHex:        doc.SubSecretHex,
 		PrevSubSecretHex:    doc.PrevSubSecretHex,
@@ -483,6 +486,7 @@ func (a *AuthorityConfig) validate() error {
 func (s *AuthoritySecrets) validate() error {
 	for name, val := range map[string]string{
 		"cred_secret_hex":        s.CredSecretHex,
+		"prev_cred_secret_hex":   s.PrevCredSecretHex,
 		"pseudo_secret_hex":      s.PseudoSecretHex,
 		"sub_secret_hex":         s.SubSecretHex,
 		"prev_sub_secret_hex":    s.PrevSubSecretHex,

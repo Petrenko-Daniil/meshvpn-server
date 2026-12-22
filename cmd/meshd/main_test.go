@@ -698,6 +698,45 @@ func TestAuthorityExtsubFetchAndGatewayBundle(t *testing.T) {
 	}
 }
 
+func TestSecretsFromConfigPrevCredSecret(t *testing.T) {
+	t.Parallel()
+	prev := bytes.Repeat([]byte{0xab}, 32)
+	cur := bytes.Repeat([]byte{0xcd}, 32)
+	out, err := secretsFromConfig(2, &config.AuthoritySecrets{
+		CredSecretHex:     hex.EncodeToString(cur),
+		PrevCredSecretHex: hex.EncodeToString(prev),
+		GRotatedAtUnixSec: 1700000000,
+		GGraceSec:         3600,
+	})
+	if err != nil {
+		t.Fatalf("secretsFromConfig: %v", err)
+	}
+	if out.SecretGen != 2 || out.GRotatedAtUnix != 1700000000 || out.GGraceSec != 3600 {
+		t.Fatalf("unexpected generation/grace: gen=%d rotated=%d grace=%d", out.SecretGen, out.GRotatedAtUnix, out.GGraceSec)
+	}
+	if !out.HasCredSecret || !bytes.Equal(out.CredSecret[:], cur) {
+		t.Fatalf("unexpected CredSecret: has=%v", out.HasCredSecret)
+	}
+	if out.PrevCredSecret == nil || !bytes.Equal(out.PrevCredSecret[:], prev) {
+		t.Fatalf("unexpected PrevCredSecret: %v", out.PrevCredSecret)
+	}
+
+	empty, err := secretsFromConfig(2, &config.AuthoritySecrets{CredSecretHex: hex.EncodeToString(cur)})
+	if err != nil {
+		t.Fatalf("secretsFromConfig without prev: %v", err)
+	}
+	if empty.PrevCredSecret != nil {
+		t.Fatalf("expected nil PrevCredSecret, got %v", empty.PrevCredSecret)
+	}
+
+	if _, err := secretsFromConfig(2, &config.AuthoritySecrets{PrevCredSecretHex: "bad"}); err == nil {
+		t.Fatal("expected error for invalid prev_cred_secret_hex")
+	}
+	if _, err := secretsFromConfig(2, &config.AuthoritySecrets{PrevCredSecretHex: "0011"}); err == nil {
+		t.Fatal("expected error for short prev_cred_secret_hex")
+	}
+}
+
 func newMTLSClient(t *testing.T, signKey crypto.PrivateKey) *http.Client {
 	t.Helper()
 	cert, err := keys.Ed25519LeafCert(signKey, realRand{}, time.Now())

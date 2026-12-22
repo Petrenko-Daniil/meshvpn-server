@@ -18,8 +18,8 @@ This document describes what `server/` actually supports for rotating each key, 
 | Authority issuer key | `issuer.key` | **No** (single key loaded; no subcommand) | Restart required. |
 | `sub_secret_hex` | `authority.secrets_file` / `authority.secrets` | **Partial** (one previous gen via `prev_sub_secret_hex` + grace window) | Restart required. |
 | `extsub_secret_hex` | `authority.secrets_file` / `authority.secrets` | **Partial** (one previous gen via `prev_extsub_secret_hex`) | Restart required. |
-| `cred_secret_hex` | `authority.secrets_file` / `authority.secrets` | **No grace period via config** (`prev_cred_secret_hex` is not wired in `config` or `meshd`) | Restart required. |
-| `pseudo_secret_hex` | `authority.secrets_file` / `authority.secrets` | **No grace period** (no `prev_pseudo_secret_hex` field) | Restart required. |
+| `cred_secret_hex` | `authority.secrets_file` / `authority.secrets` | **Partial** (one previous gen via `prev_cred_secret_hex` + grace window) | Restart required. |
+| `pseudo_secret_hex` | `authority.secrets_file` / `authority.secrets` | **No grace period** (not generation-scoped; no `prev_pseudo_secret_hex` specified) | Restart required. |
 
 > **Warning:** Do **not** run `meshd init-keys --dir DIR --force` to rotate a single key. `--force` overwrites **every** key file in `DIR` (`sign.key`, `box.key`, `reality.key`, `awg.key`, `overlay.key`, `hy2.key`, `hy2.crt`, `public.json`, and `issuer.key` when `--authority` is passed). That changes `node_id`, invalidates peer/node pins, and prevents decrypting existing `node/state.json`.
 
@@ -136,13 +136,13 @@ All secret hex values are 64 lowercase hex characters (32 bytes). `secrets_file`
 
 ### Fields with previous-generation overlap
 
+- **`cred_secret_hex` / `prev_cred_secret_hex`** (+ `g_rotated_at_unix`, `g_grace_sec`): when `secret_gen >= 1` and `prev_cred_secret_hex` is set, `authority/default_compiler.go` seals `K_N[g-1]` alongside `K_N[g]` into node bundle `NodeKeys` and populates `CredSecrets[g-1]`. Note that `default_compiler.go` does not gate `K_N[g-1]` on `g_grace_sec` itself; nodes delete `K_N[g-1]` once `now >= g_rotated_at_unix + g_grace_sec` (`node/daemon.go`), and `g_grace` does not apply to `awg` (ADR-0030).
 - **`sub_secret_hex` / `prev_sub_secret_hex`** (+ `g_rotated_at_unix`, `g_grace_sec`): `authority/token_index.go` accepts `prev_sub_secret_hex` for generation `secret_gen - 1` only when `secret_gen >= 1`, `g_grace_sec > 0`, and `g_rotated_at_unix <= now < g_rotated_at_unix + g_grace_sec`.
 - **`extsub_secret_hex` / `prev_extsub_secret_hex`**: `LookupExtsubSecret` returns `prev_extsub_secret_hex` when queried for generation `secret_gen - 1` (`secret_gen >= 1`).
 
 ### Fields without previous-generation overlap in `meshd`
 
-- **`cred_secret_hex`**: **Not supported.** Although `authority.SecretsSnapshot` defines a `PrevCredSecret` field internally in Go, neither `config.AuthoritySecrets`, `secretsFileDoc`, nor `secretsFromConfig` in `cmd/meshd/main.go` parses a `prev_cred_secret_hex` field.
-- **`pseudo_secret_hex`**: **Not supported.** No `prev_pseudo_secret_hex` field exists in `config/` or `authority/`.
+- **`pseudo_secret_hex`**: **Not supported.** By design `pseudo_secret` has no generation `g` and does not rotate with `RotateSecret` (ADR-0004, `CONTROL_PLANE.md` §4.8/§5.1a); no `prev_pseudo_secret_hex` field is specified in `spec/`, docs, or ADRs, and none exists in `core/`, `config/`, or `authority/`.
 
 ### Rotate (for `authority-secrets.json`)
 
@@ -153,14 +153,14 @@ All secret hex values are 64 lowercase hex characters (32 bytes). `secrets_file`
    cp -p /etc/meshd/authority-secrets.json /etc/meshd/authority-secrets.json.bak
    ```
 
-2. Update `/etc/meshd/authority-secrets.json` (generated/exported via `meshctl authority secrets export` on the admin laptop), preserving mode `0600` and owner `meshd:meshd`. Keep `prev_sub_secret_hex` / `prev_extsub_secret_hex` (and `g_rotated_at_unix` / `g_grace_sec` for `sub`) populated for the transition window.
+2. Update `/etc/meshd/authority-secrets.json` (generated/exported via `meshctl authority secrets export` on the admin laptop; `meshctl` does not emit `prev_*` fields, so add them explicitly), preserving mode `0600` and owner `meshd:meshd`. Keep `prev_cred_secret_hex` / `prev_sub_secret_hex` / `prev_extsub_secret_hex` (and `g_rotated_at_unix` / `g_grace_sec` for `cred`/`sub`) populated for the transition window.
 3. Restart `meshd`:
 
    ```sh
    sudo systemctl restart meshd
    ```
 
-4. After the grace window expires (and no external subscription resources reference `secret_gen - 1`), remove `prev_sub_secret_hex` / `prev_extsub_secret_hex` and restart `meshd` again.
+4. After the grace window expires (and no external subscription resources reference `secret_gen - 1`), remove `prev_cred_secret_hex` / `prev_sub_secret_hex` / `prev_extsub_secret_hex` and restart `meshd` again.
 
 ### Rollback
 
