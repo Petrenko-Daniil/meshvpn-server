@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	gosync "sync"
 	"sync/atomic"
@@ -1170,5 +1171,239 @@ func BenchmarkLookupValidSubToken(b *testing.B) {
 		if _, _, ok := snap.matchSubToken(tok); !ok {
 			b.Fatal("expected match")
 		}
+	}
+}
+
+func BenchmarkCompileDeviceBundle1000(b *testing.B) {
+	fx := newScaledFixture(b, 1000)
+	snap, err := fx.srv.snapshot(fx.clk.Now())
+	if err != nil {
+		b.Fatal(err)
+	}
+	ost, err := fx.store.OplogState(hlc.New(fx.clk.Now(), 0))
+	if err != nil {
+		b.Fatal(err)
+	}
+	nowHLC := hlc.New(fx.clk.Now(), 0).Uint64()
+	compiler := &DefaultCompiler{Rand: realRand{}}
+	ctx := context.Background()
+	b.ResetTimer()
+	var i int
+	for b.Loop() {
+		dev := fx.devices[i%len(fx.devices)]
+		i++
+		if _, err := compiler.CompileBundle(ctx, BundleRequest{
+			NetworkID:     fx.tn.netID,
+			Audience:      bundle.Audience{Kind: bundle.AudienceDevice, ID: dev},
+			Seq:           uint64(i),
+			NowHLC:        nowHLC,
+			NotAfter:      nowHLC + 1000,
+			OplogState:    ost,
+			CompiledState: snap.compiledState,
+			Secrets:       fx.tn.secrets,
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestDefaultCompilerBundleCompilerCache(t *testing.T) {
+	t.Parallel()
+	fx := newScaledFixture(t, 20)
+	compiler := &DefaultCompiler{Rand: realRand{}}
+	fx.srv.cfg.Compiler = compiler
+	ctx := context.Background()
+
+	// Warm snapshot and compile bundles for two devices + one subscription.
+	snap1, err := fx.srv.snapshot(fx.clk.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dev := range fx.devices[:2] {
+		resp, err := fx.srv.serveGetBundle(ctx, &sync.GetBundleRequest{
+			Version:   1,
+			NetworkID: fx.tn.netID[:],
+			Audience:  sync.Audience{Kind: sync.AudienceDevice, ID: dev},
+		})
+		if err != nil || resp.Status != sync.BundleOK {
+			t.Fatalf("serveGetBundle(%s) = %+v, %v", dev, resp, err)
+		}
+	}
+	bc1 := compiler.cachedBC.Load()
+	if bc1 == nil {
+		t.Fatal("expected cached BundleCompiler after device bundles")
+	}
+	if bc1.key.state != snap1.compiledState {
+		t.Fatal("cached BundleCompiler did not bind to snap1.compiledState")
+	}
+
+	// Subscription shares the exact same cached BundleCompiler.
+	ost, err := fx.store.OplogState(hlc.New(fx.clk.Now(), 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := compiler.CompileSubscription(ctx, SubscriptionRequest{
+		NetworkID:     fx.tn.netID,
+		UserID:        fx.devUser[string(fx.devices[3])],
+		DeviceID:      fx.devices[3],
+		Format:        "links",
+		NowHLC:        hlc.New(fx.clk.Now(), 0).Uint64(),
+		OplogState:    ost,
+		CompiledState: snap1.compiledState,
+		Secrets:       fx.tn.secrets,
+	}); err != nil {
+		t.Fatalf("CompileSubscription: %v", err)
+	}
+	if got := compiler.cachedBC.Load(); got != bc1 {
+		t.Fatal("expected CompileSubscription to reuse cached BundleCompiler")
+	}
+
+	// Revoking a device takes effect immediately and replaces the cached BundleCompiler.
+	revokedDev := fx.devices[0]
+	fx.builder.ingest(t, fx.store, oplog.EntityDevice, revokedDev, oplog.ActionRevoke, fx.clk.Now()+1000, nil)
+	if _, err := fx.srv.serveGetBundle(ctx, &sync.GetBundleRequest{
+		Version:   1,
+		NetworkID: fx.tn.netID[:],
+		Audience:  sync.Audience{Kind: sync.AudienceDevice, ID: revokedDev},
+	}); !errors.Is(err, sync.ErrForbidden) {
+		t.Fatalf("serveGetBundle(revoked) err = %v, want ErrForbidden", err)
+	}
+	if resp, err := fx.srv.serveGetBundle(ctx, &sync.GetBundleRequest{
+		Version:   1,
+		NetworkID: fx.tn.netID[:],
+		Audience:  sync.Audience{Kind: sync.AudienceDevice, ID: fx.devices[2]},
+	}); err != nil || resp.Status != sync.BundleOK {
+		t.Fatalf("serveGetBundle(active after revoke) = %+v, %v", resp, err)
+	}
+	bc2 := compiler.cachedBC.Load()
+	if bc2 == nil || bc2 == bc1 {
+		t.Fatal("expected cached BundleCompiler to be rebuilt after revoke")
+	}
+	if _, _, err := bc2.compile(revokedDev); !errors.Is(err, compile.ErrNoDevice) {
+		t.Fatalf("revoked device in rebuilt BundleCompiler err = %v, want ErrNoDevice", err)
+	}
+
+	// Secret rotation invalidates the cached BundleCompiler even on the same state pointer.
+	rotSec := fx.tn.secrets
+	rotSec.SecretGen++
+	snap2, err := fx.srv.snapshot(fx.clk.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ost2, err := fx.store.OplogState(hlc.New(fx.clk.Now(), 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := compiler.CompileBundle(ctx, BundleRequest{
+		NetworkID:     fx.tn.netID,
+		Audience:      bundle.Audience{Kind: bundle.AudienceDevice, ID: fx.devices[2]},
+		Seq:           99,
+		NowHLC:        hlc.New(fx.clk.Now(), 0).Uint64(),
+		OplogState:    ost2,
+		CompiledState: snap2.compiledState,
+		Secrets:       rotSec,
+	}); err != nil {
+		t.Fatalf("CompileBundle(rotated secrets): %v", err)
+	}
+	bc3 := compiler.cachedBC.Load()
+	if bc3 == nil || bc3 == bc2 {
+		t.Fatal("expected cached BundleCompiler to rebuild on secret rotation")
+	}
+
+	// ProbeSink change invalidates the cached BundleCompiler.
+	compiler.ProbeSink = &bundle.ProbeSink{Address: []byte{192, 0, 2, 1}, Port: 18490}
+	if _, err := compiler.CompileBundle(ctx, BundleRequest{
+		NetworkID:     fx.tn.netID,
+		Audience:      bundle.Audience{Kind: bundle.AudienceDevice, ID: fx.devices[2]},
+		Seq:           100,
+		NowHLC:        hlc.New(fx.clk.Now(), 0).Uint64(),
+		OplogState:    ost2,
+		CompiledState: snap2.compiledState,
+		Secrets:       rotSec,
+	}); err != nil {
+		t.Fatalf("CompileBundle(changed ProbeSink): %v", err)
+	}
+	bc4 := compiler.cachedBC.Load()
+	if bc4 == nil || bc4 == bc3 {
+		t.Fatal("expected cached BundleCompiler to rebuild on ProbeSink change")
+	}
+
+	// Timer plans reuse within the same Unix second and rebuild on the next second.
+	timerState := *snap2.compiledState
+	timerState.Users = slices.Clone(timerState.Users)
+	timerState.Users[0].Interval = 60
+	timerSec := fx.clk.Now() / 1000
+	timerCompiler := &DefaultCompiler{Rand: realRand{}}
+	callTimer := func(sec int64) *cachedBundleCompiler {
+		t.Helper()
+		if _, err := timerCompiler.CompileBundle(ctx, BundleRequest{
+			NetworkID:     fx.tn.netID,
+			Audience:      bundle.Audience{Kind: bundle.AudienceDevice, ID: fx.devices[2]},
+			Seq:           1,
+			NowHLC:        hlc.New(sec*1000, 0).Uint64(),
+			OplogState:    ost2,
+			CompiledState: &timerState,
+			Secrets:       fx.tn.secrets,
+		}); err != nil {
+			t.Fatalf("CompileBundle(timer sec=%d): %v", sec, err)
+		}
+		return timerCompiler.cachedBC.Load()
+	}
+	tbc1 := callTimer(timerSec)
+	if !tbc1.hasTimerPlan {
+		t.Fatal("expected hasTimerPlan=true")
+	}
+	if tbc2 := callTimer(timerSec); tbc2 != tbc1 {
+		t.Fatal("expected timer plan BundleCompiler reuse within same second")
+	}
+	if tbc3 := callTimer(timerSec + 1); tbc3 == tbc1 {
+		t.Fatal("expected timer plan BundleCompiler rebuild when second advances")
+	}
+
+	// Concurrent CompileBundle and CompileSubscription calls stay safe.
+	var seq atomic.Uint64
+	var wg gosync.WaitGroup
+	errCh := make(chan error, 16)
+	for g := range 16 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := range 20 {
+				dev := fx.devices[2+(id+j)%(len(fx.devices)-2)]
+				if (id+j)%2 == 0 {
+					if _, err := compiler.CompileBundle(ctx, BundleRequest{
+						NetworkID:     fx.tn.netID,
+						Audience:      bundle.Audience{Kind: bundle.AudienceDevice, ID: dev},
+						Seq:           seq.Add(1),
+						NowHLC:        hlc.New(fx.clk.Now(), 0).Uint64(),
+						OplogState:    ost2,
+						CompiledState: snap2.compiledState,
+						Secrets:       rotSec,
+					}); err != nil {
+						errCh <- err
+						return
+					}
+				} else {
+					if _, _, err := compiler.CompileSubscription(ctx, SubscriptionRequest{
+						NetworkID:     fx.tn.netID,
+						UserID:        fx.devUser[string(dev)],
+						DeviceID:      dev,
+						Format:        "links",
+						NowHLC:        hlc.New(fx.clk.Now(), 0).Uint64(),
+						OplogState:    ost2,
+						CompiledState: snap2.compiledState,
+						Secrets:       rotSec,
+					}); err != nil {
+						errCh <- err
+						return
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent compile error: %v", err)
 	}
 }

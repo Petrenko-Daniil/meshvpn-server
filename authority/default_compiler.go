@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	gosync "sync"
+	"sync/atomic"
 
 	"meshvpn.local/core/bundle"
 	"meshvpn.local/core/cbor"
@@ -33,6 +35,94 @@ type DefaultCompiler struct {
 	// Snapshots supplies the opened resource snapshots for gateway
 	// delivery of external seats (ADR-0032 §6); nil delivers none.
 	Snapshots SnapshotSource
+
+	buildMu  gosync.Mutex
+	cachedBC atomic.Pointer[cachedBundleCompiler]
+}
+
+type bundleCompilerKey struct {
+	state           *compile.State
+	overlay         *compile.Overlay
+	secretGen       uint64
+	hasCredSecret   bool
+	credSecret      [32]byte
+	hasPseudoSecret bool
+	pseudoSecret    [32]byte
+}
+
+type cachedBundleCompiler struct {
+	key          bundleCompilerKey
+	probeSink    *bundle.ProbeSink
+	hasTimerPlan bool
+	nowUnixSec   int64
+	mu           gosync.Mutex // compile.BundleCompiler lazily mutates nodeKeys/awgBooks
+	bc           *compile.BundleCompiler
+}
+
+func (e *cachedBundleCompiler) matches(key bundleCompilerKey, sink *bundle.ProbeSink, nowUnixSec int64) bool {
+	return e != nil &&
+		e.key == key &&
+		probeSinkEqual(e.probeSink, sink) &&
+		(!e.hasTimerPlan || e.nowUnixSec == nowUnixSec)
+}
+
+func (e *cachedBundleCompiler) compile(devID []byte) (*bundle.ClientView, *bundle.DeviceCreds, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.bc.Compile(devID)
+}
+
+func probeSinkEqual(a, b *bundle.ProbeSink) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Port == b.Port && bytes.Equal(a.Address, b.Address) && slices.Equal(a.Paths, b.Paths)
+}
+
+func hasTimerPlan(st *compile.State) bool {
+	for i := range st.Users {
+		if st.Users[i].Interval > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *DefaultCompiler) bundleCompiler(st *compile.State, sec SecretsSnapshot, nowMs, nowUnixSec int64) (*cachedBundleCompiler, error) {
+	key := bundleCompilerKey{
+		state:           st,
+		overlay:         c.Overlay,
+		secretGen:       sec.SecretGen,
+		hasCredSecret:   sec.HasCredSecret,
+		credSecret:      sec.CredSecret,
+		hasPseudoSecret: sec.HasPseudoSecret,
+		pseudoSecret:    sec.PseudoSecret,
+	}
+	if entry := c.cachedBC.Load(); entry.matches(key, c.ProbeSink, nowUnixSec) {
+		return entry, nil
+	}
+	c.buildMu.Lock()
+	defer c.buildMu.Unlock()
+	if entry := c.cachedBC.Load(); entry.matches(key, c.ProbeSink, nowUnixSec) {
+		return entry, nil
+	}
+	vin, err := c.viewInput(st, bundle.VariantLogical)
+	if err != nil {
+		return nil, err
+	}
+	bc, err := compile.NewBundleCompiler(st, issuerSecretsFromSnapshot(sec, nowMs), vin, nowUnixSec)
+	if err != nil {
+		return nil, fmt.Errorf("authority: new bundle compiler: %w", err)
+	}
+	entry := &cachedBundleCompiler{
+		key:          key,
+		probeSink:    vin.ProbeSink,
+		hasTimerPlan: hasTimerPlan(st),
+		nowUnixSec:   nowUnixSec,
+		bc:           bc,
+	}
+	c.cachedBC.Store(entry)
+	return entry, nil
 }
 
 // viewInput is defaultViewInput plus the chain paths of st and the probe
@@ -255,14 +345,27 @@ func (c *DefaultCompiler) compileDeviceBundle(req BundleRequest) (*bundle.Networ
 	}
 	nowMs := hlc.FromUint64(req.NowHLC).Physical()
 	nowUnixSec := nowMs / 1000
-	vin, err := c.viewInput(st, bundle.VariantLogical)
+	seats, err := c.gatewaySeats(req)
 	if err != nil {
-		return nil, err
-	}
-	if vin.Gateway, err = c.gatewaySeats(req); err != nil {
 		return nil, fmt.Errorf("authority: gateway seats: %w", err)
 	}
-	view, dc, err := compile.DeviceBundle(st, issuerSecretsFromSnapshot(req.Secrets, nowMs), devID, vin, nowUnixSec)
+	var view *bundle.ClientView
+	var dc *bundle.DeviceCreds
+	if len(seats) == 0 && req.CompiledState != nil {
+		entry, bcErr := c.bundleCompiler(req.CompiledState, req.Secrets, nowMs, nowUnixSec)
+		if bcErr != nil {
+			return nil, bcErr
+		}
+		view, dc, err = entry.compile(devID)
+	} else {
+		var vin compile.ViewInput
+		vin, err = c.viewInput(st, bundle.VariantLogical)
+		if err != nil {
+			return nil, err
+		}
+		vin.Gateway = seats
+		view, dc, err = compile.DeviceBundle(st, issuerSecretsFromSnapshot(req.Secrets, nowMs), devID, vin, nowUnixSec)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("authority: compile device bundle: %w", err)
 	}
@@ -323,11 +426,22 @@ func (c *DefaultCompiler) CompileSubscription(_ context.Context, req Subscriptio
 	}
 	nowMs := hlc.FromUint64(req.NowHLC).Physical()
 	nowUnixSec := nowMs / 1000
-	vin, err := c.viewInput(st, bundle.VariantLogical)
-	if err != nil {
-		return nil, "", err
+	var view *bundle.ClientView
+	var dc *bundle.DeviceCreds
+	if req.CompiledState != nil {
+		entry, bcErr := c.bundleCompiler(req.CompiledState, req.Secrets, nowMs, nowUnixSec)
+		if bcErr != nil {
+			return nil, "", bcErr
+		}
+		view, dc, err = entry.compile(devID)
+	} else {
+		var vin compile.ViewInput
+		vin, err = c.viewInput(st, bundle.VariantLogical)
+		if err != nil {
+			return nil, "", err
+		}
+		view, dc, err = compile.DeviceBundle(st, issuerSecretsFromSnapshot(req.Secrets, nowMs), devID, vin, nowUnixSec)
 	}
-	view, dc, err := compile.DeviceBundle(st, issuerSecretsFromSnapshot(req.Secrets, nowMs), devID, vin, nowUnixSec)
 	if err != nil {
 		return nil, "", fmt.Errorf("authority: compile subscription bundle: %w", err)
 	}
