@@ -26,11 +26,8 @@ func TestImportLegacyDirStorageOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Files that are not legacy keys must be ignored.
+	// Files that are not legacy keys (including state.db opened below) must be ignored.
 	if err := os.WriteFile(filepath.Join(dir, ".tmp-123"), []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "state.db"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
