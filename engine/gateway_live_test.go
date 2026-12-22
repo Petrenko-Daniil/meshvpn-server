@@ -28,53 +28,17 @@ import (
 	"meshvpn.local/server/usage"
 )
 
-var (
-	usedTestPortsMu sync.Mutex
-	nextTestTCPPort uint16 = 24000
-	nextTestUDPPort uint16 = 24000
-)
-
-// uniqueTCPPort picks a free loopback TCP port outside the kernel's ephemeral
-// outbound range (32768..60999) so concurrent client dials cannot steal it.
+// uniqueTCPPort delegates to freeTCPPort, which reserves ports outside the
+// kernel's ephemeral outbound range for the lifetime of the test.
 func uniqueTCPPort(t *testing.T) uint16 {
 	t.Helper()
-	for range 2000 {
-		usedTestPortsMu.Lock()
-		p := nextTestTCPPort
-		nextTestTCPPort++
-		if nextTestTCPPort >= 29999 {
-			nextTestTCPPort = 24000
-		}
-		usedTestPortsMu.Unlock()
-		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
-		if err != nil {
-			continue
-		}
-		_ = ln.Close()
-		return p
-	}
 	return freeTCPPort(t)
 }
 
-// uniqueUDPPort picks a free UDP port outside the kernel's ephemeral outbound
-// range (32768..60999) so concurrent QUIC/WireGuard client sockets cannot steal it.
+// uniqueUDPPort delegates to freeUDPPort, which reserves ports outside the
+// kernel's ephemeral outbound range for the lifetime of the test.
 func uniqueUDPPort(t *testing.T) uint16 {
 	t.Helper()
-	for range 2000 {
-		usedTestPortsMu.Lock()
-		p := nextTestUDPPort
-		nextTestUDPPort++
-		if nextTestUDPPort >= 29999 {
-			nextTestUDPPort = 24000
-		}
-		usedTestPortsMu.Unlock()
-		pc, err := net.ListenPacket("udp4", fmt.Sprintf("0.0.0.0:%d", p))
-		if err != nil {
-			continue
-		}
-		_ = pc.Close()
-		return p
-	}
 	return freeUDPPort(t)
 }
 

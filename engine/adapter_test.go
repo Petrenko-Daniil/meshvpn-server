@@ -5,10 +5,12 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -18,26 +20,88 @@ import (
 	"meshvpn.local/server/keys"
 )
 
+const (
+	testPortMin = 24000
+	testPortMax = 30000
+)
+
+var (
+	usedTestPortsMu sync.Mutex
+	nextTestTCPPort uint16 = testPortMin
+	nextTestUDPPort uint16 = testPortMin
+	usedTestTCP     = map[uint16]bool{}
+	usedTestUDP     = map[uint16]bool{}
+)
+
+// freeTCPPort reserves a free loopback TCP port outside the kernel's ephemeral
+// outbound range (32768..60999) so parallel tests and client dials cannot steal
+// it before sing-box binds it. The reservation is released on test cleanup.
 func freeTCPPort(t *testing.T) uint16 {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for range testPortMax - testPortMin {
+		usedTestPortsMu.Lock()
+		p := nextTestTCPPort
+		nextTestTCPPort++
+		if nextTestTCPPort >= testPortMax {
+			nextTestTCPPort = testPortMin
+		}
+		if usedTestTCP[p] {
+			usedTestPortsMu.Unlock()
+			continue
+		}
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
+		if err != nil {
+			usedTestPortsMu.Unlock()
+			continue
+		}
+		_ = ln.Close()
+		usedTestTCP[p] = true
+		usedTestPortsMu.Unlock()
+		t.Cleanup(func() {
+			usedTestPortsMu.Lock()
+			delete(usedTestTCP, p)
+			usedTestPortsMu.Unlock()
+		})
+		return p
 	}
-	p := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return uint16(p) //nolint:gosec // port from net.TCPAddr
+	t.Fatal("no free TCP test port in reserved range")
+	return 0
 }
 
+// freeUDPPort reserves a free IPv4 UDP port outside the kernel's ephemeral
+// outbound range (32768..60999) so parallel tests and QUIC/WireGuard sockets
+// cannot steal it before sing-box binds it. The reservation is released on test
+// cleanup.
 func freeUDPPort(t *testing.T) uint16 {
 	t.Helper()
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for range testPortMax - testPortMin {
+		usedTestPortsMu.Lock()
+		p := nextTestUDPPort
+		nextTestUDPPort++
+		if nextTestUDPPort >= testPortMax {
+			nextTestUDPPort = testPortMin
+		}
+		if usedTestUDP[p] {
+			usedTestPortsMu.Unlock()
+			continue
+		}
+		pc, err := net.ListenPacket("udp4", fmt.Sprintf("0.0.0.0:%d", p))
+		if err != nil {
+			usedTestPortsMu.Unlock()
+			continue
+		}
+		_ = pc.Close()
+		usedTestUDP[p] = true
+		usedTestPortsMu.Unlock()
+		t.Cleanup(func() {
+			usedTestPortsMu.Lock()
+			delete(usedTestUDP, p)
+			usedTestPortsMu.Unlock()
+		})
+		return p
 	}
-	p := pc.LocalAddr().(*net.UDPAddr).Port
-	_ = pc.Close()
-	return uint16(p) //nolint:gosec // port from net.UDPAddr
+	t.Fatal("no free UDP test port in reserved range")
+	return 0
 }
 
 func testKeySet(t *testing.T) *keys.KeySet {
