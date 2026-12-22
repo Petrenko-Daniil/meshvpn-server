@@ -313,3 +313,98 @@ func TestAdapterRollbackAndErrApplyPartial(t *testing.T) {
 		t.Fatalf("Apply err = %v, want ErrApplyPartial", err)
 	}
 }
+
+func TestRebuildRetriesCollidingLoopbackPorts(t *testing.T) {
+	t.Parallel()
+	inboundPort := func(t *testing.T, raw json.RawMessage, tag string) uint16 {
+		t.Helper()
+		var cfg struct {
+			Inbounds []struct {
+				Tag        string `json:"tag"`
+				ListenPort uint16 `json:"listen_port"`
+			} `json:"inbounds"`
+		}
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			t.Fatalf("unmarshal rawConfig: %v", err)
+		}
+		for _, in := range cfg.Inbounds {
+			if in.Tag == tag {
+				return in.ListenPort
+			}
+		}
+		t.Fatalf("inbound %q not found in rawConfig", tag)
+		return 0
+	}
+
+	cases := []struct {
+		name      string
+		tag       string
+		plan      boxPlan
+		errMsg    string
+		wantRetry bool
+	}{
+		{
+			name:      "ext_guard_collision",
+			tag:       extGuardInboundTag,
+			plan:      boxPlan{ExtGuard: true},
+			errMsg:    "meshbox: box.Start: start inbound: start inbound/socks[__ext_guard_in]: listen tcp 127.0.0.1:0: bind: address already in use",
+			wantRetry: true,
+		},
+		{
+			name:      "gateway_collision",
+			tag:       gatewayInboundTag,
+			plan:      boxPlan{Gateway: true},
+			errMsg:    "meshbox: box.Start: start inbound: start inbound/socks[__gateway]: listen tcp 127.0.0.1:0: bind: address already in use",
+			wantRetry: true,
+		},
+		{
+			name:      "unrelated_addr_in_use",
+			tag:       extGuardInboundTag,
+			plan:      boxPlan{ExtGuard: true},
+			errMsg:    "meshbox: box.Start: start inbound: start inbound/hysteria2[hy2-in]: listen udp 0.0.0.0:443: bind: address already in use",
+			wantRetry: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ks := testKeySet(t)
+			fb := &faultBackend{}
+			eng := newAdapterWithBackend(fb, ks)
+			var attempts int
+			var firstPort, secondPort uint16
+			eng.newBackend = func(raw json.RawMessage, _ []netip.Prefix, _ ...adapter.ConnectionTracker) (meshboxBackend, error) {
+				attempts++
+				p := inboundPort(t, raw, tc.tag)
+				if attempts == 1 {
+					firstPort = p
+					return nil, errors.New(tc.errMsg)
+				}
+				secondPort = p
+				return fb, nil
+			}
+			eng.mu.Lock()
+			err := eng.rebuildLocked(tc.plan, nil, nil)
+			eng.mu.Unlock()
+			if tc.wantRetry {
+				if err != nil {
+					t.Fatalf("rebuildLocked failed: %v", err)
+				}
+				if attempts != 2 {
+					t.Fatalf("attempts = %d, want 2", attempts)
+				}
+				if firstPort == 0 || secondPort == 0 {
+					t.Fatalf("expected non-zero ports: first=%d second=%d", firstPort, secondPort)
+				}
+			} else {
+				if err == nil {
+					t.Fatal("rebuildLocked succeeded, want error")
+				}
+				if attempts != 1 {
+					t.Fatalf("attempts = %d, want 1 (no retry for unrelated listener)", attempts)
+				}
+			}
+		})
+	}
+}

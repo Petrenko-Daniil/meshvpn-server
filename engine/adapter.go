@@ -268,13 +268,15 @@ func isAddrInUse(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "address already in use")
 }
 
+const loopbackBindAttempts = 8
+
 // upsertSeatInboundWithRetryLocked binds a seat loopback SOCKS5 inbound,
 // retrying with a fresh ephemeral loopback port if another process or
 // goroutine claimed the port in the brief window after pickLoopbackTCPPort.
 func (a *Adapter) upsertSeatInboundWithRetryLocked(tag string, initialPort uint16) (uint16, error) {
 	port := initialPort
 	var lastErr error
-	for attempt := range 8 {
+	for attempt := range loopbackBindAttempts {
 		if port == 0 || attempt > 0 {
 			p, err := pickLoopbackTCPPort()
 			if err != nil {
@@ -783,9 +785,44 @@ func (a *Adapter) rebuildLocked(plan boxPlan, builtIn []builtInbound, builtOverl
 	if len(plan.ExtUDPGuard) > 0 {
 		trackers = append(trackers, &udpGuard{blocked: plan.ExtUDPGuard, outTag: extDirectOutboundTag})
 	}
-	srv, err := a.newBackend(raw, plan.UDPGuard, trackers...)
-	if err != nil {
-		return fmt.Errorf("server/engine: rebuild meshbox: %w", err)
+	// If another goroutine or process claimed the ephemeral port picked for
+	// __gateway or __ext_guard_in between pickLoopbackTCPPort and box.Start,
+	// pick a fresh port for the colliding inbound and retry.
+	var srv meshboxBackend
+	for attempt := range loopbackBindAttempts {
+		if attempt > 0 {
+			raw, err = plan.rawConfig(a.opts.LogLevel, gw)
+			if err != nil {
+				return err
+			}
+		}
+		srv, err = a.newBackend(raw, plan.UDPGuard, trackers...)
+		if err == nil {
+			break
+		}
+		if !isAddrInUse(err) || attempt+1 == loopbackBindAttempts {
+			return fmt.Errorf("server/engine: rebuild meshbox: %w", err)
+		}
+		msg := err.Error()
+		retryGW := plan.Gateway && strings.Contains(msg, "["+gatewayInboundTag+"]")
+		retryExtGuard := plan.ExtGuard && strings.Contains(msg, "["+extGuardInboundTag+"]")
+		if !retryGW && !retryExtGuard {
+			return fmt.Errorf("server/engine: rebuild meshbox: %w", err)
+		}
+		if retryGW {
+			p, pErr := pickLoopbackTCPPort()
+			if pErr != nil {
+				return fmt.Errorf("server/engine: gateway port: %w", pErr)
+			}
+			gw = p
+		}
+		if retryExtGuard {
+			p, pErr := pickLoopbackTCPPort()
+			if pErr != nil {
+				return fmt.Errorf("server/engine: ext guard port: %w", pErr)
+			}
+			plan.extGuardPort = p
+		}
 	}
 	a.srv = srv
 	if plan.OverlayTag != "" {
