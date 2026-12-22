@@ -1,0 +1,184 @@
+package storage
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+
+	"meshvpn.local/core/env"
+	"meshvpn.local/core/sync"
+)
+
+func openTemp(t *testing.T) (*SQLite, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "authority", "state.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s, path
+}
+
+func TestPutGetDelete(t *testing.T) {
+	s, _ := openTemp(t)
+	if _, ok := s.Get("missing"); ok {
+		t.Fatal("Get on missing key reported ok")
+	}
+	s.Put("k", []byte("v1"))
+	s.Put("k", []byte("v2"))
+	if v, ok := s.Get("k"); !ok || string(v) != "v2" {
+		t.Fatalf("Get after overwrite = %q, %v; want v2, true", v, ok)
+	}
+	s.Put("empty", nil)
+	if v, ok := s.Get("empty"); !ok || len(v) != 0 {
+		t.Fatalf("Get empty value = %v, %v; want empty, true", v, ok)
+	}
+	s.Delete("k")
+	if _, ok := s.Get("k"); ok {
+		t.Fatal("key still present after Delete")
+	}
+	if err := s.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+}
+
+func TestKeysPrefixAscending(t *testing.T) {
+	s, _ := openTemp(t)
+	for _, k := range []string{"b/2", "a/1", "a/10", "a/2", "ab", "a\xff", "a\xff\xff", "c"} {
+		s.Put(k, []byte(k))
+	}
+	cases := map[string][]string{
+		"a/":    {"a/1", "a/10", "a/2"},
+		"a":     {"a/1", "a/10", "a/2", "ab", "a\xff", "a\xff\xff"},
+		"":      {"a/1", "a/10", "a/2", "ab", "a\xff", "a\xff\xff", "b/2", "c"},
+		"a\xff": {"a\xff", "a\xff\xff"},
+		"zz":    nil,
+	}
+	for prefix, want := range cases {
+		got := s.Keys(prefix)
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("Keys(%q) = %q, want %q", prefix, got, want)
+		}
+	}
+}
+
+func TestApplyIsAtomic(t *testing.T) {
+	s, _ := openTemp(t)
+	s.Put("keep", []byte("old"))
+
+	// Make one specific write fail inside the transaction.
+	if _, err := s.db.Exec(`CREATE TRIGGER fail_boom BEFORE INSERT ON kv WHEN NEW.k = 'boom'
+		BEGIN SELECT RAISE(ABORT, 'injected failure'); END;`); err != nil {
+		t.Fatal(err)
+	}
+
+	var b env.Batch
+	b.Put("a", []byte("1"))
+	b.Put("keep", []byte("new"))
+	b.Put("boom", []byte("x"))
+	b.Put("c", []byte("3"))
+	if err := s.Apply(&b); err == nil {
+		t.Fatal("Apply with failing op returned nil error")
+	}
+	if _, ok := s.Get("a"); ok {
+		t.Error("partial batch: key a was applied before the failure")
+	}
+	if _, ok := s.Get("c"); ok {
+		t.Error("partial batch: key c was applied after the failure")
+	}
+	if v, _ := s.Get("keep"); string(v) != "old" {
+		t.Errorf("partial batch: keep = %q, want old", v)
+	}
+
+	// The connection must be usable again after the rollback.
+	var ok env.Batch
+	ok.Put("d", []byte("4"))
+	ok.Delete("keep")
+	if err := s.Apply(&ok); err != nil {
+		t.Fatalf("Apply after rollback: %v", err)
+	}
+	if _, found := s.Get("d"); !found {
+		t.Error("batch after rollback not applied")
+	}
+	if _, found := s.Get("keep"); found {
+		t.Error("delete in batch after rollback not applied")
+	}
+}
+
+func TestApplyEmptyIsNoop(t *testing.T) {
+	s, _ := openTemp(t)
+	if err := s.Apply(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Apply(&env.Batch{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReopenKeepsDataAndModes(t *testing.T) {
+	s, path := openTemp(t)
+	var b env.Batch
+	b.Put("aum/1", []byte("one"))
+	b.Put("aum/2", []byte("two"))
+	if err := s.Apply(&b); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer r.Close()
+	if got := r.Keys("aum/"); !reflect.DeepEqual(got, []string{"aum/1", "aum/2"}) {
+		t.Fatalf("Keys after reopen = %q", got)
+	}
+	if v, _ := r.Get("aum/2"); string(v) != "two" {
+		t.Fatalf("value after reopen = %q", v)
+	}
+	var mode string
+	if err := r.db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil || mode != "wal" {
+		t.Fatalf("journal_mode = %q, %v; want wal", mode, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("database mode = %o, want 600", perm)
+	}
+}
+
+func TestEmptyStoreIsEmpty(t *testing.T) {
+	s, _ := openTemp(t)
+	empty, err := s.IsEmpty()
+	if err != nil || !empty {
+		t.Fatalf("IsEmpty on new store = %v, %v; want true", empty, err)
+	}
+	s.Put("x", []byte("y"))
+	if empty, _ = s.IsEmpty(); empty {
+		t.Fatal("IsEmpty after Put = true")
+	}
+}
+
+func TestOpenStorageStoreIntegration(t *testing.T) {
+	s, path := openTemp(t)
+	if _, err := sync.OpenStorageStore(s); err != nil {
+		t.Fatalf("OpenStorageStore on empty store: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err := sync.OpenStorageStore(r); err != nil {
+		t.Fatalf("OpenStorageStore after reopen: %v", err)
+	}
+}

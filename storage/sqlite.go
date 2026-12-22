@@ -1,0 +1,225 @@
+// Package storage implements env.Storage on a single SQLite database in WAL
+// mode (ADR-0010). The driver is modernc.org/sqlite, which is pure Go, so
+// builds do not need cgo.
+package storage
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+
+	"meshvpn.local/core/env"
+
+	_ "modernc.org/sqlite" // registers the "sqlite" driver
+)
+
+// SQLite is a durable env.Storage backed by one database file.
+//
+// Every write is a single SQLite transaction. With synchronous=FULL in WAL
+// mode a committed transaction survives a crash, so Put and Delete are
+// durable as soon as they return and Sync only reports earlier failures.
+type SQLite struct {
+	db *sql.DB
+
+	mu       sync.Mutex
+	writeErr error // first Put/Delete failure; reported by Sync (sticky)
+}
+
+var _ env.Storage = (*SQLite)(nil)
+
+// Open opens or creates the database at path. The file is kept at mode 0600
+// and its parent directory is created with mode 0700 if missing.
+func Open(path string) (*SQLite, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	// Create the file with the right mode before SQLite touches it; the
+	// -wal and -shm side files inherit the database file's mode.
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return nil, err
+	}
+
+	dsn := "file:" + path +
+		"?_pragma=journal_mode(WAL)" +
+		"&_pragma=synchronous(FULL)" +
+		"&_pragma=busy_timeout(5000)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	// One connection: SQLite has a single writer, and it keeps every
+	// statement, including each Apply transaction, serialized.
+	db.SetMaxOpenConns(1)
+
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v BLOB NOT NULL)`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("storage: create table: %w", err)
+	}
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("storage: open %s: %w", path, err)
+	}
+	return &SQLite{db: db}, nil
+}
+
+// Close releases the database. The store must not be used afterwards.
+func (s *SQLite) Close() error {
+	return s.db.Close()
+}
+
+// IsEmpty reports whether the store holds no keys.
+func (s *SQLite) IsEmpty() (bool, error) {
+	var exists bool
+	if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM kv)`).Scan(&exists); err != nil {
+		return false, err
+	}
+	return !exists, nil
+}
+
+// Get returns a copy of the value stored under key.
+func (s *SQLite) Get(key string) ([]byte, bool) {
+	var v []byte
+	err := s.db.QueryRow(`SELECT v FROM kv WHERE k = ?`, key).Scan(&v)
+	if err != nil {
+		return nil, false
+	}
+	if v == nil {
+		v = []byte{}
+	}
+	return v, true
+}
+
+// Put stores a copy of val under key. A failure is reported by Sync.
+func (s *SQLite) Put(key string, val []byte) {
+	_, err := s.db.Exec(upsertSQL, key, blob(val))
+	s.recordErr(err)
+}
+
+// Delete removes key. A failure is reported by Sync.
+func (s *SQLite) Delete(key string) {
+	_, err := s.db.Exec(`DELETE FROM kv WHERE k = ?`, key)
+	s.recordErr(err)
+}
+
+// Keys returns all keys with the given prefix in ascending byte order.
+func (s *SQLite) Keys(prefix string) []string {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if upper, bounded := prefixUpperBound(prefix); bounded {
+		rows, err = s.db.Query(`SELECT k FROM kv WHERE k >= ? AND k < ? ORDER BY k`, prefix, upper)
+	} else {
+		rows, err = s.db.Query(`SELECT k FROM kv WHERE k >= ? ORDER BY k`, prefix)
+	}
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			return nil
+		}
+		out = append(out, k)
+	}
+	if rows.Err() != nil {
+		return nil
+	}
+	return out
+}
+
+// Apply performs all operations of b in one transaction. Either every
+// operation is applied or none is.
+func (s *SQLite) Apply(b *env.Batch) error {
+	if b == nil || b.Len() == 0 {
+		return nil
+	}
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	// BEGIN IMMEDIATE takes the write lock up front, so the batch never
+	// fails halfway because another writer got in first.
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	for _, op := range b.Ops {
+		var execErr error
+		if op.Delete {
+			_, execErr = conn.ExecContext(ctx, `DELETE FROM kv WHERE k = ?`, op.Key)
+		} else {
+			_, execErr = conn.ExecContext(ctx, upsertSQL, op.Key, blob(op.Val))
+		}
+		if execErr != nil {
+			_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+			return execErr
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+		return err
+	}
+	return nil
+}
+
+// Sync reports the first Put or Delete failure since the store was opened.
+// Committed writes are already durable (synchronous=FULL), so Sync itself
+// does not flush anything. The error is sticky: once a write was lost, the
+// caller must not keep treating the store as healthy.
+func (s *SQLite) Sync() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writeErr
+}
+
+func (s *SQLite) recordErr(err error) {
+	if err == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.writeErr == nil {
+		s.writeErr = err
+	}
+}
+
+// blob turns a nil slice into an empty BLOB: a NULL would violate the NOT NULL
+// constraint on v, and env.Storage allows storing an empty value.
+func blob(v []byte) []byte {
+	if v == nil {
+		return []byte{}
+	}
+	return v
+}
+
+const upsertSQL = `INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`
+
+// prefixUpperBound returns the smallest string greater than every string
+// with the given prefix. ok is false when no such bound exists (the prefix
+// is empty or consists only of 0xff bytes).
+func prefixUpperBound(prefix string) (string, bool) {
+	b := []byte(prefix)
+	for len(b) > 0 {
+		if b[len(b)-1] < 0xff {
+			b[len(b)-1]++
+			return string(b), true
+		}
+		b = b[:len(b)-1]
+	}
+	return "", false
+}
