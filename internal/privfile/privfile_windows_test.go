@@ -170,3 +170,10 @@ func TestWriteAtomicAndReadWindows(t *testing.T) {
 		t.Fatal("Read accepted file readable by Everyone")
 	}
 }
+
+func TestSyncDirNoop(t *testing.T) {
+	t.Parallel()
+	if err := SyncDir(t.TempDir()); err != nil {
+		t.Fatalf("SyncDir: %v", err)
+	}
+}

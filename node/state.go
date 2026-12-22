@@ -15,6 +15,7 @@ import (
 	"meshvpn.local/core/crypto"
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/sync"
+	"meshvpn.local/server/internal/privfile"
 	"meshvpn.local/server/keys"
 )
 
@@ -445,21 +446,8 @@ func writeAtomic0600(path string, data []byte) error {
 		return fmt.Errorf("node: rename state file: %w", err)
 	}
 	cleanup = false
-	if err := syncDir(dir); err != nil {
+	if err := privfile.SyncDir(dir); err != nil {
 		return fmt.Errorf("node: sync state dir: %w", err)
 	}
 	return nil
-}
-
-func syncDir(dir string) error {
-	f, err := os.Open(dir) //nolint:gosec // G304: daemon-configured state directory path
-	if err != nil {
-		return err
-	}
-	syncErr := f.Sync()
-	closeErr := f.Close()
-	if syncErr != nil {
-		return syncErr
-	}
-	return closeErr
 }

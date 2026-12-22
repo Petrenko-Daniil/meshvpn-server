@@ -41,6 +41,7 @@ import (
 	"meshvpn.local/core/pop"
 	"meshvpn.local/core/sync"
 	"meshvpn.local/server/config"
+	"meshvpn.local/server/internal/privfile"
 )
 
 // ServerConfig configures the authority HTTPS server and peer sync loop.
@@ -1756,14 +1757,5 @@ func writeFileAtomic0600(path string, data []byte) error {
 		return err
 	}
 	cleanup = false
-	d, err := os.Open(dir) //nolint:gosec // G304: authority-configured DataDir path
-	if err != nil {
-		return err
-	}
-	syncErr := d.Sync()
-	closeErr := d.Close()
-	if syncErr != nil {
-		return syncErr
-	}
-	return closeErr
+	return privfile.SyncDir(dir)
 }

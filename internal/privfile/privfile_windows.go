@@ -244,3 +244,9 @@ func privateSDDL() (string, error) {
 	}
 	return privateFileSDDLBase + "(A;;FA;;;" + tu.User.Sid.String() + ")", nil
 }
+
+// SyncDir is a no-op on Windows because fsync on a directory handle fails with
+// ERROR_ACCESS_DENIED.
+func SyncDir(string) error {
+	return nil
+}

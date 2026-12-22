@@ -49,3 +49,14 @@ func TestWriteAtomicAndRead(t *testing.T) {
 		t.Fatalf("Read after overwrite = %q, want %q", got, "rotated")
 	}
 }
+
+func TestSyncDir(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := SyncDir(dir); err != nil {
+		t.Fatalf("SyncDir(existing dir): %v", err)
+	}
+	if err := SyncDir(filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("SyncDir(missing dir) returned nil, want error")
+	}
+}
