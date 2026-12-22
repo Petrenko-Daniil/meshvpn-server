@@ -6,6 +6,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,12 +22,13 @@ import (
 //
 // Every write is a single SQLite transaction. With synchronous=FULL in WAL
 // mode a committed transaction survives a crash, so Put and Delete are
-// durable as soon as they return and Sync only reports earlier failures.
+// durable as soon as they return. Read and write failures (Get, Keys, Put,
+// Delete) are sticky and reported by Err and Sync.
 type SQLite struct {
 	db *sql.DB
 
 	mu       sync.Mutex
-	writeErr error // first Put/Delete failure; reported by Sync (sticky)
+	writeErr error // first Get/Keys/Put/Delete failure; reported by Err and Sync (sticky)
 }
 
 var _ env.Storage = (*SQLite)(nil)
@@ -162,11 +164,16 @@ func (s *SQLite) IsEmpty() (bool, error) {
 	return !exists, nil
 }
 
-// Get returns a copy of the value stored under key.
+// Get returns a copy of the value stored under key. Non-ErrNoRows read errors
+// are recorded as sticky errors (reported by Err and Sync) and block future
+// Apply calls so callers never treat an I/O failure as a missing key.
 func (s *SQLite) Get(key string) ([]byte, bool) {
 	var v []byte
 	err := s.db.QueryRow(`SELECT v FROM kv WHERE k = ?`, key).Scan(&v)
 	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			s.recordErr(err)
+		}
 		return nil, false
 	}
 	if v == nil {
@@ -187,7 +194,9 @@ func (s *SQLite) Delete(key string) {
 	s.recordErr(err)
 }
 
-// Keys returns all keys with the given prefix in ascending byte order.
+// Keys returns all keys with the given prefix in ascending byte order. Read
+// errors are recorded as sticky errors (reported by Err and Sync) and block
+// future Apply calls so callers never treat an I/O failure as an empty store.
 func (s *SQLite) Keys(prefix string) []string {
 	var (
 		rows *sql.Rows
@@ -199,6 +208,7 @@ func (s *SQLite) Keys(prefix string) []string {
 		rows, err = s.db.Query(`SELECT k FROM kv WHERE k >= ? ORDER BY k`, prefix)
 	}
 	if err != nil {
+		s.recordErr(err)
 		return nil
 	}
 	defer func() { _ = rows.Close() }()
@@ -206,21 +216,28 @@ func (s *SQLite) Keys(prefix string) []string {
 	for rows.Next() {
 		var k string
 		if err := rows.Scan(&k); err != nil {
+			s.recordErr(err)
 			return nil
 		}
 		out = append(out, k)
 	}
-	if rows.Err() != nil {
+	if err := rows.Err(); err != nil {
+		s.recordErr(err)
 		return nil
 	}
 	return out
 }
 
 // Apply performs all operations of b in one transaction. Either every
-// operation is applied or none is.
+// operation is applied or none is. Once a sticky read/write error has been
+// recorded, Apply refuses to write so state is never overwritten after an I/O
+// failure.
 func (s *SQLite) Apply(b *env.Batch) error {
 	if b == nil || b.Len() == 0 {
 		return nil
+	}
+	if err := s.Err(); err != nil {
+		return err
 	}
 	ctx := context.Background()
 	conn, err := s.db.Conn(ctx)
@@ -253,14 +270,20 @@ func (s *SQLite) Apply(b *env.Batch) error {
 	return nil
 }
 
-// Sync reports the first Put or Delete failure since the store was opened.
-// Committed writes are already durable (synchronous=FULL), so Sync itself
-// does not flush anything. The error is sticky: once a write was lost, the
-// caller must not keep treating the store as healthy.
-func (s *SQLite) Sync() error {
+// Err reports the first Get, Keys, Put, or Delete failure since the store was
+// opened. The error is sticky.
+func (s *SQLite) Err() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.writeErr
+}
+
+// Sync reports the first Get, Keys, Put, or Delete failure since the store was
+// opened. Committed writes are already durable (synchronous=FULL), so Sync
+// itself does not flush anything. The error is sticky: once a read or write
+// failed, the caller must not keep treating the store as healthy.
+func (s *SQLite) Sync() error {
+	return s.Err()
 }
 
 func (s *SQLite) recordErr(err error) {

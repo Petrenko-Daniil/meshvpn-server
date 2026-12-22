@@ -333,3 +333,94 @@ func TestOpenRejectsIncompatibleKVSchema(t *testing.T) {
 		t.Errorf("error %q does not mention schema mismatch", msg)
 	}
 }
+
+func TestGetReadErrorIsStickyAndBlocksApply(t *testing.T) {
+	s, _ := openTemp(t)
+	s.Put("k", []byte("v"))
+	if _, ok := s.Get("missing"); ok {
+		t.Fatal("Get on missing key reported ok")
+	}
+	if err := s.Sync(); err != nil {
+		t.Fatalf("Sync after normal miss: %v", err)
+	}
+
+	// Hide kv so the next SELECT fails with a real SQL error, not sql.ErrNoRows.
+	if _, err := s.db.Exec(`ALTER TABLE kv RENAME TO kv_hidden`); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.Get("k"); ok {
+		t.Fatal("Get succeeded with missing kv table")
+	}
+	if err := s.Sync(); err == nil {
+		t.Fatal("Sync returned nil after Get read error")
+	}
+
+	// Restore kv: the error must remain sticky and block subsequent writes so
+	// callers never overwrite state or re-initialize a chain after a read error.
+	if _, err := s.db.Exec(`ALTER TABLE kv_hidden RENAME TO kv`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Sync(); err == nil {
+		t.Fatal("read error did not remain sticky in Sync")
+	}
+	var b env.Batch
+	b.Put("regen", []byte("new-chain"))
+	if err := s.Apply(&b); err == nil {
+		t.Fatal("Apply succeeded after sticky Get read error")
+	}
+	if _, found := s.Get("regen"); found {
+		t.Fatal("Apply wrote key despite sticky Get read error")
+	}
+}
+
+func TestKeysReadErrorIsStickyAndBlocksApply(t *testing.T) {
+	s, _ := openTemp(t)
+	s.Put("aum/1", []byte("one"))
+	if got := s.Keys("missing/"); got != nil {
+		t.Fatalf("Keys on empty prefix = %q, want nil", got)
+	}
+	if err := s.Sync(); err != nil {
+		t.Fatalf("Sync after empty Keys: %v", err)
+	}
+
+	if _, err := s.db.Exec(`ALTER TABLE kv RENAME TO kv_hidden`); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Keys("aum/"); got != nil {
+		t.Fatalf("Keys succeeded with missing kv table: %q", got)
+	}
+	if err := s.Sync(); err == nil {
+		t.Fatal("Sync returned nil after Keys read error")
+	}
+
+	if _, err := s.db.Exec(`ALTER TABLE kv_hidden RENAME TO kv`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Sync(); err == nil {
+		t.Fatal("read error did not remain sticky in Sync")
+	}
+	var b env.Batch
+	b.Put("regen", []byte("new-chain"))
+	if err := s.Apply(&b); err == nil {
+		t.Fatal("Apply succeeded after sticky Keys read error")
+	}
+	if _, found := s.Get("regen"); found {
+		t.Fatal("Apply wrote key despite sticky Keys read error")
+	}
+}
+
+func TestKeysClosedDBErrorIsSticky(t *testing.T) {
+	s, _ := openTemp(t)
+	if err := s.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Keys(""); got != nil {
+		t.Fatalf("Keys on closed db = %q, want nil", got)
+	}
+	if err := s.Err(); err == nil {
+		t.Fatal("Err returned nil after Keys on closed db")
+	}
+	if err := s.Sync(); err == nil {
+		t.Fatal("Sync returned nil after Keys on closed db")
+	}
+}

@@ -285,6 +285,9 @@ func runDaemonWithOptions(ctx context.Context, cfg *config.Config, stderr io.Wri
 			if err != nil {
 				return fmt.Errorf("authority: load state from %s (%w); refusing to overwrite — preserve the file and restore from a verified backup", dbPath, err)
 			}
+			if err := st.Err(); err != nil {
+				return fmt.Errorf("authority: read state from %s (%w); refusing to overwrite — preserve the file and restore from a verified backup", dbPath, err)
+			}
 			store = ms
 		} else {
 			store = sync.NewMemStore()

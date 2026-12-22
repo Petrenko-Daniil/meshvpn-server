@@ -533,3 +533,51 @@ func TestImportLegacyDirStorageRestartAfterFailures(t *testing.T) {
 		}
 	})
 }
+
+func TestImportLegacyDirStorageDoesNotReimportAfterDBDelete(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "state.db")
+	legacyName := hex.EncodeToString([]byte("aum/1"))
+	if err := os.WriteFile(filepath.Join(dir, legacyName), []byte("old-cred"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := importLegacyDirStorage(dir, st); err != nil {
+		_ = st.Close()
+		t.Fatalf("first import: %v", err)
+	}
+	if v, ok := st.Get("aum/1"); !ok || string(v) != "old-cred" {
+		_ = st.Close()
+		t.Fatalf("after first import aum/1 = %q, %v; want old-cred, true", v, ok)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate state.db (and WAL side files) being deleted after credentials were revoked.
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+
+	recreated, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = recreated.Close() }()
+	if err := importLegacyDirStorage(dir, recreated); err != nil {
+		t.Fatalf("import after db delete: %v", err)
+	}
+	empty, err := recreated.IsEmpty()
+	if err != nil || !empty {
+		t.Fatalf("recreated store after db delete: empty=%v err=%v keys=%q; legacy files must not be re-imported", empty, err, recreated.Keys(""))
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, legacyName)); err != nil || string(got) != "old-cred" { //nolint:gosec // test temp dir
+		t.Fatalf("legacy backup file %s = %q, %v; want old-cred, nil", legacyName, got, err)
+	}
+}
