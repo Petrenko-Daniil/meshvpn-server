@@ -112,13 +112,16 @@ type AuthorityConfig struct {
 	SecretsFile string `json:"secrets_file,omitempty"`
 	// APIPaths lists accepted secret base paths for the authority API (current
 	// first, for rotation; ADR-0043, spec/proto/authority/README.md §2.6).
-	// The empty string means the root (migration only). When omitted (nil),
-	// meshd keeps serving at the root with a startup warning.
+	// The empty string means the root (migration only). Must be set together
+	// with SubPaths, or left unset together with it: when both are omitted
+	// (nil), meshd keeps serving at the root with a startup warning, for an
+	// existing configuration that predates ADR-0043; setting only one of the
+	// two is a config error.
 	APIPaths []string `json:"api_paths,omitempty"`
 	// SubPaths lists accepted secret base paths for GetSubscription (current
 	// first, for rotation; ADR-0043, spec/proto/authority/README.md §2.6).
-	// The empty string means the root (migration only). When omitted (nil),
-	// meshd keeps serving at the root with a startup warning.
+	// The empty string means the root (migration only). Must be set together
+	// with APIPaths, or left unset together with it; see APIPaths.
 	SubPaths []string `json:"sub_paths,omitempty"`
 	// SiteDir is an optional absolute path to a directory of static files
 	// served for requests outside API and subscription paths (ADR-0043 §2.3).
@@ -528,6 +531,9 @@ func (a *AuthorityConfig) validate() error {
 		return err
 	}
 	if err := validateDisjointBasePaths(a.APIPaths, a.SubPaths); err != nil {
+		return err
+	}
+	if err := validatePairedBasePaths(a.APIPaths, a.SubPaths); err != nil {
 		return err
 	}
 	if a.SiteDir != "" {

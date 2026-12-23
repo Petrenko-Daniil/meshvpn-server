@@ -143,6 +143,12 @@ func TestSecretBasePathRoutingAndIdenticalSite404(t *testing.T) {
 		testSubPath + "/v1/sub/a/b",
 		testSubPath + "/v1/sub/.",
 		testSubPath + "/v1/sub/..",
+		// Near-miss overlap (ADR-0043 §2.1): the API path must never serve
+		// GetSubscription, even though its remainder is shaped like a
+		// subscription endpoint and the API path itself is textually valid.
+		testAPIPath + "/v1/sub",
+		testAPIPath + "/v1/sub/",
+		testAPIPath + "/v1/sub/token",
 	}
 	for _, target := range siteTargets {
 		for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete, "TRACE"} {
@@ -418,4 +424,100 @@ func TestPeerSyncKeepsBasePathAndRedactsLogsAndErrors(t *testing.T) {
 	_ = ed25519.PublicKey(auth1Pub[:])
 	_ = crypto.HashSize
 	_ = io.Discard
+}
+
+// TestClassifyRequestPathAPIAndSubscriptionMutuallyExclusive proves that no
+// request can ever be classified as both API and subscription, even when an
+// API base path's remainder happens to be shaped exactly like the
+// subscription endpoint (ADR-0043 §2.1: the API path serves every API
+// endpoint except GetSubscription; the subscription path serves only
+// GetSubscription).
+func TestClassifyRequestPathAPIAndSubscriptionMutuallyExclusive(t *testing.T) {
+	t.Parallel()
+	apiPaths := []string{testAPIPath}
+	subPaths := []string{testSubPath}
+
+	nearMisses := []string{
+		testAPIPath + "/v1/sub",
+		testAPIPath + "/v1/sub/",
+		testAPIPath + "/v1/sub/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+	}
+	for _, path := range nearMisses {
+		class, endpoint := classifyRequestPath(apiPaths, subPaths, listenerMain, path)
+		if class != routeClassSite {
+			t.Fatalf("classifyRequestPath(%q) = (%q, %q), want (%q, \"\"): an API base path must never be classified as subscription delivery",
+				path, class, endpoint, routeClassSite)
+		}
+	}
+
+	// A genuine subscription path still classifies as subscription.
+	class, endpoint := classifyRequestPath(apiPaths, subPaths, listenerMain, testSubPath+"/v1/sub/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+	if class != routeClassSubscription || endpoint != "/v1/sub/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" {
+		t.Fatalf("classifyRequestPath(subscription path) = (%q, %q), want (%q, /v1/sub/...)", class, endpoint, routeClassSubscription)
+	}
+
+	// A genuine API path still classifies as API.
+	class, endpoint = classifyRequestPath(apiPaths, subPaths, listenerMain, testAPIPath+sync.PathHealth)
+	if class != routeClassAPI || endpoint != sync.PathHealth {
+		t.Fatalf("classifyRequestPath(api path) = (%q, %q), want (%q, %q)", class, endpoint, routeClassAPI, sync.PathHealth)
+	}
+
+	// isKnownAPIEndpoint must never accept a subscription-shaped endpoint:
+	// classifyRequestPath relies on this never being reached, but the
+	// invariant is checked directly too so a future refactor cannot silently
+	// reopen the hole.
+	for _, endpoint := range []string{sync.PathGetSubscription, sync.PathGetSubscription + "/", sync.PathGetSubscription + "/token"} {
+		if isKnownAPIEndpoint(endpoint) {
+			t.Fatalf("isKnownAPIEndpoint(%q) = true, want false: GetSubscription must never be an API endpoint", endpoint)
+		}
+	}
+}
+
+// TestResolveServerBasePathsRequiresBothOrNeither proves that api_paths and
+// sub_paths must be configured together: setting only one must not silently
+// default the other to root serving (the second defect this test file was
+// extended to cover). Both omitted together is still accepted, as an
+// existing configuration predating ADR-0043 across an upgrade (ADR-0043
+// §2.6).
+func TestResolveServerBasePathsRequiresBothOrNeither(t *testing.T) {
+	t.Parallel()
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+	if _, _, err := resolveServerBasePaths(nil, nil, logger); err != nil {
+		t.Fatalf("resolveServerBasePaths(nil, nil) = %v, want no error (legacy root)", err)
+	}
+	if _, _, err := resolveServerBasePaths([]string{testAPIPath}, []string{testSubPath}, logger); err != nil {
+		t.Fatalf("resolveServerBasePaths(both set) = %v, want no error", err)
+	}
+	if _, _, err := resolveServerBasePaths([]string{testAPIPath}, nil, logger); err == nil {
+		t.Fatal("resolveServerBasePaths(api_paths only) = nil error, want error")
+	}
+	if _, _, err := resolveServerBasePaths(nil, []string{testSubPath}, logger); err == nil {
+		t.Fatal("resolveServerBasePaths(sub_paths only) = nil error, want error")
+	}
+}
+
+// TestNewServerRejectsPartialSecretBasePathConfig proves the same invariant
+// end to end through NewServer, which is what cmd/meshd actually calls.
+func TestNewServerRejectsPartialSecretBasePathConfig(t *testing.T) {
+	t.Parallel()
+	tn := newTestNet(t)
+	clk := newFixedClock(time.Now().UnixMilli())
+	_, err := NewServer(ServerConfig{
+		NetworkID:     tn.netID,
+		AuthorityID:   tn.auth1ID,
+		SignKey:       tn.auth1Sign,
+		IssuerKey:     tn.issuer1,
+		ListenAddr:    "127.0.0.1:0",
+		APIPaths:      []string{testAPIPath},
+		Store:         loadStore(t, tn, true),
+		Clock:         clk,
+		Rand:          realRand{},
+		Secrets:       tn.secrets,
+		LeaseInterval: -1,
+	})
+	if err == nil {
+		t.Fatal("NewServer with api_paths set and sub_paths unset = nil error, want error")
+	}
 }

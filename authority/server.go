@@ -94,10 +94,12 @@ type ServerConfig struct {
 	SubscriptionUpdateIntervalHours int
 	// APIPaths lists accepted secret base paths for the authority API (current
 	// first, for rotation; ADR-0043, spec/proto/authority/README.md §2.6).
-	// Nil keeps serving at the root ("") with a warning.
+	// Must be set together with SubPaths, or nil together with it, in which
+	// case both keep serving at the root ("") with a warning.
 	APIPaths []string
 	// SubPaths lists accepted secret base paths for GetSubscription (current
-	// first, for rotation). Nil keeps serving at the root ("") with a warning.
+	// first, for rotation). Must be set together with APIPaths, or nil
+	// together with it; see APIPaths.
 	SubPaths []string
 	// SiteDir is an optional absolute path to a static site served for
 	// requests outside API and subscription paths. Empty serves a plain 404.
@@ -530,6 +532,17 @@ func resolveServerBasePaths(apiCfg, subCfg []string, log *slog.Logger) (apiPaths
 		}
 	}
 
+	// ADR-0043 §2.6 lets an *existing* configuration that predates the ADR and
+	// has neither list set keep serving at the root across an upgrade, so that
+	// upgrading cuts nobody off. Setting only one of the two lists is never
+	// that case: it is a new installation that only partly adopted ADR-0043,
+	// which would otherwise fall back to silently serving the unset side at
+	// the root with nothing but a log line (the defect the project lead asked
+	// to close). Require both to be configured, or neither.
+	if (apiCfg == nil) != (subCfg == nil) {
+		return nil, nil, errors.New("authority: api_paths and sub_paths must both be configured, or both left unset for legacy root serving (ADR-0043 §2.6); setting only one is not supported")
+	}
+
 	if apiCfg == nil {
 		apiPaths = []string{""}
 		log.Warn("authority.api_paths is not configured; serving API at root (legacy compatibility, does not meet ADR-0043)")
@@ -644,9 +657,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc(sync.PathSyncOps, s.handleSyncOps)
 	mux.HandleFunc(sync.PathGetBundle, s.handleGetBundle)
 	mux.HandleFunc(sync.PathGetBundleChallenge, s.handleGetBundleChallenge)
-	mux.HandleFunc(sync.PathGetSubscription, s.handleGetSubscription)
-	mux.HandleFunc(sync.PathGetSubscription+"/", s.handleGetSubscription)
 	mux.HandleFunc(sync.PathHealth, s.handleHealth)
+	// GetSubscription is deliberately not registered on this mux: it is never
+	// an API endpoint (ADR-0043 §2.1). classifyRequestPath never classifies a
+	// subscription-shaped path as API, so requests reach handleGetSubscription
+	// only through the routeClassSubscription case below, under a subscription
+	// base path.
 	mux.HandleFunc("/", s.handleNotFound)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		class, endpoint := classifyRequestPath(s.apiPaths, s.subPaths, listenerMain, rawRequestPath(r))

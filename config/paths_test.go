@@ -112,6 +112,8 @@ func TestConfigBasePathsAndSiteDirValidation(t *testing.T) {
 		{"duplicate_api_path", `"listen_addr": "127.0.0.1:8443", "api_paths": ["` + apiA + `", "` + apiA + `"]`, apiA},
 		{"duplicate_sub_path", `"listen_addr": "127.0.0.1:8443", "sub_paths": ["` + subA + `", "` + subA + `"]`, subA},
 		{"api_equals_sub", `"listen_addr": "127.0.0.1:8443", "api_paths": ["` + apiA + `"], "sub_paths": ["` + apiA + `"]`, apiA},
+		{"api_paths_only", `"listen_addr": "127.0.0.1:8443", "api_paths": ["` + apiA + `"]`, ""},
+		{"sub_paths_only", `"listen_addr": "127.0.0.1:8443", "sub_paths": ["` + subA + `"]`, ""},
 		{"relative_site_dir", `"listen_addr": "127.0.0.1:8443", "site_dir": "relative/site"`, ""},
 		{"whitespace_site_dir", `"listen_addr": "127.0.0.1:8443", "site_dir": "   "`, ""},
 	}

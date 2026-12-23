@@ -85,6 +85,19 @@ func validateBasePathList(name string, paths []string) error {
 	return nil
 }
 
+// validatePairedBasePaths requires authority.api_paths and authority.sub_paths
+// to be configured together, or both left unset. ADR-0043 §2.6 allows an
+// existing (pre-ADR) configuration with neither list set to keep serving at
+// the root across an upgrade, so upgrading cuts nobody off. Setting only one
+// of the two is a different case -- a partial, presumably unintentional
+// adoption of ADR-0043 -- and must not silently default the other to root.
+func validatePairedBasePaths(apiPaths, subPaths []string) error {
+	if (apiPaths == nil) != (subPaths == nil) {
+		return errors.New("config: authority.api_paths and authority.sub_paths must both be set, or both left unset for legacy root serving (ADR-0043 §2.6)")
+	}
+	return nil
+}
+
 func validateDisjointBasePaths(apiPaths, subPaths []string) error {
 	if len(apiPaths) == 0 || len(subPaths) == 0 {
 		return nil

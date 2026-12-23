@@ -19,7 +19,11 @@ const (
 )
 
 // classifyRequestPath classifies rawPath against configured API and
-// subscription base paths per spec/proto/authority/README.md §2.6.
+// subscription base paths per spec/proto/authority/README.md §2.6 and
+// ADR-0043 §2.1: the API path serves every API endpoint except GetSubscription,
+// and the subscription path serves only GetSubscription. The two are mutually
+// exclusive classes, independent of which of the two secret paths the request
+// happens to match textually.
 //
 // Comparison uses rawPath as received (no percent-decoding, no cleaning) and
 // runs subtle.ConstantTimeCompare over each configured secret base path without
@@ -32,7 +36,13 @@ func classifyRequestPath(apiPaths, subPaths []string, listener, rawPath string) 
 		var apiEndpoint string
 		for _, p := range apiPaths {
 			rest, ok := matchSecretBasePath(rawPath, p)
-			if ok && strings.HasPrefix(rest, "/v1/") && !apiMatched {
+			// A remainder shaped like the subscription endpoint is never an API
+			// endpoint, even under an API base path: GetSubscription is served
+			// only through a configured subscription base path (ADR-0043 §2.1).
+			// Without this, a request matching an API base path whose remainder
+			// is "/v1/sub[/{token}]" would be classified as API and reach the
+			// API mux, letting the subscription audience use the API path.
+			if ok && strings.HasPrefix(rest, "/v1/") && !isSubEndpoint(rest) && !apiMatched {
 				apiMatched = true
 				apiEndpoint = rest
 			}
@@ -89,7 +99,9 @@ func isSubEndpoint(rest string) bool {
 // isKnownAPIEndpoint reports whether endpoint is an exact registered path of
 // the inner API mux. Unknown or uncleaned paths inside an API base path are
 // answered directly with CBOR 404 rather than letting http.ServeMux clean or
-// redirect them.
+// redirect them. GetSubscription is deliberately excluded: it is never an API
+// endpoint (ADR-0043 §2.1), and classifyRequestPath never classifies a
+// subscription-shaped remainder as API, so this never needs to accept it.
 func isKnownAPIEndpoint(endpoint string) bool {
 	switch endpoint {
 	case sync.PathSubmitOp,
@@ -100,7 +112,7 @@ func isKnownAPIEndpoint(endpoint string) bool {
 		sync.PathHealth:
 		return true
 	default:
-		return isSubEndpoint(endpoint)
+		return false
 	}
 }
 
