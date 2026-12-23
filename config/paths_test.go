@@ -79,13 +79,15 @@ func TestConfigBasePathsAndSiteDirValidation(t *testing.T) {
 		apiB = "/sD_7Cq8zq6yUeMcrhtoCqQ"
 		subA = "/d20tt69Cm5yw19K_nqWkBQ"
 	)
+	// Absolute on every platform; forward slashes keep the JSON literal valid on Windows.
+	siteDir := filepath.ToSlash(t.TempDir())
 
 	validCases := []struct {
 		name string
 		auth string
 	}{
 		{"omitted_legacy", `"listen_addr": "127.0.0.1:8443"`},
-		{"secret_paths", `"listen_addr": "127.0.0.1:8443", "api_paths": ["` + apiA + `"], "sub_paths": ["` + subA + `"], "site_dir": "/var/www/site"`},
+		{"secret_paths", `"listen_addr": "127.0.0.1:8443", "api_paths": ["` + apiA + `"], "sub_paths": ["` + subA + `"], "site_dir": "` + siteDir + `"`},
 		{"rotation_two_paths", `"listen_addr": "127.0.0.1:8443", "api_paths": ["` + apiA + `", "` + apiB + `"], "sub_paths": ["` + subA + `", ""]`},
 		{"both_root_migration", `"listen_addr": "127.0.0.1:8443", "api_paths": [""], "sub_paths": [""]`},
 	}
