@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"net/url"
 	"os"
@@ -21,6 +22,41 @@ import (
 	"meshvpn.local/core/node"
 	"meshvpn.local/engine/meshbox"
 )
+
+func TestHy2MasqueradeProbeResponsesMatchFallback(t *testing.T) {
+	site := &hy2Site{dir: t.TempDir()}
+	request := func(method, path string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, "http://example.test"+path, nil)
+		w := httptest.NewRecorder()
+		site.ServeHTTP(w, r)
+		return w
+	}
+	plain404 := request(http.MethodGet, "/ordinary-miss")
+	plain405 := request(http.MethodPost, "/ordinary-miss")
+	cases := []struct {
+		method, path string
+		want         *httptest.ResponseRecorder
+	}{
+		{http.MethodGet, "/v1/health", plain404}, {http.MethodGet, "/v1/ops", plain404}, {http.MethodGet, "/v1/bundle", plain404},
+		{http.MethodGet, "/../v1/ops", plain404}, {http.MethodGet, "/../../etc/passwd", plain404}, {http.MethodGet, "/" + strings.Repeat("x", 300), plain404},
+		{http.MethodPost, "/v1/sub/token", plain405}, {http.MethodPut, "/v1/health", plain405}, {"TRACE", "/v1/bundle", plain405},
+	}
+	for _, tc := range cases {
+		t.Run(tc.method+"_"+tc.path, func(t *testing.T) {
+			got := request(tc.method, tc.path)
+			if got.Code != tc.want.Code || !reflect.DeepEqual(got.Header(), tc.want.Header()) || got.Body.String() != tc.want.Body.String() {
+				t.Fatalf("response differs: got (%d, %v, %q), want (%d, %v, %q)", got.Code, got.Header(), got.Body.String(), tc.want.Code, tc.want.Header(), tc.want.Body.String())
+			}
+			low := strings.ToLower(got.Body.String() + got.Header().Get("Content-Type"))
+			for _, leak := range []string{"meshvpn", "hysteria", "cbor", "application/cbor"} {
+				if strings.Contains(low, leak) {
+					t.Fatalf("response contains %q", leak)
+				}
+			}
+		})
+	}
+}
 
 func newLoopbackH3Client(t *testing.T) *http.Client {
 	t.Helper()

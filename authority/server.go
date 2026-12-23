@@ -461,6 +461,11 @@ func isLoopbackListenAddr(addr string) bool {
 
 func (s *Server) publicSubHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+			return
+		}
 		p := r.URL.Path
 		isSubPath := p == sync.PathGetSubscription
 		if !isSubPath && strings.HasPrefix(p, sync.PathGetSubscription+"/") {
@@ -469,11 +474,6 @@ func (s *Server) publicSubHandler() http.Handler {
 		}
 		if isSubPath {
 			s.handleGetSubscription(w, r)
-			return
-		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD")
-			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")

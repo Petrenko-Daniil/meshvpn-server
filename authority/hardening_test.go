@@ -22,6 +22,50 @@ import (
 	"meshvpn.local/server/keys"
 )
 
+func TestPublicSubscriptionProbesMatchFallback(t *testing.T) {
+	tn := newTestNet(t)
+	clk := newFixedClock(time.Now().UnixMilli())
+	srv, err := NewServer(ServerConfig{NetworkID: tn.netID, AuthorityID: tn.auth1ID, SignKey: tn.auth1Sign, IssuerKey: tn.issuer1, ListenAddr: "127.0.0.1:0", Store: sync.NewMemStore(), Clock: clk, Rand: realRand{}, Secrets: tn.secrets, LeaseInterval: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.publicSubHandler()
+	request := func(method, path string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, "https://example.test"+path, nil)
+		r.RemoteAddr = "198.51.100.20:1234"
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	plain404 := request(http.MethodGet, "/ordinary-miss")
+	plain405 := request(http.MethodPost, "/ordinary-miss")
+	cases := []struct {
+		method, path string
+		want         *httptest.ResponseRecorder
+	}{
+		{http.MethodGet, "/v1/health", plain404}, {http.MethodGet, "/v1/ops", plain404}, {http.MethodGet, "/v1/bundle", plain404},
+		{http.MethodGet, "/../v1/ops", plain404},
+		{http.MethodGet, "/v1/sub/short", plain404}, {http.MethodGet, "/v1/sub/" + strings.Repeat("x", 300), plain404},
+		{http.MethodGet, "/v1/sub/!random-token", plain404},
+		{http.MethodPost, "/v1/sub/token", plain405}, {http.MethodPut, "/v1/health", plain405}, {"TRACE", "/v1/sub", plain405},
+	}
+	for _, tc := range cases {
+		t.Run(tc.method+"_"+tc.path, func(t *testing.T) {
+			got := request(tc.method, tc.path)
+			if got.Code != tc.want.Code || !reflect.DeepEqual(got.Header(), tc.want.Header()) || got.Body.String() != tc.want.Body.String() {
+				t.Fatalf("response differs: got (%d, %v, %q), want (%d, %v, %q)", got.Code, got.Header(), got.Body.String(), tc.want.Code, tc.want.Header(), tc.want.Body.String())
+			}
+			low := strings.ToLower(got.Body.String() + got.Header().Get("Content-Type"))
+			for _, leak := range []string{"meshvpn", "cbor", "application/cbor", "authority"} {
+				if strings.Contains(low, leak) {
+					t.Fatalf("response contains %q", leak)
+				}
+			}
+		})
+	}
+}
+
 type failingCompiler struct {
 	err error
 }
