@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -55,7 +56,7 @@ func usage(w io.Writer) int {
 	_, _ = fmt.Fprintf(w, `meshd (%s/%s)
 
 usage:
-  meshd init-keys --dir DIR [--authority] [--force] [--json]
+  meshd init-keys --dir DIR [--authority] [--authority-url URL] [--force] [--json]
   meshd renew-hy2-cert --dir DIR [--force] [--json]
   meshd backup --config FILE ARCHIVE
   meshd restore --config FILE ARCHIVE
@@ -111,18 +112,53 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 	}
 }
 
+type initKeysOutput struct {
+	*keys.PublicInfo
+	APIPath      string `json:"api_path,omitempty"`
+	SubPath      string `json:"sub_path,omitempty"`
+	AuthorityURL string `json:"authority_url,omitempty"`
+	SubURL       string `json:"sub_url,omitempty"`
+}
+
+func generateAuthorityPaths(rnd io.Reader) (apiPath, subPath string, err error) {
+	apiPath, err = config.GenerateSecretBasePath(rnd)
+	if err != nil {
+		return "", "", err
+	}
+	for range 8 {
+		subPath, err = config.GenerateSecretBasePath(rnd)
+		if err != nil {
+			return "", "", err
+		}
+		if subPath != apiPath {
+			return apiPath, subPath, nil
+		}
+	}
+	return "", "", errors.New("failed to generate distinct authority secret base paths")
+}
+
 func cmdInitKeys(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("init-keys", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dir := fs.String("dir", "", "directory to store generated keys")
-	withAuth := fs.Bool("authority", false, "also generate authority issuer key")
+	withAuth := fs.Bool("authority", false, "also generate authority issuer key and secret base paths")
+	authURL := fs.String("authority-url", "", "optional https://host[:port] base URL to print full authority and subscription URLs")
 	force := fs.Bool("force", false, "overwrite existing keys")
-	jsonOut := fs.Bool("json", false, "print public key metadata as JSON")
+	jsonOut := fs.Bool("json", false, "print public key metadata (and generated authority paths) as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if strings.TrimSpace(*dir) == "" || fs.NArg() != 0 {
 		return errors.New("need --dir DIR")
+	}
+	if *authURL != "" {
+		if !*withAuth {
+			return errors.New("--authority-url requires --authority")
+		}
+		u, err := url.Parse(strings.TrimSpace(*authURL))
+		if err != nil || u.Scheme != "https" || u.Host == "" {
+			return errors.New("invalid --authority-url: expected https://host[:port]")
+		}
 	}
 	info, err := keys.InitKeys(*dir, keys.InitOptions{
 		WithAuthority: *withAuth,
@@ -132,14 +168,38 @@ func cmdInitKeys(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	out := initKeysOutput{PublicInfo: info}
+	if *withAuth {
+		apiPath, subPath, err := generateAuthorityPaths(rand.Reader)
+		if err != nil {
+			return err
+		}
+		out.APIPath = apiPath
+		out.SubPath = subPath
+		if *authURL != "" {
+			base := strings.TrimRight(strings.TrimSpace(*authURL), "/")
+			if fullAPI, err := config.JoinAuthorityURL(base, apiPath); err == nil {
+				out.AuthorityURL = fullAPI
+			}
+			if fullSub, err := config.JoinAuthorityURL(base, subPath+sync.PathGetSubscription); err == nil {
+				out.SubURL = fullSub
+			}
+		}
+	}
 	if *jsonOut {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
-		return enc.Encode(info)
+		return enc.Encode(out)
 	}
 	_, _ = fmt.Fprintf(stdout, "node_id=%s\nsign_key=%s\nbox_key=%s\n", info.NodeID, info.SignKey, info.BoxKey)
 	if info.IssuerKey != "" {
 		_, _ = fmt.Fprintf(stdout, "issuer_key_id=%s\nissuer_key=%s\n", info.IssuerKeyID, info.IssuerKey)
+	}
+	if out.APIPath != "" {
+		_, _ = fmt.Fprintf(stdout, "api_path=%s\nsub_path=%s\n", out.APIPath, out.SubPath)
+	}
+	if out.AuthorityURL != "" {
+		_, _ = fmt.Fprintf(stdout, "authority_url=%s\nsub_url=%s\n", out.AuthorityURL, out.SubURL)
 	}
 	_, _ = fmt.Fprintf(stdout, "reality_public=%s\nawg_public=%s\noverlay_public=%s\nhy2_cert_sha256=%s\nhy2_public_key=%s\nhy2_spki_sha256=%s\n",
 		info.RealityPublic, info.AWGPublic, info.OverlayPublic, info.Hy2CertSHA256, info.Hy2PublicKey, info.Hy2SPKISHA256)
@@ -364,6 +424,9 @@ func runDaemonWithOptions(ctx context.Context, cfg *config.Config, stderr io.Wri
 			PublicSubListenAddr: cfg.Authority.PublicSubListenAddr,
 			PublicTLSCertPath:   cfg.Authority.TLSCertPath,
 			PublicTLSKeyPath:    cfg.Authority.TLSKeyPath,
+			APIPaths:            cfg.Authority.APIPaths,
+			SubPaths:            cfg.Authority.SubPaths,
+			SiteDir:             cfg.Authority.SiteDir,
 			Peers:               cfg.Authority.Peers,
 			SyncInterval:        cfg.Authority.SyncInterval.Duration(),
 			RequestTimeout:      cfg.Authority.RequestTimeout.Duration(),

@@ -39,16 +39,21 @@ func TestPublicSubscriptionProbesMatchFallback(t *testing.T) {
 		return w
 	}
 	plain404 := request(http.MethodGet, "/ordinary-miss")
-	plain405 := request(http.MethodPost, "/ordinary-miss")
+	// Under ADR-0043 §2.3, requests outside subscription paths are site
+	// requests: plain 404 with identical status, headers, and body for every
+	// path and method (no 405, no Allow). Legacy root configs still route
+	// /v1/sub/{single-segment} to handleGetSubscription, so those match sub404.
+	sub404 := request(http.MethodGet, "/v1/sub/"+strings.Repeat("a", 32))
 	cases := []struct {
 		method, path string
 		want         *httptest.ResponseRecorder
 	}{
 		{http.MethodGet, "/v1/health", plain404}, {http.MethodGet, "/v1/ops", plain404}, {http.MethodGet, "/v1/bundle", plain404},
 		{http.MethodGet, "/../v1/ops", plain404},
-		{http.MethodGet, "/v1/sub/short", plain404}, {http.MethodGet, "/v1/sub/" + strings.Repeat("x", 300), plain404},
-		{http.MethodGet, "/v1/sub/!random-token", plain404},
-		{http.MethodPost, "/v1/sub/token", plain405}, {http.MethodPut, "/v1/health", plain405}, {"TRACE", "/v1/sub", plain405},
+		{http.MethodGet, "/v1/sub/short", sub404}, {http.MethodGet, "/v1/sub/" + strings.Repeat("x", 300), sub404},
+		{http.MethodGet, "/v1/sub/!random-token", sub404},
+		{http.MethodPost, "/ordinary-miss", plain404}, {http.MethodPut, "/v1/health", plain404},
+		{http.MethodPost, "/v1/sub/a/b", plain404}, {"TRACE", "/v1/sub/..", plain404},
 	}
 	for _, tc := range cases {
 		t.Run(tc.method+"_"+tc.path, func(t *testing.T) {
@@ -833,7 +838,18 @@ func TestAuthorityPublicSubNonLoopbackRequiresTLSAndUnmatchedPaths(t *testing.T)
 	}
 	pubBase := "https://" + srv.pubLn.Addr().String()
 
-	// Reference response from an unknown subscription token.
+	// Reference plain 404 from an unrelated site path (ADR-0043 §2.3).
+	siteRefResp, err := pubClient.Get(pubBase + "/ordinary-miss")
+	if err != nil {
+		t.Fatal(err)
+	}
+	siteRefBody, _ := io.ReadAll(siteRefResp.Body)
+	_ = siteRefResp.Body.Close()
+	if siteRefResp.StatusCode != http.StatusNotFound || string(siteRefBody) != "404 page not found\n" {
+		t.Fatalf("site ref = (%d, %q), want (404, \"404 page not found\\n\")", siteRefResp.StatusCode, siteRefBody)
+	}
+
+	// Reference response from an unknown subscription token (inside sub path).
 	bogusTok := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x07}, 24))
 	refResp, err := pubClient.Get(pubBase + sync.PathGetSubscription + "/" + bogusTok)
 	if err != nil {
@@ -849,11 +865,11 @@ func TestAuthorityPublicSubNonLoopbackRequiresTLSAndUnmatchedPaths(t *testing.T)
 		}
 		body, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		if resp.StatusCode != refResp.StatusCode || !bytes.Equal(body, refBody) {
-			t.Errorf("GET %s = (%d, %q), want (%d, %q)", p, resp.StatusCode, body, refResp.StatusCode, refBody)
+		if resp.StatusCode != siteRefResp.StatusCode || !bytes.Equal(body, siteRefBody) {
+			t.Errorf("GET %s = (%d, %q), want (%d, %q)", p, resp.StatusCode, body, siteRefResp.StatusCode, siteRefBody)
 		}
-		if got := resp.Header.Get("Content-Type"); got != refResp.Header.Get("Content-Type") {
-			t.Errorf("GET %s Content-Type = %q, want %q", p, got, refResp.Header.Get("Content-Type"))
+		if got := resp.Header.Get("Content-Type"); got != siteRefResp.Header.Get("Content-Type") {
+			t.Errorf("GET %s Content-Type = %q, want %q", p, got, siteRefResp.Header.Get("Content-Type"))
 		}
 		if strings.Contains(string(body), "<a ") {
 			t.Errorf("GET %s body contains HTML link markup: %q", p, body)
@@ -876,9 +892,13 @@ func TestAuthorityPublicSubNonLoopbackRequiresTLSAndUnmatchedPaths(t *testing.T)
 			if err != nil {
 				t.Fatalf("%s %s: %v", method, p, err)
 			}
+			mBody, _ := io.ReadAll(mResp.Body)
 			_ = mResp.Body.Close()
-			if mResp.StatusCode != http.StatusMethodNotAllowed || mResp.Header.Get("Allow") != "GET, HEAD" {
-				t.Errorf("%s %s = (%d, Allow=%q), want (405, \"GET, HEAD\")", method, p, mResp.StatusCode, mResp.Header.Get("Allow"))
+			if mResp.StatusCode != http.StatusNotFound || !bytes.Equal(mBody, siteRefBody) {
+				t.Errorf("%s %s = (%d, %q), want (404, %q)", method, p, mResp.StatusCode, mBody, siteRefBody)
+			}
+			if allow := mResp.Header.Get("Allow"); allow != "" {
+				t.Errorf("%s %s set forbidden Allow=%q", method, p, allow)
 			}
 		}
 	}

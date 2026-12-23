@@ -60,15 +60,20 @@ sudo ./install.sh \
 What `install.sh` does in this single pass:
 - Verifies none of the requested ports (`127.0.0.1:8443`, `443/tcp`, `8443/udp`) are already in use.
 - Creates system user/group `meshd`, `/etc/meshd`, and `/var/lib/meshd`.
-- Installs `/usr/local/bin/meshd` (`0755`) and runs `meshd init-keys --dir /var/lib/meshd/keys --authority --json`.
-- Writes `/etc/meshd/config.json` referencing `/etc/meshd/network_id` (`network_id_file`) and `/etc/meshd/authority-secrets.json` (`secrets_file`).
+- Installs `/usr/local/bin/meshd` (`0755`) and runs `meshd init-keys --dir /var/lib/meshd/keys --authority --json` (generating an issuer key plus two independent secret base paths: `api_path` and `sub_path`, per ADR-0043).
+- Writes `/etc/meshd/config.json` (mode `0640`, owner `meshd:meshd`) with `authority.api_paths`, `authority.sub_paths`, referencing `/etc/meshd/network_id` (`network_id_file`) and `/etc/meshd/authority-secrets.json` (`secrets_file`). On combined `authority,node` installs, `node.authorities[0].url` includes the generated API base path.
 - Installs and enables the hardened systemd unit `/etc/systemd/system/meshd.service` (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `StateDirectory=meshd`, `CAP_NET_BIND_SERVICE` + `CAP_NET_ADMIN` only).
 - Opens only `443/tcp` and `8443/udp` in `ufw` (if active) or its own `nftables` table `inet meshd` (never flushing existing rules).
-- Prints all public keys in lowercase hex (`node_id`, `sign_key`, `box_key`, `issuer_key`, `reality_public`, `awg_public`, `overlay_public`, `hy2_cert_sha256`, `hy2_public_key`, `hy2_spki_sha256`).
+- Prints `authority_listen`, `authority_api_path`, `authority_url`, `authority_sub_path`, `sub_url`, and all public keys in lowercase hex (`node_id`, `sign_key`, `box_key`, `issuer_key`, `reality_public`, `awg_public`, `overlay_public`, `hy2_cert_sha256`, `hy2_public_key`, `hy2_spki_sha256`).
 
 Example output (fake values):
 
 ```text
+authority_listen=127.0.0.1:8443
+authority_api_path=/EgijRRW-by_G5ho4L5LHkQ
+authority_url=https://127.0.0.1:8443/EgijRRW-by_G5ho4L5LHkQ
+authority_sub_path=/d20tt69Cm5yw19K_nqWkBQ
+sub_url=https://127.0.0.1:8443/d20tt69Cm5yw19K_nqWkBQ/v1/sub
 node_id=1111111111111111111111111111111111111111111111111111111111111111
 sign_key=2222222222222222222222222222222222222222222222222222222222222222
 box_key=3333333333333333333333333333333333333333333333333333333333333333
@@ -95,7 +100,7 @@ export MESHCTL_PASSPHRASE="choose-a-strong-passphrase"
   --meshctl ./bin/meshctl \
   --offline \
   --network-name my-mesh \
-  --authority-url https://127.0.0.1:8443 \
+  --authority-url https://127.0.0.1:8443/EgijRRW-by_G5ho4L5LHkQ \
   --sign-key 2222222222222222222222222222222222222222222222222222222222222222 \
   --box-key 3333333333333333333333333333333333333333333333333333333333333333 \
   --issuer-key 5555555555555555555555555555555555555555555555555555555555555555 \
@@ -159,6 +164,22 @@ ssh -N -L 8443:127.0.0.1:8443 admin@192.0.2.10 &
 ./bin/meshctl sync push
 ./bin/meshctl status
 ```
+
+### Secret base paths and static site (ADR-0043)
+
+New authority installs generate two independent secret base paths (`authority.api_paths` and `authority.sub_paths`), each `/` followed by 22 unpadded base64url characters (16 CSPRNG bytes), and never serve the root:
+
+- **API path** (`{api}/v1/...`): all authority API endpoints (main listener only).
+- **Subscription path** (`{sub}/v1/sub` and `{sub}/v1/sub/{token}`): `GetSubscription` (served on both the main listener and `public_sub_listen_addr`).
+- **Site requests** (everything outside those paths, compared raw without percent-decoding, cleaning, or redirects): answered only by the operator's static site at `authority.site_dir` (absolute path; dotfiles, symlinks below `site_dir`, and directory listings are refused), or a plain `404` (`text/plain; charset=utf-8`, body `404 page not found\n`) for every path and method when `site_dir` is unset or unreadable. No API status codes, headers, rate limits, or redirects are emitted for site requests.
+
+`install.sh` accepts repeatable `--api-path PATH`, repeatable `--sub-path PATH`, and `--site-dir DIR`. On reinstall, existing `api_paths`, `sub_paths`, and `site_dir` values in `config.json` are preserved. You can also generate paths manually with `meshd init-keys --dir DIR --authority [--authority-url https://host:port]`; generated paths are printed on stdout and are not written to world-readable `public.json`.
+
+**Redaction.** `meshd` redacts authority URLs to `scheme://host[:port]` in logs and error messages.
+
+**Rotation.** Both `authority.api_paths` and `authority.sub_paths` accept a list (current first). Add the new path while keeping the old one, update callers (`node.authorities`, `authority.peers`, invites, subscription links), and remove the old path after the transition.
+
+**Existing configs without `api_paths`/`sub_paths`.** If an existing `config.json` omits `api_paths` or `sub_paths`, `meshd` keeps serving at the root and logs a warning at startup (and `install.sh` preserves the omission on reinstall with a warning). To migrate, add the new secret path alongside `""` (e.g. `["/new...", ""]`), update callers, then remove `""`.
 
 ### Authority rate limits
 
@@ -243,7 +264,7 @@ Then on your laptop (never copying `owner.key` to VPS 2):
 
 To also push from VPS 1 to VPS 2, re-run `install.sh` on VPS 1 adding `--authority-peer "https://192.0.2.20:8443|signkey=<vps2_sign_key>|nodeid=<vps2_node_id>"`.
 
-**Public subscription listener (optional, non-entry authorities only).** To expose `GET /v1/sub/{token}` on a separate TLS 1.3 port on a dedicated or non-entry authority, pass `--public-sub-listen ADDR`. Non-loopback addresses require an operator-provided certificate and key via `--tls-cert-path PATH` and `--tls-key-path PATH` (both must be set together; both are written to `config.json` and preserved across reinstalls when omitted):
+**Public subscription listener (optional, non-entry authorities only).** To expose `GET {sub}/v1/sub/{token}` (or `GET /v1/sub/{token}` on legacy configs) on a separate TLS 1.3 port on a dedicated or non-entry authority, pass `--public-sub-listen ADDR`. Non-loopback addresses require an operator-provided certificate and key via `--tls-cert-path PATH` and `--tls-key-path PATH` (both must be set together; both are written to `config.json` and preserved across reinstalls when omitted):
 
 ```sh
 sudo ./install.sh \

@@ -123,6 +123,23 @@ if [[ "${1:-}" == "init-keys" ]]; then
   "hy2_spki_sha256": "${hy2spki}"
 }
 JSON
+    cat <<JSON
+{
+  "node_id": "${nid}",
+  "sign_key": "${sk}",
+  "box_key": "${bk}",
+  "issuer_key_id": "${ikid}",
+  "issuer_key": "${ik}",
+  "reality_public": "${rpub}",
+  "awg_public": "${apub}",
+  "overlay_public": "${opub}",
+  "hy2_cert_sha256": "${hy2}",
+  "hy2_public_key": "${hy2pub}",
+  "hy2_spki_sha256": "${hy2spki}",
+  "api_path": "/EgijRRW-by_G5ho4L5LHkQ",
+  "sub_path": "/d20tt69Cm5yw19K_nqWkBQ"
+}
+JSON
   else
     cat >"${dir}/public.json" <<JSON
 {
@@ -137,8 +154,8 @@ JSON
   "hy2_spki_sha256": "${hy2spki}"
 }
 JSON
+    cat "${dir}/public.json"
   fi
-  cat "${dir}/public.json"
   exit 0
 fi
 exit 0
@@ -1177,6 +1194,124 @@ test_public_sub_tls_flags() {
   done
 }
 
+test_secret_base_paths() {
+  local env_dir
+  env_dir="$(make_env secret_paths)"
+  write_stubs "$env_dir"
+
+  # 1. Fresh combined authority,node install generates api_paths/sub_paths,
+  #    includes api_path in node.authorities[0].url, and prints full URLs.
+  local out cfg_txt
+  out="$(PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority,node \
+    --entry \
+    --authority-listen 127.0.0.1:18443 \
+    --site-dir /var/www/site \
+    --firewall none \
+    --no-start)"
+  assert_contains "$out" "authority_api_path=/EgijRRW-by_G5ho4L5LHkQ" "prints generated api path"
+  assert_contains "$out" "authority_url=https://127.0.0.1:18443/EgijRRW-by_G5ho4L5LHkQ" "prints full authority_url"
+  assert_contains "$out" "authority_sub_path=/d20tt69Cm5yw19K_nqWkBQ" "prints generated sub path"
+  assert_contains "$out" "sub_url=https://127.0.0.1:18443/d20tt69Cm5yw19K_nqWkBQ/v1/sub" "prints full sub_url"
+
+  cfg_txt="$(cat "${env_dir}/root/etc/meshd/config.json")"
+  assert_contains "$cfg_txt" '"api_paths": ["/EgijRRW-by_G5ho4L5LHkQ"]' "config has api_paths"
+  assert_contains "$cfg_txt" '"sub_paths": ["/d20tt69Cm5yw19K_nqWkBQ"]' "config has sub_paths"
+  assert_contains "$cfg_txt" '"site_dir": "/var/www/site"' "config has site_dir"
+  assert_contains "$cfg_txt" '"url": "https://127.0.0.1:18443/EgijRRW-by_G5ho4L5LHkQ"' "node authority URL includes api path"
+  assert_not_contains "$(cat "${env_dir}/root/var/lib/meshd/.install-manifest")" "EgijRRW" "manifest does not store api path"
+
+  # 2. Rotation via explicit --api-path (two paths) and reinstall preserves them.
+  PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority,node \
+    --entry \
+    --authority-listen 127.0.0.1:18443 \
+    --api-path /sD_7Cq8zq6yUeMcrhtoCqQ \
+    --api-path /EgijRRW-by_G5ho4L5LHkQ \
+    --firewall none \
+    --no-start >/dev/null
+  cfg_txt="$(cat "${env_dir}/root/etc/meshd/config.json")"
+  assert_contains "$cfg_txt" '"api_paths": ["/sD_7Cq8zq6yUeMcrhtoCqQ", "/EgijRRW-by_G5ho4L5LHkQ"]' "rotation list written"
+  assert_contains "$cfg_txt" '"sub_paths": ["/d20tt69Cm5yw19K_nqWkBQ"]' "reinstall keeps sub_paths"
+  assert_contains "$cfg_txt" '"site_dir": "/var/www/site"' "reinstall keeps site_dir"
+  assert_contains "$cfg_txt" '"url": "https://127.0.0.1:18443/sD_7Cq8zq6yUeMcrhtoCqQ"' "node uses current api path"
+
+  PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority,node \
+    --entry \
+    --authority-listen 127.0.0.1:18443 \
+    --firewall none \
+    --no-start >/dev/null
+  cfg_txt="$(cat "${env_dir}/root/etc/meshd/config.json")"
+  assert_contains "$cfg_txt" '"api_paths": ["/sD_7Cq8zq6yUeMcrhtoCqQ", "/EgijRRW-by_G5ho4L5LHkQ"]' "reinstall preserves rotation list"
+
+  # 3. Invalid or conflicting paths fail without echoing the secret value.
+  local rc=0 err_out=""
+  err_out="$(PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority \
+    --api-path /short-secret-value \
+    --firewall none \
+    --no-start 2>&1)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    printf 'FAIL: expected rejection for short --api-path\n' >&2
+    return 1
+  fi
+  assert_not_contains "$err_out" "short-secret-value" "error does not echo invalid path"
+
+  rc=0
+  err_out="$(PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority \
+    --api-path /EgijRRW-by_G5ho4L5LHkQ \
+    --sub-path /EgijRRW-by_G5ho4L5LHkQ \
+    --firewall none \
+    --no-start 2>&1)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    printf 'FAIL: expected rejection when api_path == sub_path\n' >&2
+    return 1
+  fi
+  assert_not_contains "$err_out" "EgijRRW" "conflict error does not echo path"
+
+  # 4. Existing managed config without api_paths/sub_paths keeps omission and warns.
+  local env_legacy
+  env_legacy="$(make_env secret_paths_legacy)"
+  write_stubs "$env_legacy"
+  mkdir -p "${env_legacy}/root/etc/meshd" "${env_legacy}/root/var/lib/meshd/keys"
+  printf 'stub-sign\n' >"${env_legacy}/root/var/lib/meshd/keys/sign.key"
+  printf 'stub-issuer\n' >"${env_legacy}/root/var/lib/meshd/keys/issuer.key"
+  printf 'config_file=/etc/meshd/config.json\n' >"${env_legacy}/root/var/lib/meshd/.install-manifest"
+  cat >"${env_legacy}/root/etc/meshd/config.json" <<JSON
+{
+  "roles": ["authority"],
+  "network_id": "${NET_ID}",
+  "key_dir": "${env_legacy}/root/var/lib/meshd/keys",
+  "data_dir": "${env_legacy}/root/var/lib/meshd",
+  "authority": {
+    "listen_addr": "127.0.0.1:18443"
+  }
+}
+JSON
+  local leg_err=""
+  leg_err="$(PATH="${env_legacy}/bin:$PATH" MESHD_ROOT="${env_legacy}/root" "$INSTALL_SH" \
+    --binary "${env_legacy}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority \
+    --authority-listen 127.0.0.1:18443 \
+    --firewall none \
+    --no-start 2>&1 >/dev/null)"
+  assert_contains "$leg_err" "ADR-0043" "legacy reinstall warns about ADR-0043"
+  assert_not_contains "$(cat "${env_legacy}/root/etc/meshd/config.json")" '"api_paths"' "legacy reinstall keeps api_paths omitted"
+}
+
 run_test "dry_run" test_dry_run
 run_test "install_idempotent_and_uninstall_nft" test_install_idempotent_and_uninstall_nft
 run_test "one_pass_pending_install" test_one_pass_pending_install
@@ -1189,6 +1324,7 @@ run_test "bootstrap_admin" test_bootstrap_admin
 run_test "defects_regression" test_defects_regression
 run_test "authority_random_port_persistence" test_authority_random_port_persistence
 run_test "public_sub_tls_flags" test_public_sub_tls_flags
+run_test "secret_base_paths" test_secret_base_paths
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

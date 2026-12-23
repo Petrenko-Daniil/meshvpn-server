@@ -39,10 +39,18 @@ NO_START=0
 OPT_CRED_HEX=""
 OPT_PSEUDO_HEX=""
 OPT_SUB_HEX=""
+SITE_DIR=""
+HAS_API_PATHS=0
+HAS_SUB_PATHS=0
+LEGACY_NO_PATHS=0
 
 declare -a AUTHORITY_PEERS=()
 declare -a NODE_AUTHORITIES=()
 declare -a OPEN_PORTS=()
+declare -a OPT_API_PATHS=()
+declare -a OPT_SUB_PATHS=()
+declare -a API_PATHS=()
+declare -a SUB_PATHS=()
 
 usage() {
   cat <<'EOF'
@@ -64,6 +72,9 @@ Options:
   --public-sub-listen ADDR     Optional public subscription listener (forbidden on entry nodes; non-loopback requires --tls-cert-path and --tls-key-path)
   --tls-cert-path PATH         TLS certificate path for public subscription listener (must be paired with --tls-key-path)
   --tls-key-path PATH          TLS private key path for public subscription listener (must be paired with --tls-cert-path)
+  --api-path PATH              Secret authority API base path (repeatable, current first; generated on new installs)
+  --sub-path PATH              Secret subscription base path (repeatable, current first; generated on new installs)
+  --site-dir DIR               Absolute path to static site served outside API and subscription paths
   --authority-peer SPEC        Peer authority URL[|signkey=HEX|nodeid=HEX] (repeatable)
   --node-authority SPEC        Upstream authority URL[|signkey=HEX|nodeid=HEX] (repeatable)
   --entry / --no-entry         Whether node is a public entry node (default: --entry)
@@ -126,6 +137,75 @@ validate_tls_path() {
   if [[ "$val" == *\"* || "$val" == *\\* || "$val" =~ $cntrl_re ]]; then
     die "invalid ${flag}: must not contain double quotes, backslashes, or control characters"
   fi
+}
+
+validate_secret_base_path() {
+  local label="$1" p="$2"
+  if [[ -z "$p" ]]; then
+    return 0
+  fi
+  if (( ${#p} < 23 )); then
+    die "invalid ${label}: must be at least 23 bytes"
+  fi
+  if [[ ! "$p" =~ ^(/[A-Za-z0-9._~-]+)+$ ]]; then
+    die "invalid ${label}: must match (/[A-Za-z0-9._~-]+)+"
+  fi
+  local IFS='/' seg
+  read -r -a segs <<<"${p#/}"
+  for seg in "${segs[@]}"; do
+    if [[ "$seg" == "." || "$seg" == ".." ]]; then
+      die "invalid ${label}: must not contain dot segments"
+    fi
+  done
+}
+
+validate_base_path_lists() {
+  local i j p q
+  for (( i = 0; i < ${#API_PATHS[@]}; i++ )); do
+    p="${API_PATHS[$i]}"
+    validate_secret_base_path "--api-path[$i]" "$p"
+    for (( j = 0; j < i; j++ )); do
+      if [[ "${API_PATHS[$j]}" == "$p" ]]; then
+        die "invalid --api-path[$i]: duplicate path"
+      fi
+    done
+  done
+  for (( i = 0; i < ${#SUB_PATHS[@]}; i++ )); do
+    q="${SUB_PATHS[$i]}"
+    validate_secret_base_path "--sub-path[$i]" "$q"
+    for (( j = 0; j < i; j++ )); do
+      if [[ "${SUB_PATHS[$j]}" == "$q" ]]; then
+        die "invalid --sub-path[$i]: duplicate path"
+      fi
+    done
+    if [[ -n "$q" ]]; then
+      for p in "${API_PATHS[@]}"; do
+        if [[ -n "$p" && "$p" == "$q" ]]; then
+          die "invalid --sub-path[$i]: must not equal an --api-path entry"
+        fi
+      done
+    fi
+  done
+}
+
+gen_secret_base_path() {
+  local raw
+  raw="$(head -c 16 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')"
+  printf '/%s\n' "$raw"
+}
+
+render_json_str_array() {
+  local -a items=("$@")
+  local out="" first=1 item
+  for item in "${items[@]}"; do
+    if [[ "$first" -eq 1 ]]; then
+      out="\"$(json_escape "$item")\""
+      first=0
+    else
+      out+=", \"$(json_escape "$item")\""
+    fi
+  done
+  printf '[%s]' "$out"
 }
 
 is_hex64() {
@@ -273,6 +353,22 @@ parse_args() {
         [[ $# -ge 2 ]] || die "--tls-key-path requires a value"
         validate_tls_path "--tls-key-path" "$2"
         TLS_KEY_PATH="$2"
+        shift 2
+        ;;
+      --api-path)
+        [[ $# -ge 2 ]] || die "--api-path requires a value"
+        OPT_API_PATHS+=("$2")
+        shift 2
+        ;;
+      --sub-path)
+        [[ $# -ge 2 ]] || die "--sub-path requires a value"
+        OPT_SUB_PATHS+=("$2")
+        shift 2
+        ;;
+      --site-dir)
+        [[ $# -ge 2 ]] || die "--site-dir requires a value"
+        validate_tls_path "--site-dir" "$2"
+        SITE_DIR="$2"
         shift 2
         ;;
       --authority-peer)
@@ -455,6 +551,66 @@ config_get_authority_str() {
           if (depth == 0) exit
         }
       }
+    }
+  ' "$cfg_path"
+}
+
+# Read a string array field directly inside "authority" (brace depth 1) in
+# config.json. Prints one element per line and returns 0 if the key exists;
+# returns 1 if the key is absent.
+config_get_authority_array() {
+  local field="$1"
+  local cfg_path="${CONFIG_DIR}/config.json"
+  [[ -f "$cfg_path" ]] || return 1
+  awk -v field="$field" '
+    BEGIN { buf=""; key="\"" field "\""; keylen=length(key); found=0 }
+    { buf = buf $0 "\n" }
+    END {
+      if (!match(buf, /"authority"[[:space:]]*:[[:space:]]*\{/)) exit 1
+      s = substr(buf, RSTART + RLENGTH - 1)
+      depth = 0; in_str = 0; esc = 0
+      n = length(s)
+      for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (in_str) {
+          if (esc) { esc = 0; continue }
+          if (c == "\\") { esc = 1; continue }
+          if (c == "\"") in_str = 0
+          continue
+        }
+        if (c == "\"") {
+          if (depth == 1 && substr(s, i, keylen) == key) {
+            rest = substr(s, i + keylen)
+            if (match(rest, /^[[:space:]]*:[[:space:]]*\[/)) {
+              arr = substr(rest, RSTART + RLENGTH)
+              found = 1
+              in_astr = 0; aesc = 0; cur = ""
+              m = length(arr)
+              for (j = 1; j <= m; j++) {
+                ac = substr(arr, j, 1)
+                if (in_astr) {
+                  if (aesc) { cur = cur ac; aesc = 0; continue }
+                  if (ac == "\\") { aesc = 1; continue }
+                  if (ac == "\"") { print cur; cur = ""; in_astr = 0; continue }
+                  cur = cur ac
+                  continue
+                }
+                if (ac == "\"") { in_astr = 1; cur = ""; continue }
+                if (ac == "]") exit 0
+              }
+              exit 0
+            }
+          }
+          in_str = 1
+          continue
+        }
+        if (c == "{") depth++
+        else if (c == "}") {
+          depth--
+          if (depth == 0) exit 1
+        }
+      }
+      if (!found) exit 1
     }
   ' "$cfg_path"
 }
@@ -835,6 +991,15 @@ build_config_json() {
     if [[ -n "$TLS_KEY_PATH" ]]; then
       buf+=",${nl}    \"tls_key_path\": \"$(json_escape "$TLS_KEY_PATH")\""
     fi
+    if [[ "$HAS_API_PATHS" -eq 1 ]]; then
+      buf+=",${nl}    \"api_paths\": $(render_json_str_array "${API_PATHS[@]}")"
+    fi
+    if [[ "$HAS_SUB_PATHS" -eq 1 ]]; then
+      buf+=",${nl}    \"sub_paths\": $(render_json_str_array "${SUB_PATHS[@]}")"
+    fi
+    if [[ -n "$SITE_DIR" ]]; then
+      buf+=",${nl}    \"site_dir\": \"$(json_escape "$SITE_DIR")\""
+    fi
     if [[ ${#AUTHORITY_PEERS[@]} -gt 0 ]]; then
       buf+=",${nl}    \"peers\": ${peers_json}"
     fi
@@ -873,7 +1038,11 @@ build_config_json() {
       else
         connect_hp="$AUTHORITY_LISTEN"
       fi
-      local local_url="https://${connect_hp}"
+      local local_api_base=""
+      if [[ "$HAS_API_PATHS" -eq 1 && ${#API_PATHS[@]} -gt 0 && -n "${API_PATHS[0]}" ]]; then
+        local_api_base="${API_PATHS[0]}"
+      fi
+      local local_url="https://${connect_hp}${local_api_base}"
       local local_spec="$local_url"
       if [[ -n "$sign_key" ]]; then
         local_spec+="|signkey=${sign_key}"
@@ -1060,6 +1229,31 @@ do_install() {
     fi
   fi
 
+  if [[ ${#OPT_API_PATHS[@]} -gt 0 || ${#OPT_SUB_PATHS[@]} -gt 0 || -n "$SITE_DIR" ]]; then
+    [[ "$has_auth" -eq 1 ]] || die "--api-path, --sub-path, and --site-dir require authority role"
+  fi
+  if [[ -n "$SITE_DIR" && "$SITE_DIR" != /* ]]; then
+    die "invalid --site-dir: must be an absolute path"
+  fi
+  if [[ "$has_auth" -eq 1 && -z "$SITE_DIR" ]]; then
+    local saved_site_dir=""
+    saved_site_dir="$(config_get_authority_str "site_dir")"
+    if [[ -n "$saved_site_dir" ]]; then
+      SITE_DIR="$saved_site_dir"
+    fi
+  fi
+  if [[ ${#OPT_API_PATHS[@]} -gt 0 ]]; then
+    API_PATHS=("${OPT_API_PATHS[@]}")
+    HAS_API_PATHS=1
+  fi
+  if [[ ${#OPT_SUB_PATHS[@]} -gt 0 ]]; then
+    SUB_PATHS=("${OPT_SUB_PATHS[@]}")
+    HAS_SUB_PATHS=1
+  fi
+  if [[ "$has_auth" -eq 1 ]]; then
+    validate_base_path_lists
+  fi
+
   local ps_host="" ps_port=""
   if [[ -n "$PROBE_SINK_LISTEN" ]]; then
     [[ "$has_node" -eq 1 ]] || die "--probe-sink-listen requires node role"
@@ -1197,6 +1391,7 @@ do_install() {
   fi
 
   local node_id="" sign_key="" box_key="" issuer_key="" issuer_key_id=""
+  local gen_api_path="" gen_sub_path=""
   local reality_pub="" awg_pub="" overlay_pub="" hy2_sha="" hy2_pub="" hy2_spki_sha=""
   if [[ -n "$pub_json" ]]; then
     node_id="$(json_get_str "$pub_json" "node_id")"
@@ -1204,6 +1399,8 @@ do_install() {
     box_key="$(json_get_str "$pub_json" "box_key")"
     issuer_key="$(json_get_str "$pub_json" "issuer_key")"
     issuer_key_id="$(json_get_str "$pub_json" "issuer_key_id")"
+    gen_api_path="$(json_get_str "$pub_json" "api_path")"
+    gen_sub_path="$(json_get_str "$pub_json" "sub_path")"
     reality_pub="$(json_get_str "$pub_json" "reality_public")"
     awg_pub="$(json_get_str "$pub_json" "awg_public")"
     overlay_pub="$(json_get_str "$pub_json" "overlay_public")"
@@ -1217,6 +1414,58 @@ do_install() {
   local cfg_changed=0
   if [[ -f "$cfg_path" ]] && ! manifest_has "config_file" "${CONFIG_DIR_REL}/config.json"; then
     die "refusing to overwrite unmanaged config file $cfg_path"
+  fi
+  if [[ "$has_auth" -eq 1 ]]; then
+    local existing_cfg=0
+    [[ -f "$cfg_path" ]] && existing_cfg=1
+    if [[ "$HAS_API_PATHS" -eq 0 ]]; then
+      local existing_api_out=""
+      if existing_api_out="$(config_get_authority_array "api_paths")"; then
+        API_PATHS=()
+        while IFS= read -r line; do
+          API_PATHS+=("$line")
+        done <<<"$existing_api_out"
+        HAS_API_PATHS=1
+      elif [[ "$existing_cfg" -eq 1 ]]; then
+        LEGACY_NO_PATHS=1
+      elif [[ "$DRY_RUN" -eq 1 ]]; then
+        API_PATHS=("/<generated-api-path>")
+        HAS_API_PATHS=1
+      else
+        if [[ -z "$gen_api_path" ]]; then
+          gen_api_path="$(gen_secret_base_path)"
+        fi
+        API_PATHS=("$gen_api_path")
+        HAS_API_PATHS=1
+      fi
+    fi
+    if [[ "$HAS_SUB_PATHS" -eq 0 ]]; then
+      local existing_sub_out=""
+      if existing_sub_out="$(config_get_authority_array "sub_paths")"; then
+        SUB_PATHS=()
+        while IFS= read -r line; do
+          SUB_PATHS+=("$line")
+        done <<<"$existing_sub_out"
+        HAS_SUB_PATHS=1
+      elif [[ "$existing_cfg" -eq 1 ]]; then
+        LEGACY_NO_PATHS=1
+      elif [[ "$DRY_RUN" -eq 1 ]]; then
+        SUB_PATHS=("/<generated-sub-path>")
+        HAS_SUB_PATHS=1
+      else
+        if [[ -z "$gen_sub_path" ]]; then
+          gen_sub_path="$(gen_secret_base_path)"
+          while [[ "$gen_sub_path" == "${API_PATHS[0]:-}" ]]; do
+            gen_sub_path="$(gen_secret_base_path)"
+          done
+        fi
+        SUB_PATHS=("$gen_sub_path")
+        HAS_SUB_PATHS=1
+      fi
+    fi
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+      validate_base_path_lists
+    fi
   fi
   local cfg_json
   cfg_json="$(build_config_json "$has_auth" "$has_node" "$sign_key" "$node_id")"
@@ -1289,6 +1538,21 @@ do_install() {
   log "=== meshd public identity ==="
   if [[ "$has_auth" -eq 1 ]]; then
     log "authority_listen=${AUTHORITY_LISTEN}"
+    if [[ "$HAS_API_PATHS" -eq 1 && ${#API_PATHS[@]} -gt 0 && -n "${API_PATHS[0]}" ]]; then
+      log "authority_api_path=${API_PATHS[0]}"
+      log "authority_url=https://${AUTHORITY_LISTEN}${API_PATHS[0]}"
+    fi
+    if [[ "$HAS_SUB_PATHS" -eq 1 && ${#SUB_PATHS[@]} -gt 0 && -n "${SUB_PATHS[0]}" ]]; then
+      local sub_base_hp="$AUTHORITY_LISTEN"
+      if [[ -n "$PUBLIC_SUB_LISTEN" ]]; then
+        sub_base_hp="$PUBLIC_SUB_LISTEN"
+      fi
+      log "authority_sub_path=${SUB_PATHS[0]}"
+      log "sub_url=https://${sub_base_hp}${SUB_PATHS[0]}/v1/sub"
+    fi
+    if [[ "$LEGACY_NO_PATHS" -eq 1 ]]; then
+      warn "existing config.json has no api_paths/sub_paths; keeping root serving for compatibility (does not meet ADR-0043)"
+    fi
   fi
   if [[ "$DRY_RUN" -eq 1 ]]; then
     log "[dry-run] would print public keys from ${pub_json_path}"

@@ -24,6 +24,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	gosync "sync"
@@ -91,6 +92,16 @@ type ServerConfig struct {
 	// SubscriptionUpdateIntervalHours sets the profile-update-interval header
 	// returned by handleGetSubscription; <= 0 defaults to 12 hours.
 	SubscriptionUpdateIntervalHours int
+	// APIPaths lists accepted secret base paths for the authority API (current
+	// first, for rotation; ADR-0043, spec/proto/authority/README.md §2.6).
+	// Nil keeps serving at the root ("") with a warning.
+	APIPaths []string
+	// SubPaths lists accepted secret base paths for GetSubscription (current
+	// first, for rotation). Nil keeps serving at the root ("") with a warning.
+	SubPaths []string
+	// SiteDir is an optional absolute path to a static site served for
+	// requests outside API and subscription paths. Empty serves a plain 404.
+	SiteDir string
 }
 
 const (
@@ -109,6 +120,9 @@ type Server struct {
 	hlcClock *hlc.Clock
 	popStore *pop.Store
 	log      *slog.Logger
+	apiPaths []string
+	subPaths []string
+	site     http.Handler
 
 	mu               gosync.Mutex
 	secrets          SecretsSnapshot
@@ -219,6 +233,19 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
+	apiPaths, subPaths, err := resolveServerBasePaths(cfg.APIPaths, cfg.SubPaths, cfg.Logger)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.SiteDir != "" {
+		if strings.TrimSpace(cfg.SiteDir) == "" {
+			return nil, errors.New("authority: site_dir cannot be whitespace")
+		}
+		if !filepath.IsAbs(cfg.SiteDir) {
+			return nil, errors.New("authority: site_dir must be an absolute path")
+		}
+	}
+	site := newSiteHandler(cfg.SiteDir, cfg.Logger)
 
 	popStore := cfg.ChallengeStore
 	if popStore == nil {
@@ -257,6 +284,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		hlcClock:            hlc.NewClock(cfg.Clock.Now),
 		popStore:            popStore,
 		log:                 cfg.Logger,
+		apiPaths:            apiPaths,
+		subPaths:            subPaths,
+		site:                site,
 		secrets:             cfg.Secrets,
 		lastSeq:             make(map[string]uint64),
 		firstSeq:            firstSeq,
@@ -459,29 +489,76 @@ func isLoopbackListenAddr(addr string) bool {
 	return err == nil && ip.Unmap().IsLoopback()
 }
 
+func resolveServerBasePaths(apiCfg, subCfg []string, log *slog.Logger) (apiPaths, subPaths []string, err error) {
+	checkList := func(name string, in []string) error {
+		if in == nil {
+			return nil
+		}
+		if len(in) == 0 {
+			return fmt.Errorf("authority: %s must not be empty when set", name)
+		}
+		seen := make(map[string]struct{}, len(in))
+		for i, p := range in {
+			if err := config.ValidateSecretBasePath(p); err != nil {
+				return fmt.Errorf("authority: %s[%d]: %w", name, i, err)
+			}
+			if _, dup := seen[p]; dup {
+				return fmt.Errorf("authority: %s[%d]: duplicate path", name, i)
+			}
+			seen[p] = struct{}{}
+		}
+		return nil
+	}
+	if err := checkList("api_paths", apiCfg); err != nil {
+		return nil, nil, err
+	}
+	if err := checkList("sub_paths", subCfg); err != nil {
+		return nil, nil, err
+	}
+	apiSet := make(map[string]struct{}, len(apiCfg))
+	for _, p := range apiCfg {
+		if p != "" {
+			apiSet[p] = struct{}{}
+		}
+	}
+	for i, q := range subCfg {
+		if q == "" {
+			continue
+		}
+		if _, conflict := apiSet[q]; conflict {
+			return nil, nil, fmt.Errorf("authority: sub_paths[%d] must not equal an api_paths entry", i)
+		}
+	}
+
+	if apiCfg == nil {
+		apiPaths = []string{""}
+		log.Warn("authority.api_paths is not configured; serving API at root (legacy compatibility, does not meet ADR-0043)")
+	} else {
+		apiPaths = slices.Clone(apiCfg)
+		if slices.Contains(apiPaths, "") {
+			log.Warn("authority.api_paths includes the root path for migration (ADR-0043 §2.6); remove \"\" after migrating callers")
+		}
+	}
+	if subCfg == nil {
+		subPaths = []string{""}
+		log.Warn("authority.sub_paths is not configured; serving subscriptions at root (legacy compatibility, does not meet ADR-0043)")
+	} else {
+		subPaths = slices.Clone(subCfg)
+		if slices.Contains(subPaths, "") {
+			log.Warn("authority.sub_paths includes the root path for migration (ADR-0043 §2.6); remove \"\" after migrating callers")
+		}
+	}
+	return apiPaths, subPaths, nil
+}
+
 func (s *Server) publicSubHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD")
-			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+		class, endpoint := classifyRequestPath(nil, s.subPaths, listenerSub, rawRequestPath(r))
+		if class == routeClassSubscription {
+			s.handleGetSubscription(w, cloneRequestWithEndpoint(r, endpoint))
 			return
 		}
-		p := r.URL.Path
-		isSubPath := p == sync.PathGetSubscription
-		if !isSubPath && strings.HasPrefix(p, sync.PathGetSubscription+"/") {
-			rest := p[len(sync.PathGetSubscription)+1:]
-			isSubPath = !strings.Contains(rest, "/") && rest != "." && rest != ".."
-		}
-		if isSubPath {
-			s.handleGetSubscription(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.WriteHeader(http.StatusNotFound)
-		if r.Method == http.MethodGet {
-			_, _ = io.WriteString(w, "not found\n")
-		}
+		s.site.ServeHTTP(w, r)
 	})
 }
 
@@ -558,7 +635,8 @@ func (s *Server) Close() error {
 	return err
 }
 
-// Handler returns the HTTP handler for all v1 authority endpoints.
+// Handler returns the HTTP handler for all v1 authority endpoints, wrapped by
+// the constant-time secret base path router (ADR-0043, spec §2.6).
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc(sync.PathSubmitOp, s.handleSubmitOp)
@@ -570,7 +648,21 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc(sync.PathGetSubscription+"/", s.handleGetSubscription)
 	mux.HandleFunc(sync.PathHealth, s.handleHealth)
 	mux.HandleFunc("/", s.handleNotFound)
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		class, endpoint := classifyRequestPath(s.apiPaths, s.subPaths, listenerMain, rawRequestPath(r))
+		switch class {
+		case routeClassAPI:
+			if !isKnownAPIEndpoint(endpoint) {
+				s.handleNotFound(w, r)
+				return
+			}
+			mux.ServeHTTP(w, cloneRequestWithEndpoint(r, endpoint))
+		case routeClassSubscription:
+			s.handleGetSubscription(w, cloneRequestWithEndpoint(r, endpoint))
+		default:
+			s.site.ServeHTTP(w, r)
+		}
+	})
 }
 
 func (s *Server) handleNotFound(w http.ResponseWriter, _ *http.Request) {

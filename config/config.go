@@ -108,7 +108,22 @@ type AuthorityConfig struct {
 	BundleTTL           Duration          `json:"bundle_ttl,omitempty"`
 	SecretGen           uint64            `json:"secret_gen,omitempty"`
 	Secrets             *AuthoritySecrets `json:"secrets,omitempty"`
-	SecretsFile         string            `json:"secrets_file,omitempty"`
+	// SecretsFile points to a 0600 JSON secrets file exported by meshctl.
+	SecretsFile string `json:"secrets_file,omitempty"`
+	// APIPaths lists accepted secret base paths for the authority API (current
+	// first, for rotation; ADR-0043, spec/proto/authority/README.md §2.6).
+	// The empty string means the root (migration only). When omitted (nil),
+	// meshd keeps serving at the root with a startup warning.
+	APIPaths []string `json:"api_paths,omitempty"`
+	// SubPaths lists accepted secret base paths for GetSubscription (current
+	// first, for rotation; ADR-0043, spec/proto/authority/README.md §2.6).
+	// The empty string means the root (migration only). When omitted (nil),
+	// meshd keeps serving at the root with a startup warning.
+	SubPaths []string `json:"sub_paths,omitempty"`
+	// SiteDir is an optional absolute path to a directory of static files
+	// served for requests outside API and subscription paths (ADR-0043 §2.3).
+	// When empty, site requests receive a plain 404.
+	SiteDir string `json:"site_dir,omitempty"`
 	// ProbeSink is the network's probe-sink convention issued to clients in
 	// ClientView.ProbeSink (spec/bundle §4.2.1): port, optional loopback
 	// address and paths; listen_addr only supplies the port. Nil falls back
@@ -146,6 +161,23 @@ type AuthorityPeer struct {
 	NodeID  string `json:"node_id,omitempty"`
 	URL     string `json:"url"`
 	SignKey string `json:"sign_key,omitempty"`
+}
+
+// String redacts any secret base path in URL.
+func (p AuthorityPeer) String() string {
+	return fmt.Sprintf("AuthorityPeer{node_id:%s url:%s sign_key:%s}", p.NodeID, RedactURL(p.URL), p.SignKey)
+}
+
+// GoString redacts any secret base path in URL.
+func (p AuthorityPeer) GoString() string { return p.String() }
+
+// LogValue redacts any secret base path in URL for slog.
+func (p AuthorityPeer) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("node_id", p.NodeID),
+		slog.String("url", RedactURL(p.URL)),
+		slog.String("sign_key", p.SignKey),
+	)
 }
 
 // NodeConfig configures the node role.
@@ -489,6 +521,23 @@ func (a *AuthorityConfig) validate() error {
 			return err
 		}
 	}
+	if err := validateBasePathList("api_paths", a.APIPaths); err != nil {
+		return err
+	}
+	if err := validateBasePathList("sub_paths", a.SubPaths); err != nil {
+		return err
+	}
+	if err := validateDisjointBasePaths(a.APIPaths, a.SubPaths); err != nil {
+		return err
+	}
+	if a.SiteDir != "" {
+		if strings.TrimSpace(a.SiteDir) == "" {
+			return errors.New("config: authority.site_dir cannot be whitespace")
+		}
+		if !filepath.IsAbs(a.SiteDir) {
+			return errors.New("config: authority.site_dir must be an absolute path")
+		}
+	}
 	for i, p := range a.Peers {
 		if err := p.validate(); err != nil {
 			return fmt.Errorf("config: authority.peers[%d]: %w", i, err)
@@ -671,7 +720,7 @@ func (p *AuthorityPeer) validate() error {
 	}
 	u, err := url.Parse(p.URL)
 	if err != nil || u.Scheme != "https" || u.Host == "" {
-		return fmt.Errorf("url %q must be a valid https:// URL", p.URL)
+		return fmt.Errorf("url %q must be a valid https:// URL", RedactURL(p.URL))
 	}
 	return nil
 }

@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"time"
 
 	"meshvpn.local/core/cbor"
@@ -93,7 +92,7 @@ func (s *Server) SyncOnce(ctx context.Context) []sync.Result {
 		s.syncMu.Unlock()
 
 		if res.Err != nil {
-			s.log.Warn("authority peer sync failed", "peer", peer.URL, "err", res.Err)
+			s.log.Warn("authority peer sync failed", "peer", config.RedactURL(peer.URL), "err", config.SanitizeError(res.Err))
 		}
 		results = append(results, res)
 	}
@@ -244,16 +243,19 @@ func (t *httpPeerTransport) SyncOps(_ env.NodeID, req *sync.SyncOpsRequest, cb f
 func (t *httpPeerTransport) postCBOR(path string, payload []byte, maxResp int, timeout time.Duration) (int, []byte, error) {
 	ctx, cancel := context.WithTimeout(t.ctx, timeout)
 	defer cancel()
-	url := strings.TrimRight(t.peer.URL, "/") + path
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	endpoint, err := config.JoinAuthorityURL(t.peer.URL, path)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, fmt.Errorf("authority: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return 0, nil, config.SanitizeError(err)
 	}
 	req.Header.Set("Content-Type", "application/cbor")
 	req.Header.Set("Accept", "application/cbor")
 	resp, err := t.client.Do(req)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, config.SanitizeError(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxResp)+1))

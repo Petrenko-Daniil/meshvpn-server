@@ -381,7 +381,7 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 		}
 		switch resp.Status {
 		case sync.BundleStale:
-			errs = append(errs, fmt.Errorf("node: authority %s reported stale", peer.URL))
+			errs = append(errs, fmt.Errorf("node: authority %s reported stale", config.RedactURL(peer.URL)))
 			continue
 		case sync.BundleNotModified:
 			err := d.recomputeIfDue(ctx)
@@ -389,13 +389,13 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 			return err
 		case sync.BundleOK:
 			if err := d.processBundle(ctx, resp); err != nil {
-				errs = append(errs, fmt.Errorf("node: bundle from %s: %w", peer.URL, err))
+				errs = append(errs, fmt.Errorf("node: bundle from %s: %w", config.RedactURL(peer.URL), err))
 				continue
 			}
 			d.recordSyncOutcome(nil)
 			return nil
 		default:
-			errs = append(errs, fmt.Errorf("node: unexpected GetBundle status %d from %s", resp.Status, peer.URL))
+			errs = append(errs, fmt.Errorf("node: unexpected GetBundle status %d from %s", resp.Status, config.RedactURL(peer.URL)))
 		}
 	}
 	joined := errors.Join(errs...)
@@ -658,17 +658,20 @@ func (d *Daemon) fetchBundle(ctx context.Context, peer config.AuthorityPeer, req
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, Timeout: 30 * time.Second}
 
-	endpoint := strings.TrimRight(peer.URL, "/") + sync.PathGetBundle
+	endpoint, err := config.JoinAuthorityURL(peer.URL, sync.PathGetBundle)
+	if err != nil {
+		return nil, fmt.Errorf("node: %w", err)
+	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
 	if err != nil {
-		return nil, err
+		return nil, config.SanitizeError(err)
 	}
 	httpReq.Header.Set("Content-Type", "application/cbor")
 	httpReq.Header.Set("Accept", "application/cbor")
 
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return nil, err
+		return nil, config.SanitizeError(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
