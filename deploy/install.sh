@@ -120,6 +120,14 @@ json_get_str() {
   printf '%s\n' "$json" | sed -n -E "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\"([^\"]*)\".*/\1/p" | head -n1
 }
 
+validate_tls_path() {
+  local flag="$1" val="$2"
+  local cntrl_re='[[:cntrl:]]'
+  if [[ "$val" == *\"* || "$val" == *\\* || "$val" =~ $cntrl_re ]]; then
+    die "invalid ${flag}: must not contain double quotes, backslashes, or control characters"
+  fi
+}
+
 is_hex64() {
   [[ "$1" =~ ^[0-9a-f]{64}$ ]]
 }
@@ -257,11 +265,13 @@ parse_args() {
         ;;
       --tls-cert-path)
         [[ $# -ge 2 ]] || die "--tls-cert-path requires a value"
+        validate_tls_path "--tls-cert-path" "$2"
         TLS_CERT_PATH="$2"
         shift 2
         ;;
       --tls-key-path)
         [[ $# -ge 2 ]] || die "--tls-key-path requires a value"
+        validate_tls_path "--tls-key-path" "$2"
         TLS_KEY_PATH="$2"
         shift 2
         ;;
@@ -991,10 +1001,10 @@ do_install() {
     fi
     local saved_port="" existing_listen="" existing_port=""
     saved_port="$(manifest_get "authority_port" | head -n1)"
-    if [[ ! "$saved_port" =~ ^[0-9]+$ ]] || (( 10#$saved_port < 1 || 10#$saved_port > 65535 )); then
-      saved_port=""
+    if [[ "$saved_port" =~ ^0*([1-9][0-9]{0,4})$ ]] && (( 10#${BASH_REMATCH[1]} <= 65535 )); then
+      saved_port="${BASH_REMATCH[1]}"
     else
-      saved_port="$((10#$saved_port))"
+      saved_port=""
     fi
     existing_listen="$(config_get_authority_str "listen_addr")"
     if [[ -n "$existing_listen" ]]; then

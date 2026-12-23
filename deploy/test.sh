@@ -967,6 +967,50 @@ JSON
     --no-start >/dev/null
   assert_eq "19443" "$(sed -n 's/^authority_port=//p' "${env3}/root/var/lib/meshd/.install-manifest")" "explicit flag updates authority_port"
   assert_eq "1" "$(grep -c '^authority_port=' "${env3}/root/var/lib/meshd/.install-manifest")" "single authority_port entry"
+
+  # 6. Absurdly long / overflowing authority_port in manifest is ignored and falls back normally.
+  local env4 port4 bad_port
+  for bad_port in "99999999999999999999999999999999999999999" "18446744073709551617"; do
+    env4="$(make_env "overflow_port_${#bad_port}")"
+    write_stubs "$env4"
+    mkdir -p "${env4}/root/var/lib/meshd"
+    printf 'authority_port=%s\n' "$bad_port" >"${env4}/root/var/lib/meshd/.install-manifest"
+    PATH="${env4}/bin:$PATH" MESHD_ROOT="${env4}/root" "$INSTALL_SH" \
+      --binary "${env4}/bin/meshd" \
+      --network-id "$NET_ID" \
+      --role authority \
+      --firewall none \
+      --no-start >/dev/null
+    port4="$(sed -n 's/^authority_port=//p' "${env4}/root/var/lib/meshd/.install-manifest" | head -n1)"
+    if [[ ! "$port4" =~ ^[0-9]+$ ]] || (( 10#$port4 < 10000 || 10#$port4 > 32767 )); then
+      printf 'FAIL: expected random high fallback port for bad authority_port=%q, got %q\n' "$bad_port" "$port4" >&2
+      return 1
+    fi
+    assert_contains "$(cat "${env4}/root/etc/meshd/config.json")" "\"listen_addr\": \"0.0.0.0:${port4}\"" "fallback listen_addr for bad port"
+  done
+
+  # 7. Overflowing manifest authority_port falls back to existing config.json port when present.
+  local env5
+  env5="$(make_env overflow_port_cfg)"
+  write_stubs "$env5"
+  mkdir -p "${env5}/root/etc/meshd" "${env5}/root/var/lib/meshd"
+  printf 'config_file=/etc/meshd/config.json\nauthority_port=99999999999999999999999999999999999999999\n' >"${env5}/root/var/lib/meshd/.install-manifest"
+  cat >"${env5}/root/etc/meshd/config.json" <<'JSON'
+{
+  "authority": {
+    "listen_addr": "127.0.0.1:18443"
+  }
+}
+JSON
+  PATH="${env5}/bin:$PATH" MESHD_ROOT="${env5}/root" "$INSTALL_SH" \
+    --binary "${env5}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority,node \
+    --entry \
+    --firewall none \
+    --no-start >/dev/null
+  assert_contains "$(cat "${env5}/root/etc/meshd/config.json")" '"listen_addr": "127.0.0.1:18443"' "overflow falls back to config.json port"
+  assert_eq "18443" "$(sed -n 's/^authority_port=//p' "${env5}/root/var/lib/meshd/.install-manifest")" "manifest repaired with config.json port"
 }
 
 test_public_sub_tls_flags() {
@@ -1105,6 +1149,32 @@ test_public_sub_tls_flags() {
   assert_contains "$cfg_txt" '"tls_cert_path": "/etc/ssl/new-fullchain.pem"' "override updates tls_cert_path"
   assert_contains "$cfg_txt" '"tls_key_path": "/etc/ssl/new-privkey.pem"' "override updates tls_key_path"
   assert_eq "1" "$(grep -c '^tls_cert_path=' "${env_dir}/root/var/lib/meshd/.install-manifest")" "single tls_cert_path manifest entry"
+
+  # 6. Reject double quotes, backslashes, and control characters in TLS paths at flag parsing.
+  local env_bad bad_path bad_flag
+  for bad_flag in "--tls-cert-path" "--tls-key-path"; do
+    for bad_path in '/etc/ssl/a"b.pem' '/etc/ssl/a\b.pem' $'/etc/ssl/a\nb.pem' $'/etc/ssl/a\tb.pem' $'/etc/ssl/a\x1bb.pem' $'/etc/ssl/a\x7fb.pem'; do
+      env_bad="$(make_env pubsub_badpath)"
+      write_stubs "$env_bad"
+      rc=0
+      err_out="$(PATH="${env_bad}/bin:$PATH" MESHD_ROOT="${env_bad}/root" "$INSTALL_SH" \
+        --binary "${env_bad}/bin/meshd" \
+        --network-id "$NET_ID" \
+        --role authority \
+        --public-sub-listen 192.0.2.20:8444 \
+        "$bad_flag" "$bad_path" \
+        --firewall none \
+        --no-start 2>&1)" || rc=$?
+      if [[ "$rc" -eq 0 ]]; then
+        printf 'FAIL: expected rejection for %s=%q\n' "$bad_flag" "$bad_path" >&2
+        return 1
+      fi
+      assert_contains "$err_out" "invalid ${bad_flag}" "error names ${bad_flag}"
+      assert_contains "$err_out" "double quotes, backslashes, or control characters" "error explains forbidden characters"
+      assert_file_missing "${env_bad}/root/usr/local/bin/meshd" "no binary installed on invalid ${bad_flag}"
+      assert_file_missing "${env_bad}/root/etc/meshd/config.json" "no config written on invalid ${bad_flag}"
+    done
+  done
 }
 
 run_test "dry_run" test_dry_run
