@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -679,15 +680,53 @@ func TestFirstSeqPersistenceAcrossRestarts(t *testing.T) {
 		t.Fatalf("GetBundle after config change = status %d seq %d, want fresh bundle > %d", b3.Status, b3.Seq, b1.Seq)
 	}
 
+	// Restart with changed Overlay (chains/endpoint): resets persisted firstSeq (issue #22).
+	entryID := bytes.Repeat([]byte{0x01}, 32)
+	exitID := bytes.Repeat([]byte{0x02}, 32)
+	ovA := &compile.Overlay{
+		Nodes: []compile.OverlayNode{
+			{ID: entryID, PublicKey: bytes.Repeat([]byte{0x11}, 32), ListenPort: 51820, Endpoint: netip.MustParseAddrPort("192.0.2.10:51820")},
+			{ID: exitID, PublicKey: bytes.Repeat([]byte{0x22}, 32), ListenPort: 51820},
+		},
+		Chains: []compile.Chain{{Entry: entryID, Exit: exitID}},
+	}
+	s3a := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB, Overlay: ovA})
+	b3a := get(s3a, b3)
+	if b3a.Status != sync.BundleOK || b3a.Seq <= b3.Seq {
+		t.Fatalf("GetBundle after overlay add = status %d seq %d, want fresh bundle > %d", b3a.Status, b3a.Seq, b3.Seq)
+	}
+	s3aRestart := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB, Overlay: ovA})
+	if got := get(s3aRestart, b3a); got.Status != sync.BundleNotModified {
+		t.Fatalf("GetBundle after restart with same overlay = %d, want BundleNotModified", got.Status)
+	}
+	ovB := &compile.Overlay{
+		Nodes: []compile.OverlayNode{
+			{ID: entryID, PublicKey: bytes.Repeat([]byte{0x11}, 32), ListenPort: 51820, Endpoint: netip.MustParseAddrPort("192.0.2.11:51820")},
+			{ID: exitID, PublicKey: bytes.Repeat([]byte{0x22}, 32), ListenPort: 51820},
+		},
+		Chains: []compile.Chain{{Entry: entryID, Exit: exitID}},
+	}
+	s3b := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB, Overlay: ovB})
+	b3b := get(s3b, b3a)
+	if b3b.Status != sync.BundleOK || b3b.Seq <= b3a.Seq {
+		t.Fatalf("GetBundle after overlay edit = status %d seq %d, want fresh bundle > %d", b3b.Status, b3b.Seq, b3a.Seq)
+	}
+	ovC := &compile.Overlay{Nodes: ovB.Nodes}
+	s3c := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB, Overlay: ovC})
+	b3c := get(s3c, b3b)
+	if b3c.Status != sync.BundleOK || b3c.Seq <= b3b.Seq {
+		t.Fatalf("GetBundle after overlay chain removal = status %d seq %d, want fresh bundle > %d", b3c.Status, b3c.Seq, b3b.Seq)
+	}
+
 	// InvalidateBundles persists the cleared threshold across restarts.
-	s3.InvalidateBundles()
-	s4 := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB})
-	b4 := get(s4, b3)
-	if b4.Status != sync.BundleOK || b4.Seq <= b3.Seq {
-		t.Fatalf("GetBundle after InvalidateBundles + restart = status %d seq %d, want fresh bundle > %d", b4.Status, b4.Seq, b3.Seq)
+	s3c.InvalidateBundles()
+	s4 := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB, Overlay: ovC})
+	b4 := get(s4, b3c)
+	if b4.Status != sync.BundleOK || b4.Seq <= b3c.Seq {
+		t.Fatalf("GetBundle after InvalidateBundles + restart = status %d seq %d, want fresh bundle > %d", b4.Status, b4.Seq, b3c.Seq)
 	}
 	// Fresh bundle issued by s4 survives another restart.
-	s5 := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB})
+	s5 := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB, Overlay: ovC})
 	if got := get(s5, b4); got.Status != sync.BundleNotModified {
 		t.Fatalf("GetBundle after restart with b4 = %d, want BundleNotModified", got.Status)
 	}
@@ -696,7 +735,7 @@ func TestFirstSeqPersistenceAcrossRestarts(t *testing.T) {
 	if err := os.WriteFile(metaPath, []byte("{corrupt"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s6 := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB})
+	s6 := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB, Overlay: ovC})
 	if got := get(s6, b4); got.Status != sync.BundleOK {
 		t.Fatalf("GetBundle after corrupt file = %d, want BundleOK", got.Status)
 	}
@@ -705,7 +744,7 @@ func TestFirstSeqPersistenceAcrossRestarts(t *testing.T) {
 	badNet, err := json.Marshal(persistedFirstSeq{
 		Version:      firstSeqFileVersion,
 		NetworkID:    hex.EncodeToString(bytes.Repeat([]byte{0xee}, 32)),
-		ConfigDigest: compileConfigDigest(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB}),
+		ConfigDigest: compileConfigDigest(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB, Overlay: ovC}),
 		FirstSeq:     map[string]uint64{fmt.Sprintf("%d:%x", aud.Kind, aud.ID): 1},
 	})
 	if err != nil {
@@ -714,7 +753,7 @@ func TestFirstSeqPersistenceAcrossRestarts(t *testing.T) {
 	if err := os.WriteFile(metaPath, badNet, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s7 := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB})
+	s7 := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB, Overlay: ovC})
 	if got := get(s7, b4); got.Status != sync.BundleOK {
 		t.Fatalf("GetBundle after mismatched network_id = %d, want BundleOK", got.Status)
 	}
