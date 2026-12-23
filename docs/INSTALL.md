@@ -261,6 +261,20 @@ sudo ./install.sh \
 
 `--tls-cert-path` and `--tls-key-path` are reloaded automatically when the files change (see [KEY_ROTATION.md](KEY_ROTATION.md) §1). On a loopback `--public-sub-listen` (e.g. `127.0.0.1:8444`), they may be omitted.
 
+### Moving or replacing an authority
+
+Today a device learns authority addresses only from its invite (`state.json`), and `meshd` nodes and peer authorities use static lists in `/etc/meshd/config.json` (`node.authorities`, `authority.peers`). Bundles do not update authority addresses yet.
+
+1. **Put at least two addresses in invites.** When you run more than one authority, add every active authority on your admin laptop with `meshctl authority add --url <https://...> --sign-key <hex> [--node-id <hex>]` before running `meshctl device invite`. `meshctl` fills each invite from its configured authority list, and clients try those addresses in order during `enroll` and `bundle update`.
+2. **Stand up the new authority before retiring the old one.** Deploy the new authority as in Option B (same `authority-secrets.json` and `network_id`), admit its `issuer_key`, register its `node add --role authority` record, configure peer sync, add it to `meshctl`, run `meshctl sync push`, and check `meshctl status`. Update `node.authorities` and `authority.peers` on remaining `meshd` hosts (re-run `install.sh` with the updated `--node-authority` / `--authority-peer` flags) and restart `meshd` (there is no hot reload of `config.json`).
+3. **Re-enroll devices with a new invite (without `--force`).** After removing the retired address from `meshctl` (`meshctl authority remove --url <old-url>`), issue a fresh invite with `meshctl device invite --device <device_id>` and run `meshvpn enroll <invite>` on the device **without `--force`**. For the same network and device, `enroll` replaces the stored `authorities` list (and `bundle_token`) while keeping the stored bundle metadata for rollback protection; if the new authority returns an older or invalid bundle, `enroll` fails and leaves the previous `state.json` and `bundle.cbor` untouched. Do not pass `--force` for a move, because `--force` drops the stored bundle metadata and skips anti-rollback. `meshvpn enroll` contacts the invite's authorities directly (it does not use the tunnel fallback of `bundle update`).
+4. **Retire the old authority** once nodes, peers, and active devices have moved.
+
+**Devices that were offline during the move:**
+
+- If **at least one** address already in the device's `state.json` is still reachable (directly, or through a running `up`/`run` tunnel fallback for `meshvpn bundle update`), the device keeps updating. An authority behind the device's chain head (or at the same head with fewer ops) answers `stale` and the client tries the next address; when an authority issues a fresh bundle, it sets `seq = max(last_seq, known_seq) + 1`.
+- If **none** of the addresses in `state.json` are reachable anymore, `meshvpn bundle update` fails. The already-installed `bundle.cbor` keeps working offline (even past `not_after`, which is only reported as soft expiry for installed bundles), so the device keeps its last endpoints and keys, but receives no updates or revocations until you send it a new invite and re-run `meshvpn enroll <invite>` (without `--force`) against a directly reachable authority.
+
 ---
 
 ## 6. Uninstall
