@@ -99,12 +99,16 @@ const testHy2Auth = "hy2-test-auth-1"
 
 func startHy2MasqueradeAdapter(t *testing.T, opts Options) (*Adapter, uint16) {
 	t.Helper()
+	return startHy2MasqueradeAdapterWithSink(t, opts, startProbeSink(t))
+}
+
+func startHy2MasqueradeAdapterWithSink(t *testing.T, opts Options, sink netip.AddrPort) (*Adapter, uint16) {
+	t.Helper()
 	ks := testKeySet(t)
 	srv, err := meshbox.NewServer(meshbox.ServerConfig{LogLevel: "error"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	sink := startProbeSink(t)
 	opts.LogLevel = "error"
 	opts.ProbeSinkTarget = sink
 	eng, err := NewAdapterWithOptions(srv, ks, opts)
@@ -322,10 +326,23 @@ func TestHy2MasqueradeStaticDir(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	eng, hyPort := startHy2MasqueradeAdapter(t, Options{
+	// The probe sink serves the tunnel request. Its handler snapshots the
+	// sessions while the request is in flight, when the session must exist:
+	// a plain proxied GET is closed upstream right after the response.
+	inFlight := make(chan []node.SessionInfo, 1)
+	var eng *Adapter
+	sink := startProbeSinkHook(t, func() {
+		sessions, err := eng.Sessions(context.Background())
+		if err != nil {
+			t.Errorf("Sessions during tunnel request: %v", err)
+		}
+		inFlight <- sessions
+	})
+	var hyPort uint16
+	eng, hyPort = startHy2MasqueradeAdapterWithSink(t, Options{
 		Hy2MasqueradeEnabled: true,
 		Hy2MasqueradeDir:     dir,
-	})
+	}, sink)
 	c := newLoopbackH3Client(t)
 
 	status, ct, body := doH3Probe(t, c, http.MethodGet, hyPort, "/", nil)
@@ -347,7 +364,7 @@ func TestHy2MasqueradeStaticDir(t *testing.T) {
 	}
 
 	// Valid Hysteria2 client must still tunnel traffic and respect user removal.
-	verifyHy2ClientTunnel(t, eng, hyPort, testHy2Auth)
+	verifyHy2ClientTunnel(t, hyPort, testHy2Auth, inFlight)
 
 	if err := eng.Apply(context.Background(), node.DesiredNode{
 		NodeID:     strings.Repeat("1", 64),
@@ -400,7 +417,10 @@ func TestHy2MasqueradeValidationErrors(t *testing.T) {
 	}
 }
 
-func verifyHy2ClientTunnel(t *testing.T, eng *Adapter, hyPort uint16, password string) {
+// verifyHy2ClientTunnel sends one proxied request through the Hysteria2
+// inbound. inFlight must carry the sessions snapshot taken by the probe sink
+// while the request was in flight.
+func verifyHy2ClientTunnel(t *testing.T, hyPort uint16, password string, inFlight <-chan []node.SessionInfo) {
 	t.Helper()
 	socksPort := startChainClientBox(t, hyPort, password)
 	proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", socksPort))
@@ -416,11 +436,8 @@ func verifyHy2ClientTunnel(t *testing.T, eng *Adapter, hyPort uint16, password s
 	if err != nil || status != http.StatusNoContent {
 		t.Fatalf("hy2 client tunnel: status=%d body=%q err=%v", status, body, err)
 	}
-	sessions, err := eng.Sessions(context.Background())
-	if err != nil {
-		t.Fatalf("Sessions after tunnel request: %v", err)
-	}
-	if len(sessions) == 0 {
+	// The probe sink sent the snapshot before it wrote the response.
+	if sessions := <-inFlight; len(sessions) == 0 {
 		t.Fatalf("expected active session after tunnel request, got %+v", sessions)
 	}
 }

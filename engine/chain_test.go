@@ -79,8 +79,18 @@ const chainSinkPort = 8080
 
 func startProbeSink(t *testing.T) netip.AddrPort {
 	t.Helper()
+	return startProbeSinkHook(t, nil)
+}
+
+// startProbeSinkHook is startProbeSink with onGenerate, which (if set) runs
+// inside the /generate_204 handler, while the proxied request is in flight.
+func startProbeSinkHook(t *testing.T, onGenerate func()) netip.AddrPort {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/generate_204" {
+			if onGenerate != nil {
+				onGenerate()
+			}
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
