@@ -748,7 +748,7 @@ func (s *Server) handleGetBundleChallenge(w http.ResponseWriter, r *http.Request
 	// Pre-auth per-source-IP guard (§6.2) runs before token HMAC scanning or
 	// challenge allocation so unauthenticated floods cannot exhaust CPU or memory.
 	if s.cfg.RateLimiter != nil {
-		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetBundleChallengePreAuth, sync.CallerAnonymous, "ip:"+remoteHost(r.RemoteAddr)); !ok {
+		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetBundleChallengePreAuth, sync.CallerAnonymous, "ip:"+rateLimitIP(remoteHost(r.RemoteAddr))); !ok {
 			w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
 			writeCBORError(w, &sync.Error{Code: sync.CodeRateLimited, HTTPStatus: sync.HTTPStatusTooManyRequests, RetryAfter: retry})
 			return
@@ -834,7 +834,7 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 	// Pre-auth per-source-IP guard runs before authenticating client certs or
 	// bearer tokens so unknown-cert floods cannot trigger repeated state scans.
 	if s.cfg.RateLimiter != nil {
-		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetBundleChallengePreAuth, sync.CallerAnonymous, "bundle-ip:"+remoteHost(r.RemoteAddr)); !ok {
+		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetBundleChallengePreAuth, sync.CallerAnonymous, "bundle-ip:"+rateLimitIP(remoteHost(r.RemoteAddr))); !ok {
 			w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
 			writeCBORError(w, &sync.Error{Code: sync.CodeRateLimited, HTTPStatus: sync.HTTPStatusTooManyRequests, RetryAfter: retry})
 			return
@@ -1186,7 +1186,7 @@ func checkAudienceStatus(st *oplog.State, aud sync.Audience) error {
 // address is limited strictly; it returns 429 once that budget is exhausted.
 func (s *Server) rejectSubscription(w http.ResponseWriter, r *http.Request, code int, msg string) {
 	if s.cfg.RateLimiter != nil {
-		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetSubscription, sync.CallerAnonymous, "ip:"+remoteHost(r.RemoteAddr)); !ok {
+		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetSubscription, sync.CallerAnonymous, "ip:"+rateLimitIP(remoteHost(r.RemoteAddr))); !ok {
 			w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
 			http.Error(w, "rate limited", http.StatusTooManyRequests)
 			return
@@ -1683,6 +1683,20 @@ func remoteHost(remoteAddr string) string {
 		return remoteAddr
 	}
 	return host
+}
+
+// rateLimitIP groups IPv6 clients by /64 while keeping IPv4 (including
+// IPv4-mapped IPv6 addresses) at individual-address granularity.
+func rateLimitIP(host string) string {
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+	ip = ip.Unmap()
+	if ip.Is6() {
+		return netip.PrefixFrom(ip, 64).Masked().String()
+	}
+	return ip.String()
 }
 
 func writeCBORRaw(w http.ResponseWriter, status int, body []byte) {
