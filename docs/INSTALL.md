@@ -284,7 +284,7 @@ sudo ./install.sh \
 
 ### Moving or replacing an authority
 
-Today a device learns authority addresses only from its invite (`state.json`), and `meshd` nodes and peer authorities use static lists in `/etc/meshd/config.json` (`node.authorities`, `authority.peers`). Bundles do not update authority addresses yet.
+A device also learns the current authority list from its signed bundle (ADR-0042, `AuthorityList`), published with `meshctl authority publish`: once an admin publishes a new list, enrolled devices pick it up automatically through ordinary bundle updates, no re-enrollment needed. `meshd` nodes and peer authorities still use static lists in `/etc/meshd/config.json` (`node.authorities`, `authority.peers`), which this bundle-delivered list does not replace.
 
 1. **Put at least two addresses in invites.** When you run more than one authority, add every active authority on your admin laptop with `meshctl authority add --url <https://...> --sign-key <hex> [--node-id <hex>]` before running `meshctl device invite`. `meshctl` fills each invite from its configured authority list, and clients try those addresses in order during `enroll` and `bundle update`.
 2. **Stand up the new authority before retiring the old one.** Deploy the new authority as in Option B (same `authority-secrets.json` and `network_id`), admit its `issuer_key`, register its `node add --role authority` record, configure peer sync, add it to `meshctl`, run `meshctl sync push`, and check `meshctl status`. Update `node.authorities` and `authority.peers` on remaining `meshd` hosts (re-run `install.sh` with the updated `--node-authority` / `--authority-peer` flags) and restart `meshd` (there is no hot reload of `config.json`).
@@ -295,6 +295,7 @@ Today a device learns authority addresses only from its invite (`state.json`), a
 
 - If **at least one** address already in the device's `state.json` is still reachable (directly, or through a running `up`/`run` tunnel fallback for `meshvpn bundle update`), the device keeps updating. An authority behind the device's chain head (or at the same head with fewer ops) answers `stale` and the client tries the next address; when an authority issues a fresh bundle, it sets `seq = max(last_seq, known_seq) + 1`.
 - If **none** of the addresses in `state.json` are reachable anymore, `meshvpn bundle update` fails. The already-installed `bundle.cbor` keeps working offline (even past `not_after`, which is only reported as soft expiry for installed bundles), so the device keeps its last endpoints and keys, but receives no updates or revocations until you send it a new invite and re-run `meshvpn enroll <invite>` (without `--force`) against a directly reachable authority.
+- **A device offline while *every* authority it knows was replaced** (the bundle-delivered `AuthorityList` moved on, but the device never received an updated bundle before all its old addresses went away) needs a new invite or an imported bundle (ADR-0042 §4) — the same recovery as the "none reachable" case above. To avoid this during a migration, keep at least one old authority address reachable until active devices have confirmed the new list (seen a fresh bundle from an entry in it), not just until you retire the old authority's process.
 
 ---
 
