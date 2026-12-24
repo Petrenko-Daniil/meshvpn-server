@@ -132,7 +132,7 @@ func TestAuthorityListBundleDeliveryByAudience(t *testing.T) {
 
 	// 2. Publish a valid AuthorityList op (plus a future-dated op not yet valid).
 	nowMs := clk.Now()
-	list1Raw, list1Hash := buildSignedAuthorityListOp(t, tn.netID, tn.head, tn.admin, 5, lastOpHash(t, tn), nowMs, []oplog.AuthorityEntry{
+	list1Raw, list1Hash := buildSignedAuthorityListOp(t, tn.netID, tn.head, tn.admin, 6, lastOpHash(t, tn), nowMs, []oplog.AuthorityEntry{
 		makeAuthorityListEntry(tn.auth1ID, tn.auth1Sign, "https://192.0.2.10:8443/secret-path-aaaaaaa1"),
 		makeAuthorityListEntry(tn.auth2ID, tn.auth2Sign, "https://192.0.2.20:8443/secret-path-bbbbbbb2"),
 	})
@@ -141,7 +141,7 @@ func TestAuthorityListBundleDeliveryByAudience(t *testing.T) {
 	}
 	// Future op beyond MaxFutureMs: must NOT win yet.
 	futureMs := nowMs + oplog.MaxFutureMs + 60_000
-	list2Raw, _ := buildSignedAuthorityListOp(t, tn.netID, tn.head, tn.admin, 6, list1Hash[:], futureMs, []oplog.AuthorityEntry{
+	list2Raw, _ := buildSignedAuthorityListOp(t, tn.netID, tn.head, tn.admin, 7, list1Hash[:], futureMs, []oplog.AuthorityEntry{
 		makeAuthorityListEntry(tn.auth2ID, tn.auth2Sign, "https://198.51.100.20:8443/secret-path-ccccccc3"),
 	})
 	if res, err := st.IngestOp(tn.netID, list2Raw); err != nil || res.RejectReason != "" {
@@ -288,7 +288,7 @@ func TestAuthorityListSkipsRevokedSigner(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	goodRaw, _ := buildSignedAuthorityListOp(t, tn.netID, tn.head, tn.admin, 5, lastOpHash(t, tn), nowMs, []oplog.AuthorityEntry{
+	goodRaw, _ := buildSignedAuthorityListOp(t, tn.netID, tn.head, tn.admin, 6, lastOpHash(t, tn), nowMs, []oplog.AuthorityEntry{
 		makeAuthorityListEntry(tn.auth1ID, tn.auth1Sign, "https://192.0.2.10:8443/good-authority-path-001"),
 	})
 	badRaw, _ := buildSignedAuthorityListOp(t, tn.netID, addBadHead, badAdmin, 1, nil, nowMs+1000, []oplog.AuthorityEntry{

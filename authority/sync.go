@@ -43,10 +43,14 @@ func (s *Server) peerSyncLoop(ctx context.Context) {
 		})
 		select {
 		case <-ctx.Done():
-			timer.Stop()
+			if timer != nil {
+				timer.Stop()
+			}
 			return
 		case <-s.syncCh:
-			timer.Stop()
+			if timer != nil {
+				timer.Stop()
+			}
 			s.SyncOnce(ctx)
 		case <-tickCh:
 			s.SyncOnce(ctx)

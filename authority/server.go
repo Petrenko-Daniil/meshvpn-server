@@ -1147,7 +1147,7 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 	// Look up the winning valid AuthorityList op (ADR-0042, spec §4.8). If a
 	// future-dated op crossed into now + MaxFutureMs without changing head or
 	// opsDig, invalidate firstSeq so callers receive the new list immediately.
-	authListRaw, _, _, _, authListTransition := s.authorityListCached(head, opsDig, opCount, nowMs)
+	authListRaw, _, _, _, authListTransition := s.authorityListCached(head, opsDig, opCount, nowMs, ost)
 	if authListTransition {
 		s.InvalidateBundles()
 	}

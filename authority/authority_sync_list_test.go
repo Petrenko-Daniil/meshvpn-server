@@ -44,7 +44,7 @@ func TestAuthoritySyncUsesPublishedAuthorityListAndRequiresNodeEntity(t *testing
 	}
 
 	// Publish AuthorityList naming auth1 (self, must be skipped) and auth2.
-	listRaw, _ := buildSignedAuthorityListOp(t, tn.netID, tn.head, tn.admin, 5, lastOpHash(t, tn), nowMs+1000, []oplog.AuthorityEntry{
+	listRaw, _ := buildSignedAuthorityListOp(t, tn.netID, tn.head, tn.admin, 6, lastOpHash(t, tn), nowMs+1000, []oplog.AuthorityEntry{
 		makeAuthorityListEntry(tn.auth1ID, tn.auth1Sign, "https://"+srv1.Addr()),
 		makeAuthorityListEntry(tn.auth2ID, tn.auth2Sign, url2),
 	})
@@ -111,7 +111,7 @@ func TestAuthoritySyncDeduplicatesStaticAndListedPeers(t *testing.T) {
 	}
 	srv := startTestAuthority(t, tn, tn.auth1ID, tn.auth1Sign, tn.issuer1, st, clk, []config.AuthorityPeer{staticPeer})
 
-	listRaw, _ := buildSignedAuthorityListOp(t, tn.netID, tn.head, tn.admin, 5, lastOpHash(t, tn), nowMs+500, []oplog.AuthorityEntry{
+	listRaw, _ := buildSignedAuthorityListOp(t, tn.netID, tn.head, tn.admin, 6, lastOpHash(t, tn), nowMs+500, []oplog.AuthorityEntry{
 		{
 			NodeID:  bytes.Clone(tn.auth2ID[:]),
 			SignKey: bytes.Clone(a2Pub[:]),
