@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"meshvpn.local/core/cbor"
@@ -20,6 +22,14 @@ import (
 	"meshvpn.local/server/config"
 	"meshvpn.local/server/keys"
 )
+
+const authorityConnectTimeout = 5 * time.Second
+
+type peerTarget struct {
+	peer          config.AuthorityPeer
+	webpki        bool
+	requireEntity bool // peers from AuthorityList authenticate via Node entity, not the list
+}
 
 func (s *Server) peerSyncLoop(ctx context.Context) {
 	for {
@@ -51,10 +61,64 @@ func (s *Server) nextSyncDelay() time.Duration {
 	return base + jitter
 }
 
+// effectivePeers returns the union of configured authority.peers and usable
+// peers from the winning valid AuthorityList op (excluding this authority).
+// Listed peers keep requireEntity=true so TLS authentication checks the Node
+// entity in the oplog, not just the list (ADR-0042 §2.5).
+func (s *Server) effectivePeers(nowMs int64) []peerTarget {
+	out := make([]peerTarget, 0, len(s.cfg.Peers))
+	seen := make(map[string]struct{}, len(s.cfg.Peers))
+	for _, p := range s.cfg.Peers {
+		key := strings.TrimRight(p.URL, "/")
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, peerTarget{peer: p})
+	}
+	head, hasHead := s.cfg.Store.ChainHead()
+	if !hasHead {
+		return out
+	}
+	opsDig, err := s.cfg.Store.OpsDigest()
+	if err != nil {
+		return out
+	}
+	_, entries, ch := s.authorityList(head, opsDig, s.cfg.Store.OpCount(), nowMs)
+	if len(entries) == 0 || ch == nil {
+		return out
+	}
+	for _, en := range oplog.UsableAuthorityEntries(ch, entries) {
+		if bytes.Equal(en.NodeID, s.cfg.AuthorityID[:]) {
+			continue
+		}
+		nidHex := hex.EncodeToString(en.NodeID)
+		skHex := hex.EncodeToString(en.SignKey)
+		for _, u := range en.URLs {
+			key := strings.TrimRight(u.URL, "/")
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, peerTarget{
+				peer: config.AuthorityPeer{
+					NodeID:  nidHex,
+					URL:     u.URL,
+					SignKey: skHex,
+				},
+				webpki:        u.WebPKI,
+				requireEntity: true,
+			})
+		}
+	}
+	return out
+}
+
 // SyncOnce runs one anti-entropy reconciliation round against every configured
-// peer authority and returns the results.
+// peer authority and usable peer from the published AuthorityList.
 func (s *Server) SyncOnce(ctx context.Context) []sync.Result {
-	if len(s.cfg.Peers) == 0 {
+	peers := s.effectivePeers(s.cfg.Clock.Now())
+	if len(peers) == 0 {
 		return nil
 	}
 	transport, err := s.newPeerTransport(ctx)
@@ -65,10 +129,11 @@ func (s *Server) SyncOnce(ctx context.Context) []sync.Result {
 	defer transport.Close()
 
 	var results []sync.Result
-	for _, peer := range s.cfg.Peers {
+	for _, target := range peers {
 		if ctx.Err() != nil {
 			break
 		}
+		peer := target.peer
 		pid := env.NodeID(peer.URL)
 		s.syncMu.Lock()
 		busy := s.inFlight[peer.URL]
@@ -80,7 +145,7 @@ func (s *Server) SyncOnce(ctx context.Context) []sync.Result {
 			continue
 		}
 
-		transport.setPeer(pid, peer)
+		transport.setTarget(pid, target)
 		var res sync.Result
 		ps := sync.NewPeerSession(s.cfg.NetworkID, pid, s.cfg.Store, transport).WithNegativeCache(s.cfg.NegCache)
 		ps.Start(func(r sync.Result) {
@@ -100,13 +165,16 @@ func (s *Server) SyncOnce(ctx context.Context) []sync.Result {
 }
 
 type httpPeerTransport struct {
-	ctx        context.Context
-	reqTimeout time.Duration
-	opsTimeout time.Duration
-	client     *http.Client
-	server     *Server
-	peer       config.AuthorityPeer
-	peerID     env.NodeID
+	ctx           context.Context
+	reqTimeout    time.Duration
+	opsTimeout    time.Duration
+	client        *http.Client
+	webpkiClient  *http.Client
+	server        *Server
+	peer          config.AuthorityPeer
+	webpki        bool
+	requireEntity bool
+	peerID        env.NodeID
 }
 
 func (s *Server) newPeerTransport(ctx context.Context) (*httpPeerTransport, error) {
@@ -121,7 +189,9 @@ func (s *Server) newPeerTransport(ctx context.Context) (*httpPeerTransport, erro
 		opsTimeout: s.cfg.SyncOpsTimeout,
 		server:     s,
 	}
+	dialer := &net.Dialer{Timeout: authorityConnectTimeout}
 	tr := &http.Transport{
+		DialContext: dialer.DialContext,
 		TLSClientConfig: &tls.Config{
 			MinVersion:         tls.VersionTLS13,
 			Certificates:       []tls.Certificate{cert},
@@ -131,17 +201,34 @@ func (s *Server) newPeerTransport(ctx context.Context) (*httpPeerTransport, erro
 			},
 		},
 	}
+	webpkiTr := &http.Transport{
+		DialContext: dialer.DialContext,
+		TLSClientConfig: &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{cert},
+		},
+	}
 	t.client = &http.Client{Transport: tr}
+	t.webpkiClient = &http.Client{Transport: webpkiTr}
 	return t, nil
 }
 
 func (t *httpPeerTransport) setPeer(id env.NodeID, peer config.AuthorityPeer) {
+	t.setTarget(id, peerTarget{peer: peer})
+}
+
+func (t *httpPeerTransport) setTarget(id env.NodeID, target peerTarget) {
 	t.peerID = id
-	t.peer = peer
+	t.peer = target.peer
+	t.webpki = target.webpki
+	t.requireEntity = target.requireEntity
 }
 
 func (t *httpPeerTransport) Close() {
 	t.client.CloseIdleConnections()
+	if t.webpkiClient != nil {
+		t.webpkiClient.CloseIdleConnections()
+	}
 }
 
 func (t *httpPeerTransport) verifyPeerServer(cs tls.ConnectionState) error {
@@ -157,7 +244,9 @@ func (t *httpPeerTransport) verifyPeerServer(cs tls.ConnectionState) error {
 		if err != nil || !bytes.Equal(want, edPub) {
 			return errors.New("authority: peer sign_key mismatch")
 		}
-		return nil
+		if !t.requireEntity {
+			return nil
+		}
 	}
 	if t.peer.NodeID != "" {
 		nid, err := creds.NodeID(edPub)
@@ -167,9 +256,18 @@ func (t *httpPeerTransport) verifyPeerServer(cs tls.ConnectionState) error {
 		if hex.EncodeToString(nid) != t.peer.NodeID {
 			return errors.New("authority: peer node_id mismatch")
 		}
-		return nil
+		if !t.requireEntity {
+			return nil
+		}
 	}
-	// Fall back to verifying against active authority Node.sign_key in oplog state.
+	// Verify against active authority Node.sign_key in oplog state.
+	return t.verifyPeerNodeEntity(edPub)
+}
+
+func (t *httpPeerTransport) verifyPeerNodeEntity(edPub ed25519.PublicKey) error {
+	if t.server == nil {
+		return errors.New("authority: no state to verify peer cert")
+	}
 	ost, err := t.server.oplogState()
 	if err != nil || ost == nil {
 		return errors.New("authority: no state to verify peer cert")
@@ -253,7 +351,11 @@ func (t *httpPeerTransport) postCBOR(path string, payload []byte, maxResp int, t
 	}
 	req.Header.Set("Content-Type", "application/cbor")
 	req.Header.Set("Accept", "application/cbor")
-	resp, err := t.client.Do(req)
+	client := t.client
+	if t.webpki && t.webpkiClient != nil {
+		client = t.webpkiClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, nil, config.SanitizeError(err)
 	}

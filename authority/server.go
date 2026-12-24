@@ -468,13 +468,14 @@ func (s *Server) Start(ctx context.Context) error {
 		}
 	}
 
-	if len(s.cfg.Peers) > 0 {
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
-			s.peerSyncLoop(runCtx)
-		}()
-	}
+	// Always run the peer sync loop so an authority with no static
+	// authority.peers starts syncing automatically once an AuthorityList op
+	// adds peers (ADR-0042 §2.5).
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.peerSyncLoop(runCtx)
+	}()
 	if s.cfg.LeaseInterval > 0 {
 		s.wg.Add(1)
 		go func() {
