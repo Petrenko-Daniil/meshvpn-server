@@ -309,7 +309,14 @@ func (s *Server) submitLease(head chain.Hash, kid chain.KeyID, a compile.LeaseAc
 	case sync.SubmitStored:
 		return errors.New("authority: lease op stored but not valid: " + res.Reason)
 	}
-	s.log.Debug("awg lease op", "kind", a.Kind.String(), "lease", hex.EncodeToString(a.ID), "ipv4", a.IPv4, "seq", seq)
+	// Deliberately omit a.IPv4: the assigned overlay address is already
+	// recorded where it's operationally needed (the signed AwgLease op
+	// itself, in the oplog as account/entitlement state). Logging it here
+	// too would create a second, log-stream copy tying a specific address
+	// to a specific moment with no added operational value — the kind of
+	// person-linkable connection metadata an entry node should not retain
+	// beyond what routing/leasing actually requires (see docs/CONTROL_PLANE.md §12).
+	s.log.Debug("awg lease op", "kind", a.Kind.String(), "lease", hex.EncodeToString(a.ID), "seq", seq)
 	if res.TriggerSync {
 		s.NotifySync()
 	}
