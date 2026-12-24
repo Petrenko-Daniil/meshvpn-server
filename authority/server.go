@@ -1290,15 +1290,14 @@ func checkAudienceStatus(st *oplog.State, aud sync.Audience) error {
 }
 
 // rejectSubscription answers a subscription request that did not present a
-// valid token. It charges the per-IP budget first, so token guessing from one
-// address is limited strictly; it returns 429 once that budget is exhausted.
+// valid token. It charges the per-IP and per-subnet budgets first, so token
+// guessing from one address or subnet is limited strictly; it returns 429 once
+// either budget is exhausted.
 func (s *Server) rejectSubscription(w http.ResponseWriter, r *http.Request, code int, msg string) {
-	if s.cfg.RateLimiter != nil {
-		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetSubscription, sync.CallerAnonymous, "ip:"+rateLimitIP(remoteHost(r.RemoteAddr))); !ok {
-			w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
-			http.Error(w, "rate limited", http.StatusTooManyRequests)
-			return
-		}
+	if ok, retry := s.allowFailedAuth(sync.EndpointGetSubscription, "ip", "subnet", remoteHost(r.RemoteAddr)); !ok {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
+		http.Error(w, "rate limited", http.StatusTooManyRequests)
+		return
 	}
 	http.Error(w, msg, code)
 }
@@ -1573,7 +1572,7 @@ func (s *Server) authenticateRequestWithDevice(r *http.Request, allowBearer bool
 				}
 			}
 		}
-		return sync.Caller{Role: sync.CallerAnonymous, ID: "ip:" + remoteHost(r.RemoteAddr)}, nil, sync.ErrUnauthorized
+		return sync.Caller{Role: sync.CallerAnonymous, ID: "ip:" + rateLimitIP(remoteHost(r.RemoteAddr))}, nil, sync.ErrUnauthorized
 	}
 
 	if allowBearer {
@@ -1590,7 +1589,7 @@ func (s *Server) authenticateRequestWithDevice(r *http.Request, allowBearer bool
 		}
 	}
 
-	return sync.Caller{Role: sync.CallerAnonymous, ID: "ip:" + remoteHost(r.RemoteAddr)}, nil, nil
+	return sync.Caller{Role: sync.CallerAnonymous, ID: "ip:" + rateLimitIP(remoteHost(r.RemoteAddr))}, nil, nil
 }
 
 func (s *Server) oplogState() (*oplog.State, error) {
@@ -1791,20 +1790,6 @@ func remoteHost(remoteAddr string) string {
 		return remoteAddr
 	}
 	return host
-}
-
-// rateLimitIP groups IPv6 clients by /64 while keeping IPv4 (including
-// IPv4-mapped IPv6 addresses) at individual-address granularity.
-func rateLimitIP(host string) string {
-	ip, err := netip.ParseAddr(host)
-	if err != nil {
-		return host
-	}
-	ip = ip.Unmap()
-	if ip.Is6() {
-		return netip.PrefixFrom(ip, 64).Masked().String()
-	}
-	return ip.String()
 }
 
 func writeCBORRaw(w http.ResponseWriter, status int, body []byte) {
