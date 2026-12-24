@@ -308,7 +308,10 @@ func candidatesFromList(list *oplog.AuthorityList, ch *chain.Chain, seen map[str
 		nidHex := hex.EncodeToString(en.NodeID)
 		skHex := hex.EncodeToString(en.SignKey)
 		for _, u := range en.URLs {
-			key := trimAuthURL(u.URL)
+			// A configured peer and a bundle-delivered peer can advertise the
+			// same endpoint with different pins. Keep both candidates so a bad
+			// configured pin cannot shadow the signed pin from the AuthorityList.
+			key := authorityCandidateKey(config.AuthorityPeer{URL: u.URL, NodeID: nidHex, SignKey: skHex})
 			if _, dup := seen[key]; dup {
 				continue
 			}
@@ -326,6 +329,10 @@ func candidatesFromList(list *oplog.AuthorityList, ch *chain.Chain, seen map[str
 	return out
 }
 
+func authorityCandidateKey(peer config.AuthorityPeer) string {
+	return trimAuthURL(peer.URL) + "\x00" + peer.NodeID + "\x00" + peer.SignKey
+}
+
 func (d *Daemon) orderedAuthorities(nowMs int64) []authorityCandidate {
 	d.mu.Lock()
 	active := d.authList.activeList
@@ -341,7 +348,7 @@ func (d *Daemon) orderedAuthorities(nowMs int64) []authorityCandidate {
 	seen := make(map[string]struct{}, len(d.cfg.Authorities))
 	primary := make([]authorityCandidate, 0, len(d.cfg.Authorities))
 	for _, p := range d.cfg.Authorities {
-		key := trimAuthURL(p.URL)
+		key := authorityCandidateKey(p)
 		if _, dup := seen[key]; dup {
 			continue
 		}
