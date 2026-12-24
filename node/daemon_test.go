@@ -1017,7 +1017,7 @@ func newNodePersistenceFixture(t *testing.T, seedBase byte) *nodePersistenceFixt
 	addIssRaw, _ := addIss.Encode()
 	h1, _ := addIss.Hash()
 
-	addAdm := &chain.AUM{Version: 1, Kind: chain.KindAddKey, Prev: h1[:], Key: mkDef(admin, chain.RoleAdmin, 10, "nodes:write", "users:write"), Created: 1002}
+	addAdm := &chain.AUM{Version: 1, Kind: chain.KindAddKey, Prev: h1[:], Key: mkDef(admin, chain.RoleAdmin, 10, "network:write", "nodes:write", "users:write"), Created: 1002}
 	_ = addAdm.Sign(root)
 	addAdmRaw, _ := addAdm.Encode()
 	head, _ := addAdm.Hash()
