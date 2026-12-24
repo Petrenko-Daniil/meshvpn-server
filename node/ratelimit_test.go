@@ -185,6 +185,10 @@ func TestDaemonFetchBundleRateLimitedRetryAfterAndBackoff(t *testing.T) {
 	}
 
 	// Successful sync resets backoff to normal poll interval.
+	// Spec §4.8 rejects BundleNotModified without a local bundle, so seed one.
+	d.mu.Lock()
+	d.local = &bundle.Local{Seq: 1}
+	d.mu.Unlock()
 	mode.Store(2)
 	if err := d.SyncOnce(context.Background()); err != nil {
 		t.Fatalf("recovery SyncOnce: %v", err)

@@ -152,6 +152,8 @@ func (d *Daemon) restoreState(ctx context.Context) error {
 	d.applyMu.Lock()
 	defer d.applyMu.Unlock()
 
+	d.restoreAuthorityList()
+
 	d.mu.Lock()
 	closed := d.closed
 	boxKey := d.cfg.BoxKey
@@ -295,6 +297,7 @@ func (d *Daemon) restoreState(ctx context.Context) error {
 		d.lastSavedSeq = local.Seq
 	}
 	d.stateMu.Unlock()
+	d.applyBundleAuthorityList(ver, "", nowMs)
 	return nil
 }
 
