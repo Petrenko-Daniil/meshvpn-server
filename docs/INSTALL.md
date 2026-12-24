@@ -137,7 +137,35 @@ This runs:
 7. `meshctl authority secrets export --out ./authority-secrets.json` (derives `cred_secret`, `pseudo_secret`, and `sub_secret` into a `0600` JSON file without printing secrets)
 8. `meshctl device invite` and `meshctl bundle export` (when `--device-box-key` is supplied; manual devices use `meshctl sub export`)
 
-The device invite is printed as a `meshvpn-invite:` URI and written to `./first-device.invite.json` (mode `0600`, `--invite-out`). On the client device, whose `meshvpn keygen` public key you passed as `--device-box-key`, run `meshvpn enroll '<invite>'` once the authority is running and the initial state is pushed (section 4). The invite carries the device's `bundle_token`, a bearer secret: hand it only to the device owner. It pins the authority by `--authority-url`; when that URL is an SSH tunnel (`https://127.0.0.1:8443`), pass the address the client reaches with `--client-authority-url https://192.0.2.10:8443`. For later devices: `meshctl device invite --device <device_id> [--out FILE]`.
+The device invite is printed as a `meshvpn-invite:` URI and written to `./first-device.invite.json` (mode `0600`, `--invite-out`). The invite carries the device's `bundle_token`, a bearer secret: hand it only to the device owner. For later devices: `meshctl device invite --device <device_id> [--out FILE]`.
+
+**On the single combined `authority,node` VPS of section 2, `meshvpn enroll '<invite>'` only works on the admin's own laptop (through the SSH tunnel of section 4).** Per ADR-0031 §2.5 the authority's control-plane listener is bound to loopback (`127.0.0.1:8443`) whenever it runs on a public-facing `entry` node, and `install.sh` refuses `--public-sub-listen` on an entry node (section 5's public subscription listener needs a separate, non-entry authority). So there is no `--client-authority-url` a second device could reach: the loopback address answers only on the VPS itself, and the public IP has nothing listening on that port. Do not tell a second device to `meshvpn enroll` against the public IP; it will time out.
+
+**Enroll a second device offline instead**, with no network path to the authority at all:
+
+1. On the second device, generate its own device key (never shared, never leaves the device) and send only the printed public key to the admin out-of-band (chat, QR code, a copied line — any channel; the key is public):
+   ```sh
+   meshvpn keygen --json
+   # {"box_public_key": "<64-hex>"}
+   ```
+2. On the admin laptop, register the device with that key, then export its invite and a signed bundle for it (all three commands run entirely against the admin's local `meshctl` state; none of them needs to reach the VPS over the network beyond the one `device add` call, which only needs *the admin's* access, not the second device's):
+   ```sh
+   ./bin/meshctl device add --user <user_id> --box-key <device_box_public_key> \
+     --kind linux --label phone --json
+   # {"device_id": "<hex>", ...}
+
+   ./bin/meshctl device invite --device <device_id> --out ./device2-invite.json
+   ./bin/meshctl bundle export --audience device --id <device_id> --out ./device2.bundle
+   ```
+3. Copy only `device2.bundle` to the second device (the invite JSON is not needed for this path; keep it only if you want the `network_id`/`device_id`/`bundle_token` it records). Any out-of-band transport works: the bundle is signed and the device's own key already encrypts its credentials inside it, so the transport does not need to be secret or trusted.
+4. On the second device, bring the tunnel up directly from the bundle file — this never calls the authority's HTTP API:
+   ```sh
+   meshvpn up --bundle ./device2.bundle \
+     --network-id <network_id> --device-id <device_id>
+   ```
+   `--network-id` and `--device-id` are only needed this first time, to pin what the bundle is allowed to enroll into; once `meshvpn up` has verified and installed it, later runs of `meshvpn up` (and the background bundle updater) use the stored state and need neither flag nor `--bundle` again. The background updater then tries to reach an authority for newer bundles on its own schedule and degrades gracefully (it logs and retries) when none of the device's known authority addresses are reachable — the already-installed bundle keeps the device connected either way; see "Devices that were offline during the move" below for the same behavior during an authority migration.
+
+This is the same `--bundle`/`--network-id`/`--device-id` path `meshvpn up` already documents in its own `-h` output; it needs no code change, only using it instead of `enroll` for devices that cannot reach the authority. Use plain `meshvpn enroll '<invite>'` only for a device that truly can reach an authority address directly (a second, non-loopback authority per section 5, or the admin's own SSH-tunneled session).
 
 *(Before running `bootstrap-admin.sh`, also add your transport profiles with `meshctl --offline profile add`, e.g. `--id reality --protocol vless --param security=reality --param sni=www.example.com`, so exported bundles/subscriptions include them. `profile add` accepts only the parameter keys of `spec/bundle/README.md` §4.2.2 for the protocol; values that belong to the node are set with `meshctl node add` instead: Reality short ids with `--reality-short-id`, and AmneziaWG obfuscation (`jc`, `jmin`, `jmax`, `s1`, `s2`, `h1`..`h4`) with `--awg-obfs key=value`, because `meshd` reads them from the node record only.)*
 
