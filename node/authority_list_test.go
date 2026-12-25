@@ -32,7 +32,7 @@ func (r *seqRand) Uint64() uint64 {
 func (r *seqRand) IntN(n int) int { return int(r.Uint64() % uint64(n)) } //nolint:gosec // n > 0
 func (r *seqRand) Read(p []byte) (int, error) {
 	for i := range p {
-		p[i] = byte(r.Uint64())
+		p[i] = byte(r.Uint64() & 0xff)
 	}
 	return len(p), nil
 }
