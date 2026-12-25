@@ -699,8 +699,32 @@ is_our_service_active() {
   if ! manifest_has "unit_path" "$UNIT_PATH_REL" && ! grep -Fq '# Managed by MeshVPN server/deploy/install.sh' "$UNIT_PATH"; then
     return 1
   fi
+  if [[ -z "$MESHD_ROOT" && ! -d /run/systemd/system ]]; then
+    return 1
+  fi
   command -v systemctl >/dev/null 2>&1 || return 1
   systemctl is-active --quiet "$(basename "$UNIT_PATH_REL")" 2>/dev/null
+}
+
+systemctl_install() {
+  local IFS=' '
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    run_cmd systemctl "$@"
+    return 0
+  fi
+  if [[ -z "$MESHD_ROOT" && -d /run/systemd/system ]]; then
+    systemctl "$@"
+    return 0
+  fi
+  if ! command -v systemctl >/dev/null 2>&1; then
+    warn "systemctl not found; skipping: systemctl $*"
+    return 0
+  fi
+  if [[ -z "$MESHD_ROOT" ]]; then
+    warn "systemd is not running; skipping: systemctl $*"
+    return 0
+  fi
+  systemctl "$@" >/dev/null 2>&1 || warn "systemctl $* failed (MESHD_ROOT=${MESHD_ROOT}); skipping"
 }
 
 extract_ss_host_port() {
@@ -1504,9 +1528,9 @@ do_install() {
   local unit_name
   unit_name="$(basename "$UNIT_PATH_REL")"
   if [[ "$unit_changed" -eq 1 ]]; then
-    run_cmd systemctl daemon-reload
+    systemctl_install daemon-reload
   fi
-  run_cmd systemctl enable "$unit_name"
+  systemctl_install enable "$unit_name"
 
   local net_ready=0 secrets_ready=1
   local nid_file_host="${MESHD_ROOT}${NETWORK_ID_FILE_REL}"
@@ -1523,13 +1547,13 @@ do_install() {
 
   if [[ "$net_ready" -eq 1 && "$secrets_ready" -eq 1 && "$NO_START" -eq 0 ]]; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
-      run_cmd systemctl start "$unit_name"
+      systemctl_install start "$unit_name"
     elif is_our_service_active; then
       if [[ "$bin_changed" -eq 1 || "$cfg_changed" -eq 1 || "$unit_changed" -eq 1 ]]; then
-        run_cmd systemctl restart "$unit_name"
+        systemctl_install restart "$unit_name"
       fi
     else
-      run_cmd systemctl start "$unit_name"
+      systemctl_install start "$unit_name"
     fi
   fi
 

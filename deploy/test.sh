@@ -1312,6 +1312,94 @@ JSON
   assert_not_contains "$(cat "${env_legacy}/root/etc/meshd/config.json")" '"api_paths"' "legacy reinstall keeps api_paths omitted"
 }
 
+test_systemctl_guarded_without_systemd() {
+  # 1. Failing systemctl (e.g. container/WSL where PID 1 is not systemd) warns
+  #    and still prints the public identity block.
+  local env_fail
+  env_fail="$(make_env systemctl_fail)"
+  write_stubs "$env_fail"
+  cat >"${env_fail}/bin/systemctl" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'systemctl %s\n' "\$*" >>"${env_fail}/logs/systemctl.log"
+echo "System has not been booted with systemd as init system (PID 1). Can't operate." >&2
+exit 1
+EOF
+  chmod +x "${env_fail}/bin/systemctl"
+
+  local out_file="${env_fail}/stdout.txt" err_file="${env_fail}/stderr.txt"
+  PATH="${env_fail}/bin:$PATH" MESHD_ROOT="${env_fail}/root" "$INSTALL_SH" \
+    --binary "${env_fail}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority \
+    --authority-listen 127.0.0.1:18501 \
+    --firewall none \
+    --no-start >"$out_file" 2>"$err_file"
+  local out err sys_log
+  out="$(cat "$out_file")"
+  err="$(cat "$err_file")"
+  sys_log="$(cat "${env_fail}/logs/systemctl.log")"
+  assert_contains "$out" "=== meshd public identity ===" "failing systemctl still prints identity header (--no-start)"
+  assert_contains "$out" "node_id=1111111111111111111111111111111111111111111111111111111111111111" "failing systemctl still prints node_id (--no-start)"
+  assert_contains "$out" "issuer_key=5555555555555555555555555555555555555555555555555555555555555555" "failing systemctl still prints issuer_key (--no-start)"
+  assert_contains "$err" "WARNING: systemctl daemon-reload failed" "warns on daemon-reload failure"
+  assert_contains "$err" "WARNING: systemctl enable meshd.service failed" "warns on enable failure"
+  assert_contains "$sys_log" "systemctl daemon-reload" "attempted daemon-reload"
+  assert_contains "$sys_log" "systemctl enable meshd.service" "attempted enable"
+  assert_not_contains "$sys_log" "systemctl start meshd.service" "--no-start skips start"
+  assert_file_exists "${env_fail}/root/etc/meshd/config.json" "config written despite failing systemctl"
+  assert_file_exists "${env_fail}/root/etc/systemd/system/meshd.service" "unit written despite failing systemctl"
+  assert_file_exists "${env_fail}/root/var/lib/meshd/.install-manifest" "manifest written despite failing systemctl"
+
+  # Same environment without --no-start: start failure is also guarded.
+  : >"${env_fail}/logs/systemctl.log"
+  PATH="${env_fail}/bin:$PATH" MESHD_ROOT="${env_fail}/root" "$INSTALL_SH" \
+    --binary "${env_fail}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority \
+    --authority-listen 127.0.0.1:18501 \
+    --firewall none >"$out_file" 2>"$err_file"
+  out="$(cat "$out_file")"
+  err="$(cat "$err_file")"
+  sys_log="$(cat "${env_fail}/logs/systemctl.log")"
+  assert_contains "$out" "=== meshd public identity ===" "failing systemctl still prints identity header (start)"
+  assert_contains "$err" "WARNING: systemctl start meshd.service failed" "warns on start failure"
+  assert_contains "$sys_log" "systemctl start meshd.service" "attempted start"
+
+  # 2. Missing systemctl on PATH skips daemon-reload/enable/start cleanly.
+  local env_miss nosys_bin tool tool_path
+  env_miss="$(make_env systemctl_missing)"
+  write_stubs "$env_miss"
+  rm -f "${env_miss}/bin/systemctl"
+  nosys_bin="${env_miss}/nosys-bin"
+  mkdir -p "$nosys_bin"
+  for tool in "${env_miss}/bin"/*; do
+    ln -s "$tool" "${nosys_bin}/$(basename "$tool")"
+  done
+  for tool in sh bash env dirname basename cat cp mv rm mkdir rmdir chmod cmp touch grep sed awk head od tr base64 id stat mktemp; do
+    if tool_path="$(command -v "$tool" 2>/dev/null)" && [[ -x "$tool_path" ]]; then
+      [[ -e "${nosys_bin}/${tool}" ]] || ln -s "$tool_path" "${nosys_bin}/${tool}"
+    fi
+  done
+  out_file="${env_miss}/stdout.txt"
+  err_file="${env_miss}/stderr.txt"
+  PATH="$nosys_bin" MESHD_ROOT="${env_miss}/root" "$INSTALL_SH" \
+    --binary "${env_miss}/bin/meshd" \
+    --network-id "$NET_ID" \
+    --role authority \
+    --authority-listen 127.0.0.1:18501 \
+    --firewall none >"$out_file" 2>"$err_file"
+  out="$(cat "$out_file")"
+  err="$(cat "$err_file")"
+  assert_contains "$out" "=== meshd public identity ===" "missing systemctl still prints identity header"
+  assert_contains "$out" "node_id=1111111111111111111111111111111111111111111111111111111111111111" "missing systemctl still prints node_id"
+  assert_contains "$err" "WARNING: systemctl not found; skipping: systemctl daemon-reload" "warns daemon-reload skipped"
+  assert_contains "$err" "WARNING: systemctl not found; skipping: systemctl enable meshd.service" "warns enable skipped"
+  assert_contains "$err" "WARNING: systemctl not found; skipping: systemctl start meshd.service" "warns start skipped"
+  assert_file_exists "${env_miss}/root/etc/meshd/config.json" "config written without systemctl"
+  assert_file_exists "${env_miss}/root/etc/systemd/system/meshd.service" "unit written without systemctl"
+}
+
 run_test "dry_run" test_dry_run
 run_test "install_idempotent_and_uninstall_nft" test_install_idempotent_and_uninstall_nft
 run_test "one_pass_pending_install" test_one_pass_pending_install
@@ -1325,6 +1413,7 @@ run_test "defects_regression" test_defects_regression
 run_test "authority_random_port_persistence" test_authority_random_port_persistence
 run_test "public_sub_tls_flags" test_public_sub_tls_flags
 run_test "secret_base_paths" test_secret_base_paths
+run_test "systemctl_guarded_without_systemd" test_systemctl_guarded_without_systemd
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]
