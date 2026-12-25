@@ -141,8 +141,9 @@ func (e *cachedBundleCompiler) runCompile(devID []byte) (*bundle.ClientView, *bu
 // compile returns the compiled ClientView and DeviceCreds for devID.
 // Different devIDs compile concurrently using separate BundleCompiler
 // instances from e.pool; concurrent calls for the same devID are coalesced
-// via single-flight. Returned structs are shallow copies so callers may set
-// top-level fields (AuthorityList, BundleToken) without racing.
+// via single-flight. Returned structs are deep copies so callers receive
+// independent views and credentials without sharing nested slices, maps or
+// pointers.
 func (e *cachedBundleCompiler) compile(devID []byte) (*bundle.ClientView, *bundle.DeviceCreds, error) {
 	devKey := string(devID)
 	e.flightMu.Lock()
@@ -152,9 +153,7 @@ func (e *cachedBundleCompiler) compile(devID []byte) (*bundle.ClientView, *bundl
 		if f.err != nil {
 			return nil, nil, f.err
 		}
-		vc := *f.view
-		dcc := *f.dc
-		return &vc, &dcc, nil
+		return cloneClientView(f.view), cloneDeviceCreds(f.dc), nil
 	}
 	if e.flights == nil {
 		e.flights = make(map[string]*compileFlight)
@@ -179,9 +178,208 @@ func (e *cachedBundleCompiler) compile(devID []byte) (*bundle.ClientView, *bundl
 	if err != nil {
 		return nil, nil, err
 	}
-	vc := *view
-	dcc := *dc
-	return &vc, &dcc, nil
+	return cloneClientView(view), cloneDeviceCreds(dc), nil
+}
+
+func cloneUnknown(u cbor.Unknown) cbor.Unknown {
+	if u == nil {
+		return nil
+	}
+	out := make(cbor.Unknown, len(u))
+	for k, v := range u {
+		out[k] = bytes.Clone(v)
+	}
+	return out
+}
+
+func cloneByteSlices(s [][]byte) [][]byte {
+	if s == nil {
+		return nil
+	}
+	out := make([][]byte, len(s))
+	for i, b := range s {
+		out[i] = bytes.Clone(b)
+	}
+	return out
+}
+
+func cloneScalar(s bundle.Scalar) bundle.Scalar {
+	if b, ok := s.Value().([]byte); ok && b != nil {
+		return bundle.Bytes(b)
+	}
+	return s
+}
+
+func cloneTransport(t bundle.Transport) bundle.Transport {
+	out := t
+	if t.Params != nil {
+		out.Params = make(map[string]bundle.Scalar, len(t.Params))
+		for k, v := range t.Params {
+			out.Params[k] = cloneScalar(v)
+		}
+	}
+	out.Unknown = cloneUnknown(t.Unknown)
+	return out
+}
+
+func cloneEntryPoint(ep bundle.EntryPoint) bundle.EntryPoint {
+	out := ep
+	out.Ref = bytes.Clone(ep.Ref)
+	out.Node = bytes.Clone(ep.Node)
+	out.Bucket = bytes.Clone(ep.Bucket)
+	out.Address = bytes.Clone(ep.Address)
+	out.Transport = cloneTransport(ep.Transport)
+	out.Unknown = cloneUnknown(ep.Unknown)
+	return out
+}
+
+func cloneOverlayInbound(in bundle.OverlayInbound) bundle.OverlayInbound {
+	out := in
+	out.Ref = bytes.Clone(in.Ref)
+	out.Transport = cloneTransport(in.Transport)
+	out.Unknown = cloneUnknown(in.Unknown)
+	return out
+}
+
+func cloneLogicalNode(n bundle.LogicalNode) bundle.LogicalNode {
+	out := n
+	out.Ref = bytes.Clone(n.Ref)
+	out.Overlay = bytes.Clone(n.Overlay)
+	if n.Inbounds != nil {
+		out.Inbounds = make([]bundle.OverlayInbound, len(n.Inbounds))
+		for i, in := range n.Inbounds {
+			out.Inbounds[i] = cloneOverlayInbound(in)
+		}
+	}
+	out.Tags = slices.Clone(n.Tags)
+	out.Provider = bytes.Clone(n.Provider)
+	out.Unknown = cloneUnknown(n.Unknown)
+	return out
+}
+
+func cloneEstimate(est bundle.Estimate) bundle.Estimate {
+	out := est
+	out.Unknown = cloneUnknown(est.Unknown)
+	return out
+}
+
+func cloneCandidatePath(p bundle.CandidatePath) bundle.CandidatePath {
+	out := p
+	out.ID = bytes.Clone(p.ID)
+	out.Entry = bytes.Clone(p.Entry)
+	out.Exit = bytes.Clone(p.Exit)
+	out.Hops = cloneByteSlices(p.Hops)
+	out.Token = bytes.Clone(p.Token)
+	if p.Estimate != nil {
+		est := cloneEstimate(*p.Estimate)
+		out.Estimate = &est
+	}
+	out.Unknown = cloneUnknown(p.Unknown)
+	return out
+}
+
+func cloneEdgeEstimate(ee bundle.EdgeEstimate) bundle.EdgeEstimate {
+	out := ee
+	out.From = bytes.Clone(ee.From)
+	out.To = bytes.Clone(ee.To)
+	out.Estimate = cloneEstimate(ee.Estimate)
+	out.Unknown = cloneUnknown(ee.Unknown)
+	return out
+}
+
+func cloneExitClass(ec bundle.ExitClass) bundle.ExitClass {
+	out := ec
+	out.Exits = cloneByteSlices(ec.Exits)
+	out.Unknown = cloneUnknown(ec.Unknown)
+	return out
+}
+
+func cloneTactics(t bundle.Tactics) bundle.Tactics {
+	out := t
+	out.Probe.Unknown = cloneUnknown(t.Probe.Unknown)
+	out.Switching.Unknown = cloneUnknown(t.Switching.Unknown)
+	if t.Classes != nil {
+		out.Classes = make([]bundle.ClassPolicy, len(t.Classes))
+		for i, cp := range t.Classes {
+			cp.Unknown = cloneUnknown(cp.Unknown)
+			out.Classes[i] = cp
+		}
+	}
+	out.FirstHop = slices.Clone(t.FirstHop)
+	out.Nesting = slices.Clone(t.Nesting)
+	out.Unknown = cloneUnknown(t.Unknown)
+	return out
+}
+
+func cloneClientView(v *bundle.ClientView) *bundle.ClientView {
+	if v == nil {
+		return nil
+	}
+	out := *v
+	out.DeviceID = bytes.Clone(v.DeviceID)
+	out.Bucket = bytes.Clone(v.Bucket)
+	if v.Entries != nil {
+		out.Entries = make([]bundle.EntryPoint, len(v.Entries))
+		for i, ep := range v.Entries {
+			out.Entries[i] = cloneEntryPoint(ep)
+		}
+	}
+	if v.Nodes != nil {
+		out.Nodes = make([]bundle.LogicalNode, len(v.Nodes))
+		for i, n := range v.Nodes {
+			out.Nodes[i] = cloneLogicalNode(n)
+		}
+	}
+	if v.Paths != nil {
+		out.Paths = make([]bundle.CandidatePath, len(v.Paths))
+		for i, p := range v.Paths {
+			out.Paths[i] = cloneCandidatePath(p)
+		}
+	}
+	if v.Edges != nil {
+		out.Edges = make([]bundle.EdgeEstimate, len(v.Edges))
+		for i, ee := range v.Edges {
+			out.Edges[i] = cloneEdgeEstimate(ee)
+		}
+	}
+	if v.ExitClasses != nil {
+		out.ExitClasses = make([]bundle.ExitClass, len(v.ExitClasses))
+		for i, ec := range v.ExitClasses {
+			out.ExitClasses[i] = cloneExitClass(ec)
+		}
+	}
+	out.Tactics = cloneTactics(v.Tactics)
+	out.ProbeSink = cloneProbeSink(v.ProbeSink)
+	out.AuthorityList = bytes.Clone(v.AuthorityList)
+	out.Unknown = cloneUnknown(v.Unknown)
+	return &out
+}
+
+func cloneNodeCred(nc bundle.NodeCred) bundle.NodeCred {
+	out := nc
+	out.Target = bytes.Clone(nc.Target)
+	out.Secret = bytes.Clone(nc.Secret)
+	out.Addr4 = bytes.Clone(nc.Addr4)
+	out.Addr6 = bytes.Clone(nc.Addr6)
+	out.Unknown = cloneUnknown(nc.Unknown)
+	return out
+}
+
+func cloneDeviceCreds(dc *bundle.DeviceCreds) *bundle.DeviceCreds {
+	if dc == nil {
+		return nil
+	}
+	out := *dc
+	out.DeviceID = bytes.Clone(dc.DeviceID)
+	if dc.Creds != nil {
+		out.Creds = make([]bundle.NodeCred, len(dc.Creds))
+		for i, nc := range dc.Creds {
+			out.Creds[i] = cloneNodeCred(nc)
+		}
+	}
+	out.BundleToken = bytes.Clone(dc.BundleToken)
+	out.Unknown = cloneUnknown(dc.Unknown)
+	return &out
 }
 
 func cloneProbeSink(s *bundle.ProbeSink) *bundle.ProbeSink {
@@ -191,6 +389,7 @@ func cloneProbeSink(s *bundle.ProbeSink) *bundle.ProbeSink {
 	ps := *s
 	ps.Address = bytes.Clone(s.Address)
 	ps.Paths = slices.Clone(s.Paths)
+	ps.Unknown = cloneUnknown(s.Unknown)
 	return &ps
 }
 
