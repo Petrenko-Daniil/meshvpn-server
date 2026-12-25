@@ -308,9 +308,20 @@ func TestAuthorityAndNodeConvergeUsersWithinOneSyncRound(t *testing.T) {
 	}
 	defer func() { _ = nd.Close() }()
 
-	// Initial sync: 0 users.
-	if err := nd.SyncOnce(ctx); err != nil {
-		t.Fatalf("initial SyncOnce: %v", err)
+	// Initial sync: 0 users. Re-pick the inbound port if another parallel test
+	// or ephemeral socket claimed it between freeTCPAddr and eng.Apply.
+	const maxPortAttempts = 16
+	for attempt := 1; ; attempt++ {
+		if err := nd.SyncOnce(ctx); err != nil {
+			if attempt < maxPortAttempts && strings.Contains(err.Error(), "address already in use") {
+				inAddr, inPort, _ = freeTCPAddr(t)
+				stub.Inbounds[0].ListenAddr = inAddr
+				stub.Inbounds[0].ListenPort = inPort
+				continue
+			}
+			t.Fatalf("initial SyncOnce: %v", err)
+		}
+		break
 	}
 	users, err := eng.Server().Users("xhttp-in")
 	if err != nil || len(users) != 0 {
