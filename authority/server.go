@@ -142,11 +142,16 @@ type Server struct {
 	firstIssuedAt map[string]int64
 	firstSeqVer   uint64
 
-	// metaMu serializes atomic firstSeq file writes; never acquire mu while
-	// holding metaMu.
+	// metaMu serializes firstSeq file write leadership and coordinates group
+	// commit; never acquire mu while holding metaMu.
 	compileConfigDigest string
 	metaMu              gosync.Mutex
+	metaCond            *gosync.Cond
 	persistedVer        uint64
+	persistActive       bool
+	persistTarget       uint64
+	persistDoneGen      uint64
+	writeFirstSeqFn     func(path string, data []byte) error // test hook; nil uses writeFileAtomic0600
 
 	// snap caches compiled compile.State and O(1) token indexes; never
 	// acquire mu while holding snapMu or snapFlightMu. Lock order:
@@ -305,6 +310,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		inFlight:            make(map[string]bool),
 		leaseCh:             make(chan struct{}, 1),
 	}
+	s.metaCond = gosync.NewCond(&s.metaMu)
 	s.auth = sync.NewAuthority(sync.AuthorityConfig{
 		NetworkID:   cfg.NetworkID,
 		AuthorityID: cfg.AuthorityID,
@@ -353,7 +359,7 @@ func (s *Server) UpdateSecrets(sec SecretsSnapshot) {
 	s.snap = nil
 	s.snapMu.Unlock()
 	if s.cfg.DataDir != "" {
-		s.persistFirstSeq(ver, map[string]uint64{}, map[string]int64{})
+		s.persistFirstSeq(ver)
 	}
 }
 
@@ -379,7 +385,7 @@ func (s *Server) InvalidateBundles() {
 	}
 	s.mu.Unlock()
 	if s.cfg.DataDir != "" {
-		s.persistFirstSeq(ver, map[string]uint64{}, map[string]int64{})
+		s.persistFirstSeq(ver)
 	}
 }
 
@@ -1287,17 +1293,13 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 		changed = true
 	}
 	var ver uint64
-	var firstSeqSnap map[string]uint64
-	var firstIssuedAtSnap map[string]int64
 	if changed && s.cfg.DataDir != "" {
 		s.firstSeqVer++
 		ver = s.firstSeqVer
-		firstSeqSnap = maps.Clone(s.firstSeq)
-		firstIssuedAtSnap = maps.Clone(s.firstIssuedAt)
 	}
 	s.mu.Unlock()
 	if changed && s.cfg.DataDir != "" {
-		s.persistFirstSeq(ver, firstSeqSnap, firstIssuedAtSnap)
+		s.persistFirstSeq(ver)
 	}
 	return &sync.GetBundleResponse{
 		Version:   sync.ProtocolVersion,
@@ -1984,12 +1986,67 @@ func loadFirstSeqFile(path string, netID chain.Hash, cfgDigest string, bundleTTL
 	return maps.Clone(st.FirstSeq), maps.Clone(st.FirstIssuedAt)
 }
 
-func (s *Server) persistFirstSeq(ver uint64, snap map[string]uint64, issuedSnap map[string]int64) {
+// persistFirstSeq ensures the on-disk first_seq file reflects at least ver
+// before returning. Concurrent callers coalesce via group commit: at most one
+// goroutine snapshots, marshals, and atomically writes+fsyncs the latest map
+// at a time, while callers whose ver is covered by that snapshot wait for it
+// to finish (preserving durability before the response is sent).
+//
+// Write failures follow the existing best-effort contract: a warning is logged
+// and callers covered by the failed attempt return without spinning.
+func (s *Server) persistFirstSeq(ver uint64) {
 	s.metaMu.Lock()
-	defer s.metaMu.Unlock()
-	if ver < s.persistedVer {
+	if s.metaCond == nil {
+		s.metaCond = gosync.NewCond(&s.metaMu)
+	}
+	for s.persistedVer < ver {
+		if s.persistActive {
+			if s.persistTarget >= ver {
+				waitGen := s.persistDoneGen + 1
+				for s.persistActive && s.persistDoneGen < waitGen {
+					s.metaCond.Wait()
+				}
+				s.metaMu.Unlock()
+				return
+			}
+			s.metaCond.Wait()
+			continue
+		}
+		s.persistActive = true
+		s.persistTarget = ver
+		writeFn := s.writeFirstSeqFn
+		s.metaMu.Unlock()
+
+		// Snapshot outside metaMu so lock ordering stays independent of mu.
+		s.mu.Lock()
+		target := s.firstSeqVer
+		seqSnap := maps.Clone(s.firstSeq)
+		issuedSnap := maps.Clone(s.firstIssuedAt)
+		s.mu.Unlock()
+
+		s.metaMu.Lock()
+		if target > s.persistTarget {
+			s.persistTarget = target
+		}
+		s.metaMu.Unlock()
+
+		err := s.writeFirstSeqSnapshot(seqSnap, issuedSnap, writeFn)
+
+		s.metaMu.Lock()
+		if err == nil && target > s.persistedVer {
+			s.persistedVer = target
+		}
+		s.persistActive = false
+		s.persistTarget = 0
+		s.persistDoneGen++
+		s.metaCond.Broadcast()
+		s.metaMu.Unlock()
 		return
 	}
+	s.metaMu.Unlock()
+}
+
+func (s *Server) writeFirstSeqSnapshot(snap map[string]uint64, issuedSnap map[string]int64, writeFn func(path string, data []byte) error) error {
 	path := filepath.Join(s.cfg.DataDir, firstSeqFileName)
 	data, err := json.Marshal(persistedFirstSeq{
 		Version:       firstSeqFileVersion,
@@ -2001,13 +2058,16 @@ func (s *Server) persistFirstSeq(ver uint64, snap map[string]uint64, issuedSnap 
 	})
 	if err != nil {
 		s.log.Warn("authority: marshal first_seq failed", "err", err)
-		return
+		return err
 	}
-	if err := writeFileAtomic0600(path, data); err != nil {
+	if writeFn == nil {
+		writeFn = writeFileAtomic0600
+	}
+	if err := writeFn(path, data); err != nil {
 		s.log.Warn("authority: persist first_seq failed", "path", path, "err", err)
-		return
+		return err
 	}
-	s.persistedVer = ver
+	return nil
 }
 
 func writeFileAtomic0600(path string, data []byte) error {
