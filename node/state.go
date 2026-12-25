@@ -270,15 +270,18 @@ func (d *Daemon) restoreState(ctx context.Context) error {
 	res, err := d.cfg.Compiler.CompileNode(ctx, ver, keysSnap, nowSec)
 	if err != nil {
 		d.retainVerifiedLocal(local, ver)
+		d.applyBundleAuthorityList(ver, nil, nowMs)
 		return fmt.Errorf("node: compile persisted bundle: %w", err)
 	}
 	res.Desired.Canonicalize()
 	if err := res.Desired.Validate(); err != nil {
 		d.retainVerifiedLocal(local, ver)
+		d.applyBundleAuthorityList(ver, nil, nowMs)
 		return fmt.Errorf("node: compiled persisted DesiredNode invalid: %w", err)
 	}
 	if err := d.applyWithRollback(ctx, res.Desired); err != nil {
 		d.retainVerifiedLocal(local, ver)
+		d.applyBundleAuthorityList(ver, nil, nowMs)
 		return fmt.Errorf("node: apply persisted bundle: %w", err)
 	}
 
@@ -297,7 +300,7 @@ func (d *Daemon) restoreState(ctx context.Context) error {
 		d.lastSavedSeq = local.Seq
 	}
 	d.stateMu.Unlock()
-	d.applyBundleAuthorityList(ver, "", nowMs)
+	d.applyBundleAuthorityList(ver, nil, nowMs)
 	return nil
 }
 

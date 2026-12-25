@@ -24,6 +24,7 @@ const (
 	authorityListVersion     = 1
 	maxAuthorityListFileSize = 1 << 20
 	authorityConnectTimeout  = 5 * time.Second
+	authorityRoundTimeout    = 3 * time.Minute
 	authorityRotateInterval  = time.Hour
 )
 
@@ -36,25 +37,30 @@ type persistedAuthorityList struct {
 	Version        int    `json:"version"`
 	ActiveOp       []byte `json:"active_op,omitempty"`
 	FallbackOp     []byte `json:"fallback_op,omitempty"`
+	Confirmed      bool   `json:"confirmed,omitempty"`
 	LastSuccessURL string `json:"last_success_url,omitempty"`
+	LastSuccessKey string `json:"last_success_key,omitempty"`
 	LastRotationMs int64  `json:"last_rotation_ms,omitempty"`
 }
 
 type authorityListState struct {
-	activeOp       []byte
-	activeList     *oplog.AuthorityList
-	fallbackOp     []byte
-	fallbackList   *oplog.AuthorityList
-	lastChain      *chain.Chain
-	lastSuccessURL string
-	lastRotationMs int64
-	untriedURLs    []string
+	activeOp        []byte
+	activeList      *oplog.AuthorityList
+	activeConfirmed bool
+	fallbackOp      []byte
+	fallbackList    *oplog.AuthorityList
+	lastChain       *chain.Chain
+	lastSuccessURL  string
+	lastSuccessKey  string
+	lastRotationMs  int64
+	triedKeys       map[string]struct{}
 }
 
 type selectionSnapshot struct {
 	lastSuccessURL string
+	lastSuccessKey string
 	lastRotationMs int64
-	untriedURLs    []string
+	triedKeys      map[string]struct{}
 }
 
 func (d *Daemon) authorityListPath() string {
@@ -78,16 +84,39 @@ func trimAuthURL(u string) string {
 	return strings.TrimRight(u, "/")
 }
 
-func listContainsURL(list *oplog.AuthorityList, rawURL string) bool {
-	if list == nil || rawURL == "" {
+// listMatchesCandidate reports whether cand (as dialed and TLS-authenticated)
+// matches an entry in list by both URL and TLS identity (WebPKI or pin).
+func listMatchesCandidate(list *oplog.AuthorityList, cand authorityCandidate) bool {
+	if list == nil || cand.peer.URL == "" {
 		return false
 	}
-	want := trimAuthURL(rawURL)
+	wantURL := trimAuthURL(cand.peer.URL)
 	for _, en := range list.Entries {
+		nidHex := hex.EncodeToString(en.NodeID)
+		skHex := hex.EncodeToString(en.SignKey)
 		for _, u := range en.URLs {
-			if trimAuthURL(u.URL) == want {
-				return true
+			if trimAuthURL(u.URL) != wantURL {
+				continue
 			}
+			if u.WebPKI {
+				if cand.webpki {
+					return true
+				}
+				continue
+			}
+			if cand.webpki {
+				continue
+			}
+			if cand.peer.SignKey == "" && cand.peer.NodeID == "" {
+				continue
+			}
+			if cand.peer.SignKey != "" && !strings.EqualFold(cand.peer.SignKey, skHex) {
+				continue
+			}
+			if cand.peer.NodeID != "" && !strings.EqualFold(cand.peer.NodeID, nidHex) {
+				continue
+			}
+			return true
 		}
 	}
 	return false
@@ -150,35 +179,43 @@ func (d *Daemon) restoreAuthorityList() {
 
 	var activeOp, fallbackOp []byte
 	var activeList, fallbackList *oplog.AuthorityList
-	if len(st.ActiveOp) > 0 {
-		l, err := oplog.ParseAuthorityList(st.ActiveOp)
-		if err != nil {
-			d.log.Warn("node: ignoring corrupt persisted active authority list", "err", err)
-		} else {
-			activeOp = bytes.Clone(st.ActiveOp)
-			activeList = l
+	var zeroNet chain.Hash
+	checkNetwork := d.cfg.NetworkID != zeroNet
+	parseStored := func(raw []byte, label string) ([]byte, *oplog.AuthorityList) {
+		if len(raw) == 0 {
+			return nil, nil
 		}
-	}
-	if len(st.FallbackOp) > 0 {
-		l, err := oplog.ParseAuthorityList(st.FallbackOp)
-		if err != nil {
-			d.log.Warn("node: ignoring corrupt persisted fallback authority list", "err", err)
-		} else {
-			fallbackOp = bytes.Clone(st.FallbackOp)
-			fallbackList = l
+		if checkNetwork {
+			op, err := oplog.Decode(raw)
+			if err != nil || !bytes.Equal(op.Network, d.cfg.NetworkID[:]) {
+				d.log.Warn("node: ignoring persisted authority list for wrong network", "kind", label)
+				return nil, nil
+			}
 		}
+		l, err := oplog.ParseAuthorityList(raw)
+		if err != nil {
+			d.log.Warn("node: ignoring corrupt persisted authority list", "kind", label, "err", err)
+			return nil, nil
+		}
+		return bytes.Clone(raw), l
 	}
+	activeOp, activeList = parseStored(st.ActiveOp, "active")
+	fallbackOp, fallbackList = parseStored(st.FallbackOp, "fallback")
+	activeConfirmed := st.Confirmed && activeList != nil
 	if activeList == nil && fallbackList != nil {
 		activeOp, activeList = fallbackOp, fallbackList
 		fallbackOp, fallbackList = nil, nil
+		activeConfirmed = false
 	}
 
 	d.mu.Lock()
 	d.authList.activeOp = activeOp
 	d.authList.activeList = activeList
+	d.authList.activeConfirmed = activeConfirmed
 	d.authList.fallbackOp = fallbackOp
 	d.authList.fallbackList = fallbackList
 	d.authList.lastSuccessURL = st.LastSuccessURL
+	d.authList.lastSuccessKey = st.LastSuccessKey
 	d.authList.lastRotationMs = st.LastRotationMs
 	d.mu.Unlock()
 }
@@ -205,9 +242,10 @@ func (d *Daemon) saveAuthorityListSnapshot(snap persistedAuthorityList) {
 
 // applyBundleAuthorityList validates and persists an AuthorityList delivered in
 // a verified bundle (spec/proto/authority/README.md §4.8). A rejected list is
-// logged and ignored without affecting the rest of the bundle. When peerURL is
-// non-empty and belongs to the active list, any fallback list is cleared.
-func (d *Daemon) applyBundleAuthorityList(ver *bundle.Verified, peerURL string, nowMs int64) {
+// logged and ignored without affecting the rest of the bundle. When cand is
+// non-nil and matches an entry of the active list (URL and TLS identity), the
+// active list is confirmed and any fallback list is cleared.
+func (d *Daemon) applyBundleAuthorityList(ver *bundle.Verified, cand *authorityCandidate, nowMs int64) {
 	ch, chainErr := chainFromBundle(ver.Bundle.Chain)
 	if chainErr != nil {
 		d.log.Warn("node: failed to build chain for authority list check", "err", chainErr)
@@ -233,22 +271,33 @@ func (d *Daemon) applyBundleAuthorityList(ver *bundle.Verified, peerURL string, 
 		if err != nil {
 			d.log.Warn("node: rejected authority_list from bundle", "code", oplog.Code(err), "err", err)
 		} else if result == oplog.ListAccepted {
-			if len(d.authList.activeOp) > 0 {
+			// Only promote the previous active list to fallback if it was
+			// confirmed by a valid bundle response; otherwise preserve the last
+			// confirmed fallback so consecutive typo lists cannot wipe it out.
+			if len(d.authList.activeOp) > 0 && d.authList.activeConfirmed {
 				d.authList.fallbackOp = d.authList.activeOp
 				d.authList.fallbackList = d.authList.activeList
 			}
 			d.authList.activeOp = bytes.Clone(raw)
 			d.authList.activeList = list
+			d.authList.activeConfirmed = false
 			changed = true
 		}
 	}
-	if peerURL != "" {
-		if d.authList.lastSuccessURL != peerURL {
-			d.authList.lastSuccessURL = peerURL
+	if cand != nil && cand.peer.URL != "" {
+		key := authorityCandidateKey(*cand)
+		if d.authList.lastSuccessURL != cand.peer.URL || d.authList.lastSuccessKey != key {
+			d.authList.lastSuccessURL = cand.peer.URL
+			d.authList.lastSuccessKey = key
 			changed = true
 		}
-		d.authList.untriedURLs = nil
-		if d.authList.fallbackOp != nil && listContainsURL(d.authList.activeList, peerURL) {
+		if d.authList.lastRotationMs == 0 {
+			d.authList.lastRotationMs = nowMs
+			changed = true
+		}
+		d.authList.triedKeys = nil
+		if d.authList.activeList != nil && !d.authList.activeConfirmed && listMatchesCandidate(d.authList.activeList, *cand) {
+			d.authList.activeConfirmed = true
 			d.authList.fallbackOp = nil
 			d.authList.fallbackList = nil
 			changed = true
@@ -264,19 +313,30 @@ func (d *Daemon) applyBundleAuthorityList(ver *bundle.Verified, peerURL string, 
 	}
 }
 
-func (d *Daemon) recordAuthoritySuccess(peerURL string) {
-	if peerURL == "" {
+func (d *Daemon) recordAuthoritySuccess(cand authorityCandidate, nowMs int64) {
+	if cand.peer.URL == "" {
 		return
 	}
+	if nowMs < 0 {
+		nowMs = 0
+	}
+	key := authorityCandidateKey(cand)
 	var (
 		changed bool
 		snap    persistedAuthorityList
 	)
 	d.mu.Lock()
-	d.authList.untriedURLs = nil
-	if d.authList.lastSuccessURL != peerURL {
-		d.authList.lastSuccessURL = peerURL
+	d.authList.triedKeys = nil
+	if d.authList.lastSuccessURL != cand.peer.URL || d.authList.lastSuccessKey != key {
+		d.authList.lastSuccessURL = cand.peer.URL
+		d.authList.lastSuccessKey = key
 		changed = true
+	}
+	if d.authList.lastRotationMs == 0 {
+		d.authList.lastRotationMs = nowMs
+		changed = true
+	}
+	if changed {
 		snap = d.persistedAuthorityListLocked()
 	}
 	d.mu.Unlock()
@@ -290,7 +350,9 @@ func (d *Daemon) persistedAuthorityListLocked() persistedAuthorityList {
 		Version:        authorityListVersion,
 		ActiveOp:       bytes.Clone(d.authList.activeOp),
 		FallbackOp:     bytes.Clone(d.authList.fallbackOp),
+		Confirmed:      d.authList.activeConfirmed,
 		LastSuccessURL: d.authList.lastSuccessURL,
+		LastSuccessKey: d.authList.lastSuccessKey,
 		LastRotationMs: d.authList.lastRotationMs,
 	}
 }
@@ -309,28 +371,35 @@ func candidatesFromList(list *oplog.AuthorityList, ch *chain.Chain, seen map[str
 		skHex := hex.EncodeToString(en.SignKey)
 		for _, u := range en.URLs {
 			// A configured peer and a bundle-delivered peer can advertise the
-			// same endpoint with different pins. Keep both candidates so a bad
-			// configured pin cannot shadow the signed pin from the AuthorityList.
-			key := authorityCandidateKey(config.AuthorityPeer{URL: u.URL, NodeID: nidHex, SignKey: skHex})
-			if _, dup := seen[key]; dup {
-				continue
-			}
-			seen[key] = struct{}{}
-			out = append(out, authorityCandidate{
+			// same endpoint with different pins or TLS mode. Keep both so a bad
+			// configured pin cannot shadow the signed entry from AuthorityList.
+			cand := authorityCandidate{
 				peer: config.AuthorityPeer{
 					NodeID:  nidHex,
 					URL:     u.URL,
 					SignKey: skHex,
 				},
 				webpki: u.WebPKI,
-			})
+			}
+			key := authorityCandidateKey(cand)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, cand)
 		}
 	}
 	return out
 }
 
-func authorityCandidateKey(peer config.AuthorityPeer) string {
-	return trimAuthURL(peer.URL) + "\x00" + peer.NodeID + "\x00" + peer.SignKey
+func authorityCandidateKey(cand authorityCandidate) string {
+	wp := "0"
+	if cand.webpki {
+		wp = "1"
+	}
+	return trimAuthURL(cand.peer.URL) + "\x00" +
+		strings.ToLower(cand.peer.NodeID) + "\x00" +
+		strings.ToLower(cand.peer.SignKey) + "\x00" + wp
 }
 
 func (d *Daemon) orderedAuthorities(nowMs int64) []authorityCandidate {
@@ -338,22 +407,31 @@ func (d *Daemon) orderedAuthorities(nowMs int64) []authorityCandidate {
 	active := d.authList.activeList
 	fallbackList := d.authList.fallbackList
 	ch := d.authList.lastChain
+	var triedCopy map[string]struct{}
+	if len(d.authList.triedKeys) > 0 {
+		triedCopy = make(map[string]struct{}, len(d.authList.triedKeys))
+		for k := range d.authList.triedKeys {
+			triedCopy[k] = struct{}{}
+		}
+	}
 	sel := selectionSnapshot{
 		lastSuccessURL: d.authList.lastSuccessURL,
+		lastSuccessKey: d.authList.lastSuccessKey,
 		lastRotationMs: d.authList.lastRotationMs,
-		untriedURLs:    append([]string(nil), d.authList.untriedURLs...),
+		triedKeys:      triedCopy,
 	}
 	d.mu.Unlock()
 
 	seen := make(map[string]struct{}, len(d.cfg.Authorities))
 	primary := make([]authorityCandidate, 0, len(d.cfg.Authorities))
 	for _, p := range d.cfg.Authorities {
-		key := authorityCandidateKey(p)
+		cand := authorityCandidate{peer: p}
+		key := authorityCandidateKey(cand)
 		if _, dup := seen[key]; dup {
 			continue
 		}
 		seen[key] = struct{}{}
-		primary = append(primary, authorityCandidate{peer: p})
+		primary = append(primary, cand)
 	}
 	primary = append(primary, candidatesFromList(active, ch, seen)...)
 	fallback := candidatesFromList(fallbackList, ch, seen)
@@ -377,51 +455,71 @@ func shuffleCandidates(s []authorityCandidate, rnd env.Rand) {
 	}
 }
 
+func matchesLastSuccess(c authorityCandidate, sel selectionSnapshot) bool {
+	if sel.lastSuccessKey != "" {
+		return authorityCandidateKey(c) == sel.lastSuccessKey
+	}
+	if sel.lastSuccessURL != "" {
+		return trimAuthURL(c.peer.URL) == trimAuthURL(sel.lastSuccessURL)
+	}
+	return false
+}
+
 // orderAuthorities implements ADR-0042 §2.5 / authority spec §4.8 selection:
-//   - If a previous round left untried entries, start with them first.
-//   - Otherwise try lastSuccessURL first, then the rest in random order.
+//   - If a previous round timed out leaving tried entries, start with all
+//     untried entries first (across both primary and fallback so fallback is
+//     never starved by an unreachable primary list).
+//   - Otherwise try lastSuccess first, then the rest in random order.
 //   - At least once an hour start a round with a different entry than
-//     lastSuccessURL.
-//   - Fallback entries from the previous list are always appended last.
+//     lastSuccess.
+//   - Fallback entries from the previous confirmed list are appended last on a
+//     fresh round.
 func orderAuthorities(primary, fallback []authorityCandidate, sel selectionSnapshot, nowMs int64, rnd env.Rand) ([]authorityCandidate, bool) {
 	p := append([]authorityCandidate(nil), primary...)
 	fb := append([]authorityCandidate(nil), fallback...)
+	shuffleCandidates(p, rnd)
 	shuffleCandidates(fb, rnd)
 
-	if len(sel.untriedURLs) > 0 {
-		untried := make(map[string]struct{}, len(sel.untriedURLs))
-		for _, u := range sel.untriedURLs {
-			untried[trimAuthURL(u)] = struct{}{}
-		}
-		var first, rest []authorityCandidate
-		for _, c := range p {
-			if _, ok := untried[trimAuthURL(c.peer.URL)]; ok {
-				first = append(first, c)
+	if len(sel.triedKeys) > 0 {
+		all := append(p, fb...)
+		var untried, tried []authorityCandidate
+		for _, c := range all {
+			if _, ok := sel.triedKeys[authorityCandidateKey(c)]; ok {
+				tried = append(tried, c)
 			} else {
-				rest = append(rest, c)
+				untried = append(untried, c)
 			}
 		}
-		shuffleCandidates(first, rnd)
-		shuffleCandidates(rest, rnd)
-		out := append(first, rest...)
-		return append(out, fb...), false
+		return append(untried, tried...), false
 	}
 
-	shuffleCandidates(p, rnd)
-	needRotate := sel.lastSuccessURL == "" || sel.lastRotationMs == 0 ||
-		nowMs < sel.lastRotationMs || nowMs-sel.lastRotationMs >= authorityRotateInterval.Milliseconds()
+	hasLast := sel.lastSuccessKey != "" || sel.lastSuccessURL != ""
+	needRotate := hasLast && len(p) > 1 && (sel.lastRotationMs == 0 ||
+		nowMs < sel.lastRotationMs || nowMs-sel.lastRotationMs >= authorityRotateInterval.Milliseconds())
 
-	if len(p) > 0 {
+	if len(p) > 0 && hasLast {
 		if !needRotate {
-			want := trimAuthURL(sel.lastSuccessURL)
 			for i := range p {
-				if trimAuthURL(p[i].peer.URL) == want {
+				if matchesLastSuccess(p[i], sel) {
 					p[0], p[i] = p[i], p[0]
 					break
 				}
 			}
-		} else if len(p) > 1 && sel.lastSuccessURL != "" && trimAuthURL(p[0].peer.URL) == trimAuthURL(sel.lastSuccessURL) {
-			j := 1 + rnd.IntN(len(p)-1)
+		} else if matchesLastSuccess(p[0], sel) {
+			// Prefer a candidate with a distinct URL; fall back to any distinct candidate.
+			lastURL := trimAuthURL(sel.lastSuccessURL)
+			var diffURL []int
+			for i := 1; i < len(p); i++ {
+				if lastURL == "" || trimAuthURL(p[i].peer.URL) != lastURL {
+					diffURL = append(diffURL, i)
+				}
+			}
+			var j int
+			if len(diffURL) > 0 {
+				j = diffURL[rnd.IntN(len(diffURL))]
+			} else {
+				j = 1 + rnd.IntN(len(p)-1)
+			}
 			p[0], p[j] = p[j], p[0]
 		}
 	}
@@ -429,15 +527,38 @@ func orderAuthorities(primary, fallback []authorityCandidate, sel selectionSnaps
 	return append(p, fb...), needRotate
 }
 
-func (d *Daemon) setUntriedAuthorities(remaining []authorityCandidate) {
-	var urls []string
-	if len(remaining) > 0 {
-		urls = make([]string, len(remaining))
-		for i, c := range remaining {
-			urls[i] = trimAuthURL(c.peer.URL)
-		}
+// recordTimedOutAuthorities remembers candidates attempted before a round timed
+// out so the next round starts with untried entries. Once every candidate in
+// ordered has been tried, the set resets.
+func (d *Daemon) recordTimedOutAuthorities(ordered []authorityCandidate, attempted int) {
+	if attempted <= 0 {
+		return
+	}
+	if attempted > len(ordered) {
+		attempted = len(ordered)
 	}
 	d.mu.Lock()
-	d.authList.untriedURLs = urls
+	defer d.mu.Unlock()
+	if d.authList.triedKeys == nil {
+		d.authList.triedKeys = make(map[string]struct{}, attempted)
+	}
+	for _, c := range ordered[:attempted] {
+		d.authList.triedKeys[authorityCandidateKey(c)] = struct{}{}
+	}
+	allTried := true
+	for _, c := range ordered {
+		if _, ok := d.authList.triedKeys[authorityCandidateKey(c)]; !ok {
+			allTried = false
+			break
+		}
+	}
+	if allTried {
+		d.authList.triedKeys = nil
+	}
+}
+
+func (d *Daemon) clearTriedAuthorities() {
+	d.mu.Lock()
+	d.authList.triedKeys = nil
 	d.mu.Unlock()
 }

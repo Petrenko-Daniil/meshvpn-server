@@ -247,4 +247,32 @@ func TestNodeLearnsNewAuthorityFromBundleAndSurvivesReplacement(t *testing.T) {
 		t.Fatalf("after auth1 retired, node got %d users from auth2, want 2", len(updated.Inbounds[0].Users))
 	}
 	_ = d2.Close()
+
+	// 3. All authorities blocked/down (even past NotAfter): node keeps working
+	// on its installed bundle and can restart offline without losing users.
+	_ = auth2.Close()
+	f.clk.offset.Add((48 * time.Hour).Milliseconds()) // past 24h bundle NotAfter
+	eng3 := newSyncMockEngine()
+	d3 := newNode(stateDir, eng3)
+	ctx3, cancel3 := context.WithCancel(ctx)
+	done3 := make(chan error, 1)
+	go func() { done3 <- d3.Run(ctx3) }()
+	offlineApplied := eng3.waitApplied(t, 5*time.Second)
+	if len(offlineApplied.Inbounds[0].Users) != 2 {
+		t.Fatalf("offline restart with all authorities blocked got %d users, want 2", len(offlineApplied.Inbounds[0].Users))
+	}
+	// SyncOnce while all authorities are blocked fails cleanly and preserves
+	// the last applied DesiredNode.
+	if err := d3.SyncOnce(ctx3); err == nil {
+		t.Fatal("expected SyncOnce to fail when all authorities are blocked")
+	}
+	last, ok := d3.LastApplied()
+	if !ok || len(last.Inbounds[0].Users) != 2 {
+		t.Fatalf("installed bundle state altered while all authorities blocked: ok=%v users=%d", ok, len(last.Inbounds[0].Users))
+	}
+	cancel3()
+	if err := <-done3; err != nil {
+		t.Fatalf("d3.Run: %v", err)
+	}
+	_ = d3.Close()
 }
