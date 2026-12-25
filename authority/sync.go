@@ -207,9 +207,13 @@ func (s *Server) newPeerTransport(ctx context.Context) (*httpPeerTransport, erro
 		server:     s,
 	}
 	dialer := &net.Dialer{Timeout: authorityConnectTimeout}
+	// Give a peer half the SyncOps budget to start its response, leaving time
+	// for failover. Body reads are still governed by the full request deadline.
+	headerTimeout := max(time.Nanosecond, t.opsTimeout/2)
 	tr := &http.Transport{
-		DialContext:         dialer.DialContext,
-		TLSHandshakeTimeout: authorityConnectTimeout,
+		DialContext:           dialer.DialContext,
+		TLSHandshakeTimeout:   authorityConnectTimeout,
+		ResponseHeaderTimeout: headerTimeout,
 		TLSClientConfig: &tls.Config{
 			MinVersion:         tls.VersionTLS13,
 			Certificates:       []tls.Certificate{cert},
@@ -220,8 +224,9 @@ func (s *Server) newPeerTransport(ctx context.Context) (*httpPeerTransport, erro
 		},
 	}
 	webpkiTr := &http.Transport{
-		DialContext:         dialer.DialContext,
-		TLSHandshakeTimeout: authorityConnectTimeout,
+		DialContext:           dialer.DialContext,
+		TLSHandshakeTimeout:   authorityConnectTimeout,
+		ResponseHeaderTimeout: headerTimeout,
 		TLSClientConfig: &tls.Config{
 			MinVersion:   tls.VersionTLS13,
 			Certificates: []tls.Certificate{cert},

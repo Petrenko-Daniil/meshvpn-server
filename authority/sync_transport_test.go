@@ -14,13 +14,82 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"meshvpn.local/core/creds"
 	"meshvpn.local/core/sync"
 	"meshvpn.local/server/config"
+	"meshvpn.local/server/keys"
 )
+
+func TestAuthoritySyncTriesNextAddressWhenSyncOpsStalls(t *testing.T) {
+	t.Parallel()
+	const opsBudget = 4 * time.Second
+	tn := newTestNet(t)
+	now := time.Now()
+	clk := newFixedClock(now.UnixMilli())
+	working := startTestAuthority(t, tn, tn.auth2ID, tn.auth2Sign, tn.issuer2, loadStore(t, tn, true), clk, nil)
+
+	cert, err := keys.Ed25519LeafCert(tn.auth2Sign, realRand{}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawOps atomic.Bool
+	stop := make(chan struct{})
+	handler := working.Handler()
+	silent := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == sync.PathSyncOps {
+			sawOps.Store(true)
+			<-stop
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	silent.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{cert},
+		ClientAuth:   tls.RequestClientCert,
+	}
+	silent.StartTLS()
+	t.Cleanup(func() {
+		close(stop)
+		silent.Close()
+	})
+
+	first := config.AuthorityPeer{URL: silent.URL, NodeID: hex.EncodeToString(tn.auth2ID[:])}
+	second := first
+	second.URL = "https://" + working.Addr()
+	client, err := NewServer(ServerConfig{
+		NetworkID:      tn.netID,
+		AuthorityID:    tn.auth1ID,
+		SignKey:        tn.auth1Sign,
+		Store:          loadStore(t, tn, false),
+		Clock:          clk,
+		Rand:           realRand{},
+		Peers:          []config.AuthorityPeer{first, second},
+		SyncOpsTimeout: opsBudget,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), opsBudget)
+	defer cancel()
+	results := client.SyncOnce(ctx)
+	if !sawOps.Load() {
+		t.Fatalf("first address never received SyncOps: %+v", results)
+	}
+	if len(results) != 2 {
+		t.Fatalf("want results from both addresses before the deadline, got %+v", results)
+	}
+	if err := results[0].Err; err == nil || !strings.Contains(err.Error(), "timeout awaiting response headers") {
+		t.Fatalf("first address error = %v, want response header timeout", err)
+	}
+	if !results[1].Converged || results[1].OpsAdded == 0 {
+		t.Fatalf("second address did not reconcile missing ops: %+v", results[1])
+	}
+}
 
 // newTransportTestServer returns a transport pointed at an httptest server whose
 // handler replies with the given status and body, and a counter of requests seen.
