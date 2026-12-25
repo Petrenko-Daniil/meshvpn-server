@@ -43,6 +43,149 @@ type DefaultCompiler struct {
 	buildGen     uint64
 	buildFlights map[bcFlightKey]*bcFlight
 	cachedBC     atomic.Pointer[cachedBundleCompiler]
+
+	nodeSlotsMu    gosync.Mutex
+	nodeSlotsCache *nodeSlotsCache
+}
+
+type nodeSlotsBaseKey struct {
+	state          *compile.State
+	secretGen      uint64
+	gRotatedAtUnix uint64
+	gGraceSec      uint64
+	pseudoSecret   [32]byte
+}
+
+type nodeSlotsEntryKey struct {
+	nodeID    string
+	awgNowSec int64 // nowUnixSec when node has an AWG pool, else 0
+}
+
+type nodeSlotsFlight struct {
+	done  chan struct{}
+	slots *bundle.NodeSlots
+	err   error
+}
+
+type nodeSlotsCache struct {
+	key     nodeSlotsBaseKey
+	slots   map[nodeSlotsEntryKey]*bundle.NodeSlots
+	flights map[nodeSlotsEntryKey]*nodeSlotsFlight
+}
+
+func nodeHasAWG(st *compile.State, nodeID []byte) bool {
+	// Iterate backwards to match compile.newIndex's last-wins behavior.
+	for i := len(st.Nodes) - 1; i >= 0; i-- {
+		if bytes.Equal(st.Nodes[i].ID, nodeID) {
+			n := &st.Nodes[i]
+			return n.AWG != nil && (n.AWG.Pool4.IsValid() || n.AWG.Pool6.IsValid())
+		}
+	}
+	return false
+}
+
+func cloneNodeSlots(src *bundle.NodeSlots) *bundle.NodeSlots {
+	if src == nil {
+		return nil
+	}
+	out := *src
+	out.Unknown = cloneUnknown(src.Unknown)
+	if src.Slots == nil {
+		return &out
+	}
+	out.Slots = make([]bundle.NodeSlot, len(src.Slots))
+	var uidBytes int
+	for i := range src.Slots {
+		uidBytes += len(src.Slots[i].UID)
+	}
+	var uidSlab []byte
+	if uidBytes > 0 {
+		uidSlab = make([]byte, 0, uidBytes)
+	}
+	for i := range src.Slots {
+		s := src.Slots[i]
+		if len(s.UID) > 0 {
+			off := len(uidSlab)
+			uidSlab = append(uidSlab, s.UID...)
+			s.UID = uidSlab[off : off+len(s.UID) : off+len(s.UID)]
+		} else if s.UID != nil {
+			s.UID = []byte{}
+		}
+		if s.AWG != nil {
+			awg := make([]bundle.NodeAwgPeer, len(s.AWG))
+			for j := range s.AWG {
+				p := s.AWG[j]
+				p.IPv4 = bytes.Clone(p.IPv4)
+				p.IPv6 = bytes.Clone(p.IPv6)
+				p.Unknown = cloneUnknown(p.Unknown)
+				awg[j] = p
+			}
+			s.AWG = awg
+		}
+		s.Unknown = cloneUnknown(s.Unknown)
+		out.Slots[i] = s
+	}
+	return &out
+}
+
+func (c *DefaultCompiler) compiledNodeSlots(st *compile.State, sec SecretsSnapshot, nowMs int64, nodeID []byte, nowUnixSec int64) (*bundle.NodeSlots, error) {
+	baseKey := nodeSlotsBaseKey{
+		state:          st,
+		secretGen:      sec.SecretGen,
+		gRotatedAtUnix: sec.GRotatedAtUnix,
+		gGraceSec:      sec.GGraceSec,
+		pseudoSecret:   sec.PseudoSecret,
+	}
+	var awgNow int64
+	if nodeHasAWG(st, nodeID) {
+		awgNow = nowUnixSec
+	}
+	ek := nodeSlotsEntryKey{nodeID: string(nodeID), awgNowSec: awgNow}
+
+	c.nodeSlotsMu.Lock()
+	cache := c.nodeSlotsCache
+	if cache == nil || cache.key != baseKey {
+		cache = &nodeSlotsCache{
+			key:   baseKey,
+			slots: make(map[nodeSlotsEntryKey]*bundle.NodeSlots),
+		}
+		c.nodeSlotsCache = cache
+	}
+	if cached, ok := cache.slots[ek]; ok {
+		c.nodeSlotsMu.Unlock()
+		return cloneNodeSlots(cached), nil
+	}
+	if f, ok := cache.flights[ek]; ok {
+		c.nodeSlotsMu.Unlock()
+		<-f.done
+		if f.err != nil {
+			return nil, f.err
+		}
+		return cloneNodeSlots(f.slots), nil
+	}
+	if cache.flights == nil {
+		cache.flights = make(map[nodeSlotsEntryKey]*nodeSlotsFlight)
+	}
+	f := &nodeSlotsFlight{done: make(chan struct{})}
+	cache.flights[ek] = f
+	c.nodeSlotsMu.Unlock()
+
+	slots, err := compile.NodeSlots(st, issuerSecretsFromSnapshot(sec, nowMs), nodeID, nowUnixSec)
+
+	c.nodeSlotsMu.Lock()
+	f.slots = slots
+	f.err = err
+	delete(cache.flights, ek)
+	if err == nil && slots != nil {
+		cache.slots[ek] = slots
+	}
+	close(f.done)
+	c.nodeSlotsMu.Unlock()
+
+	if err != nil {
+		return nil, err
+	}
+	return cloneNodeSlots(slots), nil
 }
 
 type bundleCompilerKey struct {
@@ -684,7 +827,12 @@ func (c *DefaultCompiler) compileNodeBundle(req BundleRequest) (*bundle.NetworkB
 	var nodeSlots *bundle.NodeSlots
 	if req.Secrets.HasPseudoSecret {
 		nowUnixSec := nowMs / 1000
-		slots, err := compile.NodeSlots(st, issuerSecretsFromSnapshot(req.Secrets, nowMs), nodeID, nowUnixSec)
+		var slots *bundle.NodeSlots
+		if req.CompiledState != nil {
+			slots, err = c.compiledNodeSlots(req.CompiledState, req.Secrets, nowMs, nodeID, nowUnixSec)
+		} else {
+			slots, err = compile.NodeSlots(st, issuerSecretsFromSnapshot(req.Secrets, nowMs), nodeID, nowUnixSec)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("authority: compile node slots: %w", err)
 		}
@@ -704,7 +852,10 @@ func (c *DefaultCompiler) compileNodeBundle(req BundleRequest) (*bundle.NetworkB
 		return nil, err
 	}
 
-	nodeOps := filterNodeOps(req.RawOps)
+	nodeOps := req.RawOps
+	if !req.preFilteredNodeOps {
+		nodeOps = filterNodeOps(req.RawOps)
+	}
 
 	return &bundle.NetworkBundle{
 		Version:       1,

@@ -2,8 +2,12 @@ package authority
 
 import (
 	"bytes"
+	"cmp"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
+	"slices"
 
 	"meshvpn.local/core/cbor"
 	"meshvpn.local/core/chain"
@@ -13,6 +17,7 @@ import (
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/oplog"
 	"meshvpn.local/core/sync"
+	"meshvpn.local/server/config"
 )
 
 const (
@@ -47,15 +52,25 @@ type subTokenEntry struct {
 	devID  []byte
 }
 
+type nodeAuthEntry struct {
+	id      string
+	idHex   string
+	role    sync.CallerRole
+	revoked bool
+}
+
 // authoritySnapshot is an immutable, lazily rebuilt view of the authority's
-// compiled compile.State and O(1) token indexes.
+// compiled compile.State and O(1) token and node-auth indexes.
 type authoritySnapshot struct {
-	key           snapshotKey
-	indexKey      [32]byte
-	secrets       SecretsSnapshot
-	compiledState *compile.State
-	bundleTokens  map[[32]byte][]bundleTokenEntry
-	subTokens     map[[32]byte][]subTokenEntry
+	key            snapshotKey
+	indexKey       [32]byte
+	secrets        SecretsSnapshot
+	compiledState  *compile.State
+	bundleTokens   map[[32]byte][]bundleTokenEntry
+	subTokens      map[[32]byte][]subTokenEntry
+	nodesBySignKey map[[ed25519.PublicKeySize]byte][]nodeAuthEntry
+	revokedNodes   map[string]struct{}
+	hasResource    bool
 }
 
 type snapshotFlight struct {
@@ -127,43 +142,105 @@ func buildAuthoritySnapshot(key snapshotKey, indexKey [32]byte, ost *oplog.State
 	if st, err := compile.FromOplog(ost, compile.MetaFromOplog(ost)); err == nil {
 		snap.compiledState = st
 	}
-	subSecrets := activeSubSecrets(sec, nowMs)
-	if len(subSecrets) == 0 || ost == nil {
+	if ost == nil {
 		return snap
 	}
 
-	bundleTokens := make(map[[32]byte][]bundleTokenEntry)
-	subTokens := make(map[[32]byte][]subTokenEntry)
+	if len(ost.Revoked) > 0 {
+		revokedNodes := make(map[string]struct{})
+		for ek := range ost.Revoked {
+			if ek.Type == oplog.EntityNode {
+				revokedNodes[ek.ID] = struct{}{}
+			}
+		}
+		if len(revokedNodes) > 0 {
+			snap.revokedNodes = revokedNodes
+		}
+	}
+
+	subSecrets := activeSubSecrets(sec, nowMs)
+	indexTokens := len(subSecrets) > 0
+
+	var bundleTokens map[[32]byte][]bundleTokenEntry
+	var subTokens map[[32]byte][]subTokenEntry
+	if indexTokens {
+		bundleTokens = make(map[[32]byte][]bundleTokenEntry)
+		subTokens = make(map[[32]byte][]subTokenEntry)
+	}
+	nodesBySignKey := make(map[[ed25519.PublicKeySize]byte][]nodeAuthEntry)
 
 	// Index active users first so user-level subscription tokens take
-	// precedence on a hypothetical collision.
+	// precedence on a hypothetical collision. In the same pass, index all
+	// EntityNode sign keys for O(1) mTLS auth and note whether any
+	// EntityResource exists for gateway seat projection.
 	for ek, fields := range ost.Entities {
-		if ek.Type != oplog.EntityUser {
-			continue
-		}
-		if ost.Revoked[ek] {
-			continue
-		}
-		if !userActive(fields) {
-			continue
-		}
-		uid := []byte(ek.ID)
-		if len(uid) != creds.UserIDSize {
-			continue
-		}
-		for _, ss := range subSecrets {
-			_, candidate, err := sync.SubToken(ss, uid, nil)
-			if err != nil || len(candidate) != subTokenEncodedLen {
+		switch ek.Type {
+		case oplog.EntityResource:
+			snap.hasResource = true
+		case oplog.EntityNode:
+			rawSK, has := fields[oplog.NodeSignKey]
+			if !has {
 				continue
 			}
-			var tokArr [subTokenEncodedLen]byte
-			copy(tokArr[:], candidate)
-			dig := tokenDigest(indexKey, candidate)
-			subTokens[dig] = append(subTokens[dig], subTokenEntry{
-				token:  tokArr,
-				userID: bytes.Clone(uid),
+			var pk []byte
+			if cbor.Unmarshal(rawSK, &pk) != nil || len(pk) != ed25519.PublicKeySize {
+				continue
+			}
+			var pkArr [ed25519.PublicKeySize]byte
+			copy(pkArr[:], pk)
+			role := sync.CallerNode
+			if rawRoles, hasR := fields[oplog.NodeRoles]; hasR {
+				var roles []string
+				if cbor.Unmarshal(rawRoles, &roles) == nil {
+					if slices.Contains(roles, config.RoleAuthority) {
+						role = sync.CallerPeerAuthority
+					}
+				}
+			}
+			nodesBySignKey[pkArr] = append(nodesBySignKey[pkArr], nodeAuthEntry{
+				id:      ek.ID,
+				idHex:   hex.EncodeToString([]byte(ek.ID)),
+				role:    role,
+				revoked: ost.Revoked[ek],
 			})
+		case oplog.EntityUser:
+			if !indexTokens || ost.Revoked[ek] || !userActive(fields) {
+				continue
+			}
+			uid := []byte(ek.ID)
+			if len(uid) != creds.UserIDSize {
+				continue
+			}
+			for _, ss := range subSecrets {
+				_, candidate, err := sync.SubToken(ss, uid, nil)
+				if err != nil || len(candidate) != subTokenEncodedLen {
+					continue
+				}
+				var tokArr [subTokenEncodedLen]byte
+				copy(tokArr[:], candidate)
+				dig := tokenDigest(indexKey, candidate)
+				subTokens[dig] = append(subTokens[dig], subTokenEntry{
+					token:  tokArr,
+					userID: bytes.Clone(uid),
+				})
+			}
 		}
+	}
+
+	if len(nodesBySignKey) > 0 {
+		for pk, entries := range nodesBySignKey {
+			if len(entries) > 1 {
+				slices.SortFunc(entries, func(a, b nodeAuthEntry) int {
+					return cmp.Compare(a.id, b.id)
+				})
+				nodesBySignKey[pk] = entries
+			}
+		}
+		snap.nodesBySignKey = nodesBySignKey
+	}
+
+	if !indexTokens {
+		return snap
 	}
 
 	// Index active devices of active users for both bundle_token and sub_token.
@@ -243,6 +320,39 @@ func userActive(fields map[uint64]cbor.RawMessage) bool {
 		return false
 	}
 	return status == 1
+}
+
+// matchNodeSignKey performs an O(1) lookup of an mTLS node or peer authority
+// certificate public key against the snapshot's EntityNode index. Revocation
+// of either the derived node ID or any entity carrying edPub takes precedence
+// and returns sync.ErrForbidden.
+func (snap *authoritySnapshot) matchNodeSignKey(edPub ed25519.PublicKey) (sync.Caller, error) {
+	if snap == nil || len(edPub) != ed25519.PublicKeySize {
+		return sync.Caller{}, sync.ErrUnauthorized
+	}
+	var derived string
+	if derivedID, err := creds.NodeID(edPub); err == nil {
+		derived = string(derivedID)
+		if _, rev := snap.revokedNodes[derived]; rev {
+			return sync.Caller{}, sync.ErrForbidden
+		}
+	}
+	var pk [ed25519.PublicKeySize]byte
+	copy(pk[:], edPub)
+	entries := snap.nodesBySignKey[pk]
+	if len(entries) == 0 {
+		return sync.Caller{}, sync.ErrUnauthorized
+	}
+	var match *nodeAuthEntry
+	for i := range entries {
+		if entries[i].revoked {
+			return sync.Caller{}, sync.ErrForbidden
+		}
+		if match == nil || (derived != "" && entries[i].id == derived) {
+			match = &entries[i]
+		}
+	}
+	return sync.Caller{Role: match.role, ID: match.idHex}, nil
 }
 
 // matchBundleToken performs an O(1) keyed-hash lookup followed by constant-time

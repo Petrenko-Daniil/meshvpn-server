@@ -78,6 +78,15 @@ type BundleRequest struct {
 	// field 18 over mTLS for nodes; never placed in Ops.
 	AuthorityList []byte
 	Secrets       SecretsSnapshot
+
+	// Unexported fast-path hints populated by Server.serveGetBundle.
+	// preFilteredNodeOps indicates RawOps already passed the node bundle
+	// allowlist and decode check (nodeCandidateOps). seatProjection supplies
+	// a cached SeatProjection for DefaultCompiler.gatewaySeats so repeated
+	// node bundle fetches avoid re-decoding the full oplog; snapshots are
+	// still fetched live per resource.
+	preFilteredNodeOps bool
+	seatProjection     *oplog.SeatProjection
 }
 
 // SubscriptionRequest carries the inputs passed to Compiler.CompileSubscription.

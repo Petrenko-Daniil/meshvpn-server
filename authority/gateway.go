@@ -43,21 +43,30 @@ func (s StoreSnapshots) Snapshot(resourceID []byte) (*extsub.ExternalSubSnapshot
 // ops, snapshots come from c.Snapshots. Without Snapshots there are none.
 // A snapshot that does not open leaves its resource undelivered.
 func (c *DefaultCompiler) gatewaySeats(req BundleRequest) ([]compile.GatewaySeat, error) {
-	if c.Snapshots == nil || len(req.RawOps) == 0 {
+	if c.Snapshots == nil {
 		return nil, nil
 	}
-	ch := chain.New()
-	for i, raw := range req.Chain {
-		if _, err := ch.Add(raw); err != nil {
-			return nil, fmt.Errorf("authority: gateway seats: chain aum[%d]: %w", i, err)
+	proj := req.seatProjection
+	if proj == nil {
+		if len(req.RawOps) == 0 {
+			return nil, nil
 		}
+		ch := chain.New()
+		for i, raw := range req.Chain {
+			if _, err := ch.Add(raw); err != nil {
+				return nil, fmt.Errorf("authority: gateway seats: chain aum[%d]: %w", i, err)
+			}
+		}
+		set := oplog.NewSet()
+		for _, raw := range req.RawOps {
+			_, _ = set.Add(raw) // invalid copies are ignored by the evaluator as well
+		}
+		ev := oplog.NewEvaluator(ch, set, hlc.FromUint64(req.NowHLC))
+		proj = ev.Seats()
 	}
-	set := oplog.NewSet()
-	for _, raw := range req.RawOps {
-		_, _ = set.Add(raw) // invalid copies are ignored by the evaluator as well
+	if len(proj.Seats) == 0 {
+		return nil, nil
 	}
-	ev := oplog.NewEvaluator(ch, set, hlc.FromUint64(req.NowHLC))
-	proj := ev.Seats()
 	snaps := map[string]*extsub.ExternalSubSnapshot{}
 	for _, sv := range proj.Seats {
 		k := string(sv.Resource)
