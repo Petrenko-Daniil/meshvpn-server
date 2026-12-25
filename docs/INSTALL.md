@@ -11,11 +11,18 @@ All examples below use RFC 5737 / RFC 3849 documentation IP addresses and placeh
 
 ## 1. Build binaries
 
-From the umbrella workspace root:
+From the umbrella workspace root (using `go.work`). On a fresh clone, fetch the pinned engine sources once first:
 
 ```sh
+./engine/third_party/fetch.sh   # or: make engine-src
+
 # Admin laptop CLI
 cd core && CGO_ENABLED=0 go build -trimpath -o ../bin/meshctl ./cmd/meshctl
+
+# Client CLI (needed for device key generation and enrollment)
+cd ../client && GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
+  go build -trimpath -tags 'with_utls,with_quic,with_xhttp,with_wireguard,with_awg,with_gvisor' \
+  -o ../bin/meshvpn ./cmd/meshvpn
 
 # Server daemon (Linux amd64)
 cd ../server && GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
@@ -23,7 +30,7 @@ cd ../server && GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
   -o ../bin/meshd ./cmd/meshd
 ```
 
-Copy `bin/meshd`, `server/deploy/install.sh`, and `server/deploy/meshd.service` to VPS 1. Keep `bin/meshctl` and `server/deploy/bootstrap-admin.sh` on your laptop.
+Copy `bin/meshd`, `server/deploy/install.sh`, and `server/deploy/meshd.service` to VPS 1. Keep `bin/meshctl` and `server/deploy/bootstrap-admin.sh` on your laptop, and copy `bin/meshvpn` to each Linux client device.
 
 ---
 
@@ -123,7 +130,7 @@ generates zero recovery keys. `owner.key` (step 1) is the network's entire root 
 lost or compromised, there is currently no way to ever sign a new chain mutation for this network
 again (new devices, revocations, key rotation) — already-enrolled devices keep working, but the
 network can never change. ADR-0045 proposes a recovery-key quorum for this; it is not yet
-implemented. `meshd backup`/`meshd restore` (`docs/CONTROL_PLANE.md` §7) backs up the *server's*
+implemented. `meshd backup`/`meshd restore` ([BACKUP.md](BACKUP.md), `docs/CONTROL_PLANE.md` §7) backs up the *server's*
 own state (`key_dir`, `data_dir`, the authority secrets file) and does not cover `owner.key` at
 all, by design, since `owner.key` must never leave the admin laptop (see above). The only
 mitigation available right now is to back up `owner.key` separately yourself — an ordinary,
@@ -140,7 +147,9 @@ This runs:
 7. `meshctl authority secrets export --out ./authority-secrets.json` (derives `cred_secret`, `pseudo_secret`, and `sub_secret` into a `0600` JSON file without printing secrets)
 8. `meshctl device invite` and `meshctl bundle export` (when `--device-box-key` is supplied; manual devices use `meshctl sub export`)
 
-The device invite is printed as a `meshvpn-invite:` URI and written to `./first-device.invite.json` (mode `0600`, `--invite-out`). The invite carries the device's `bundle_token`, a bearer secret: hand it only to the device owner. For later devices: `meshctl device invite --device <device_id> [--out FILE]`.
+To get an enrollment invite and offline bundle for the first device in this same step, first run `meshvpn keygen --json` on that device and pass `--device-box-key <box_public_key>` to `bootstrap-admin.sh`. Without `--device-box-key`, the command above creates a **manual** device (`--manual`) and prints no invite and exports no bundle (use `meshctl sub export` for manual devices).
+
+When `--device-box-key` is supplied, the device invite is printed as a `meshvpn-invite:` URI and written to `./first-device.invite.json` (mode `0600`, `--invite-out`), and the offline bundle is written to `./first-device.bundle` (`--bundle-out`). The invite carries the device's `bundle_token`, a bearer secret: hand it only to the device owner. For later devices: `meshctl device invite --device <device_id> [--out FILE]`.
 
 **On the single combined `authority,node` VPS of section 2, `meshvpn enroll '<invite>'` only works on the admin's own laptop (through the SSH tunnel of section 4).** Per ADR-0031 §2.5 the authority's control-plane listener is bound to loopback (`127.0.0.1:8443`) whenever it runs on a public-facing `entry` node, and `install.sh` refuses `--public-sub-listen` on an entry node (section 5's public subscription listener needs a separate, non-entry authority). So there is no `--client-authority-url` a second device could reach: the loopback address answers only on the VPS itself, and the public IP has nothing listening on that port. Do not tell a second device to `meshvpn enroll` against the public IP; it will time out.
 
@@ -161,16 +170,16 @@ The device invite is printed as a `meshvpn-invite:` URI and written to `./first-
    ./bin/meshctl bundle export --audience device --id <device_id> --out ./device2.bundle
    ```
 3. Copy only `device2.bundle` to the second device (the invite JSON is not needed for this path; keep it only if you want the `network_id`/`device_id`/`bundle_token` it records). Any out-of-band transport works: the bundle is signed and the device's own key already encrypts its credentials inside it, so the transport does not need to be secret or trusted.
-4. On the second device, bring the tunnel up directly from the bundle file — this never calls the authority's HTTP API:
+4. On the second device, bring the tunnel up directly from the bundle file (as root/`sudo` on Linux, using the same state directory where `meshvpn keygen` created `device.key`) — this never calls the authority's HTTP API:
    ```sh
-   meshvpn up --bundle ./device2.bundle \
+   sudo meshvpn up --bundle ./device2.bundle \
      --network-id <network_id> --device-id <device_id>
    ```
    `--network-id` and `--device-id` are only needed this first time, to pin what the bundle is allowed to enroll into; once `meshvpn up` has verified and installed it, later runs of `meshvpn up` (and the background bundle updater) use the stored state and need neither flag nor `--bundle` again. The background updater then tries to reach an authority for newer bundles on its own schedule and degrades gracefully (it logs and retries) when none of the device's known authority addresses are reachable — the already-installed bundle keeps the device connected either way; see "Devices that were offline during the move" below for the same behavior during an authority migration.
 
 This is the same `--bundle`/`--network-id`/`--device-id` path `meshvpn up` already documents in its own `-h` output; it needs no code change, only using it instead of `enroll` for devices that cannot reach the authority. Use plain `meshvpn enroll '<invite>'` only for a device that truly can reach an authority address directly (a second, non-loopback authority per section 5, or the admin's own SSH-tunneled session).
 
-*(Before running `bootstrap-admin.sh`, also add your transport profiles with `meshctl --offline profile add`, e.g. `--id reality --protocol vless --param security=reality --param sni=www.example.com`, so exported bundles/subscriptions include them. `profile add` accepts only the parameter keys of `spec/bundle/README.md` §4.2.2 for the protocol; values that belong to the node are set with `meshctl node add` instead: Reality short ids with `--reality-short-id`, and AmneziaWG obfuscation (`jc`, `jmin`, `jmax`, `s1`, `s2`, `h1`..`h4`) with `--awg-obfs key=value`, because `meshd` reads them from the node record only.)*
+*(Transport profiles are required so exported bundles and subscriptions include endpoints. `meshctl --offline profile add` requires an initialized workspace: either add profiles right **after** `bootstrap-admin.sh` — and re-run `meshctl bundle export` if you already exported a bundle — or run `meshctl init` first, then `meshctl --offline profile add`, and then `bootstrap-admin.sh`, which reuses the existing workspace. For example: `meshctl --offline profile add --id reality --protocol vless --param security=reality --param sni=www.example.com`. `profile add` accepts only the parameter keys of `spec/bundle/README.md` §4.2.2 for the protocol; values that belong to the node are set with `meshctl node add` instead: Reality short ids with `--reality-short-id`, and AmneziaWG obfuscation (`jc`, `jmin`, `jmax`, `s1`, `s2`, `h1`..`h4`) with `--awg-obfs key=value`, because `meshd` reads them from the node record only.)*
 
 **Hysteria2 server name.** Each node's self-signed `hy2.crt` carries a random, neutral per-install DNS name chosen from several shapes (using neutral suffixes such as `.internal`, `.local`, `.lan`, `.localdomain`, `.home.arpa`, or a single-label hostname) as its Common Name and its only DNS subjectAltName (no project name). Hysteria2 profiles are authenticated by the `pinSHA256` / SPKI pin, not by the name: when a pin is set, the client skips the certificate chain and server-name checks and accepts the node only if the leaf public key matches the pin. The `sni` value is therefore not checked by pinned clients. It is sent in clear in the first QUIC packet, so an on-path filter can read it. Set a neutral name on the profile, for example `--param sni=www.example.com`. This needs no wire format change. Do not use an empty `sni` as a workaround: it falls back to the server address and is not tested. Older installs whose `hy2.crt` carries the legacy `meshvpn-hy2` name can migrate via `meshd renew-hy2-cert`, which keeps `hy2.key`, `hy2_public_key`, and `hy2_spki_sha256` unchanged (update the node's `--hy2-cert-sha256` afterwards).
 
@@ -197,10 +206,10 @@ ssh root@192.0.2.10 'chown meshd:meshd /etc/meshd/authority-secrets.json /etc/me
 
 *(If `meshd` was started earlier before `/etc/meshd/network_id` existed, `meshd run` logs `"waiting for network_id"` and begins serving automatically once `authority-secrets.json` and `network_id` are in place.)*
 
-On your laptop, open an SSH tunnel to the loopback authority listener, push all locally created AUMs and ops (`Genesis`, `AddKey`, `Network`, `Node`, `User`, `Device`, `TransportProfile`), and verify health:
+On your laptop, open an SSH tunnel to the loopback authority listener (using the port from `authority_listen` if not `8443`), push all locally created AUMs and ops (`Genesis`, `AddKey`, `Network`, `Node`, `User`, `Device`, `TransportProfile`), and verify health (pass `--state-dir` if you used a non-default one in section 3):
 
 ```sh
-ssh -N -L 8443:127.0.0.1:8443 admin@192.0.2.10 &
+ssh -N -L 8443:127.0.0.1:8443 root@192.0.2.10 &
 ./bin/meshctl sync push
 ./bin/meshctl status
 ```
@@ -241,7 +250,7 @@ A caller over its limit gets `HTTP 429 Too Many Requests` (`rate_limited`) with 
 
 ### Option A: Regular `node` (no authority role)
 
-On VPS 2 (`192.0.2.20` / `2001:db8::20`), install with `--role node` pointing at VPS 1's overlay authority URL:
+On VPS 2 (`192.0.2.20` / `2001:db8::20`), install with `--role node` pointing at VPS 1's overlay authority URL — **including VPS 1's secret `authority_api_path`** (new installs never serve the root, per ADR-0043). Note that section 2 bound VPS 1's authority listener to loopback `127.0.0.1:8443`; for VPS 2 to reach `100.64.0.1:8443`, VPS 1 must instead bind `--authority-listen 100.64.0.1:8443` with the overlay configured (see "Two-hop chains" below):
 
 ```sh
 sudo ./install.sh \
@@ -250,7 +259,7 @@ sudo ./install.sh \
   --role node \
   --entry \
   --overlay-addr 100.64.0.2 \
-  --node-authority "https://100.64.0.1:8443|signkey=2222222222222222222222222222222222222222222222222222222222222222|nodeid=1111111111111111111111111111111111111111111111111111111111111111" \
+  --node-authority "https://100.64.0.1:8443/<vps1_api_path>|signkey=2222222222222222222222222222222222222222222222222222222222222222|nodeid=1111111111111111111111111111111111111111111111111111111111111111" \
   --port 443/tcp \
   --port 8443/udp
 ```
@@ -270,7 +279,7 @@ Then on your laptop (via the tunnel to VPS 1):
 
 ### Option B: Second `authority` (dedicated or non-entry node)
 
-For high availability (ADR-0031), copy `authority-secrets.json` (`0600`, owner `meshd:meshd`) to `/etc/meshd/authority-secrets.json` on VPS 2 and deploy a dedicated authority (`--role authority` or `--role authority,node --no-entry`) with peer sync to VPS 1:
+For high availability (ADR-0031), copy `authority-secrets.json` (`0600`, owner `meshd:meshd`) to `/etc/meshd/authority-secrets.json` on VPS 2 and deploy a dedicated authority (`--role authority` or `--role authority,node --no-entry`) with peer sync to VPS 1 (include each authority's secret `authority_api_path`, per ADR-0043, and ensure VPS 1 listens on `100.64.0.1:8443` or another address reachable from VPS 2):
 
 ```sh
 sudo ./install.sh \
@@ -279,7 +288,7 @@ sudo ./install.sh \
   --secrets-file /etc/meshd/authority-secrets.json \
   --role authority \
   --authority-listen 192.0.2.20:8443 \
-  --authority-peer "https://100.64.0.1:8443|signkey=2222222222222222222222222222222222222222222222222222222222222222|nodeid=1111111111111111111111111111111111111111111111111111111111111111" \
+  --authority-peer "https://100.64.0.1:8443/<vps1_api_path>|signkey=2222222222222222222222222222222222222222222222222222222222222222|nodeid=1111111111111111111111111111111111111111111111111111111111111111" \
   --port 8443/tcp
 ```
 
@@ -296,13 +305,13 @@ Then on your laptop (never copying `owner.key` to VPS 2):
   --role authority \
   --overlay 100.64.0.2
 
-# 3. Add VPS 2 to your local meshctl authority list, push chain/ops, and check convergence
-./bin/meshctl authority add --url https://192.0.2.20:8443 --sign-key <vps2_sign_key> --node-id <vps2_node_id>
+# 3. Add VPS 2 to your local meshctl authority list (with its secret api_path), push chain/ops, and check convergence
+./bin/meshctl authority add --url https://192.0.2.20:8443/<vps2_api_path> --sign-key <vps2_sign_key> --node-id <vps2_node_id>
 ./bin/meshctl sync push
 ./bin/meshctl status
 ```
 
-To also push from VPS 1 to VPS 2, re-run `install.sh` on VPS 1 adding `--authority-peer "https://192.0.2.20:8443|signkey=<vps2_sign_key>|nodeid=<vps2_node_id>"`.
+To also push from VPS 1 to VPS 2, re-run `install.sh` on VPS 1 adding `--authority-peer "https://192.0.2.20:8443/<vps2_api_path>|signkey=<vps2_sign_key>|nodeid=<vps2_node_id>"`.
 
 **Public subscription listener (optional, non-entry authorities only).** To expose `GET {sub}/v1/sub/{token}` (or `GET /v1/sub/{token}` on legacy configs) on a separate TLS 1.3 port on a dedicated or non-entry authority, pass `--public-sub-listen ADDR`. Non-loopback addresses require an operator-provided certificate and key via `--tls-cert-path PATH` and `--tls-key-path PATH` (both must be set together; both are written to `config.json` and preserved across reinstalls when omitted):
 

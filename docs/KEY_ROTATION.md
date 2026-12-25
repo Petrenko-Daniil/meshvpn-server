@@ -25,7 +25,7 @@ This document describes what `server/` actually supports for rotating each key, 
 
 ## Reload and signals
 
-- `meshd run` only traps `SIGINT` and `SIGTERM`. There is **no** `SIGHUP` handler and **no** hot reload for `config.json`, `key_dir`, or `authority-secrets.json`.
+- `meshd run` traps `SIGINT`, `SIGTERM`, and `SIGHUP`. `SIGHUP` is caught and ignored (so the default OS disposition does not terminate the daemon; it logs `"SIGHUP received; ignoring (config reload requires restart; TLS certs auto-reload)"`). There is **no** hot reload for `config.json`, `key_dir`, or `authority-secrets.json`.
 - `keys.LoadKeys` and `config.LoadAuthoritySecretsFile` run once at process startup. Both reject any private file whose permissions have group or other bits set (`mode & 0o077 != 0`; use `0600`).
 - Only `authority.tls_cert_path` / `authority.tls_key_path` reload automatically while `meshd` is running (`fileCertReloader` in `server/authority/tls_reload.go`).
 
@@ -130,7 +130,7 @@ If you must manually replace one of these files (losing compatibility with the o
 
 ## 6. Authority secrets (`authority.secrets_file` / `authority.secrets`)
 
-Secrets are loaded once at startup (`cmd/meshd/main.go`); there is **no** hot reload and **no** `SIGHUP` handler. `authority.secret_gen` in `config.json` and `secret_gen` in `secrets_file` must not conflict when both are non-zero.
+Secrets are loaded once at startup (`cmd/meshd/main.go`); there is **no** hot reload (`SIGHUP` is caught and ignored with a log message). `authority.secret_gen` in `config.json` and `secret_gen` in `secrets_file` must not conflict when both are non-zero.
 
 All secret hex values are 64 lowercase hex characters (32 bytes). `secrets_file` must have mode `0600` (no group/other bits).
 

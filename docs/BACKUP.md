@@ -68,7 +68,18 @@ sudo -u meshd sqlite3 /var/tmp/state.db.bak "PRAGMA integrity_check;"
 
 Confirm the output is exactly `ok`, then archive `/var/tmp/state.db.bak` (saved as `state.db`) together with `/etc/meshd`, `/var/lib/meshd/keys`, and any optional files (`node/`, `extsub/`, `authority/first_seq.json`), and delete the temporary copy.
 
-`meshd` itself has no built-in backup or export subcommand.
+### Option C: Built-in `meshd backup` and `meshd restore`
+
+`meshd` provides built-in `backup` and `restore` subcommands (`cmd/meshd/backup.go`, `docs/PILOT.md` §9):
+
+```sh
+meshd backup  --config /etc/meshd/config.json /secure/path/meshd-backup.tar
+meshd restore --config /etc/meshd/config.json /secure/path/meshd-backup.tar
+```
+
+- `backup` writes a mode-`0600` tar archive containing a consistent SQLite snapshot of `data_dir/authority/state.db`, every regular file in `key_dir`, and `authority.secrets_file` (when configured). It never overwrites an existing archive and fails if `authority.secrets` is inline in `config.json` or if `key_dir` contains symlinks or subdirectories.
+- `backup` does **not** include `config.json` or `network_id_file` — back those up separately.
+- `restore` unpacks into a staging directory, checks SQLite integrity, and refuses to overwrite non-empty state, existing key files, or an existing `secrets_file`. Restored files adopt the owner of their target directories.
 
 ## Verifying a backup before relying on it
 

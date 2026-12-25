@@ -447,8 +447,12 @@ main() {
     log "  1. Copy secrets and network_id to the VPS (owner meshd, mode 0600):"
     log "     scp ${SECRETS_OUT:-./authority-secrets.json} ${NETWORK_ID_OUT:-./network_id} root@<VPS_IP>:/etc/meshd/"
     log "     ssh root@<VPS_IP> 'chown meshd:meshd /etc/meshd/authority-secrets.json /etc/meshd/network_id && chmod 0600 /etc/meshd/authority-secrets.json && systemctl start meshd'"
+    local tunnel_port="8443"
+    if [[ "$AUTHORITY_URL" =~ ^https://(\[[^]]+\]|[^:/]+):([0-9]+)(/|$) ]]; then
+      tunnel_port="${BASH_REMATCH[2]}"
+    fi
     log "  2. If the authority listens on 127.0.0.1, open an SSH tunnel from this laptop:"
-    log "     ssh -N -L 8443:127.0.0.1:8443 root@<VPS_IP>"
+    log "     ssh -N -L ${tunnel_port}:127.0.0.1:${tunnel_port} root@<VPS_IP>"
     log "  3. Push initial trust chain and ops, then verify health:"
     log "     ${MESHCTL_BIN} --state-dir ${resolved_dir} sync push"
     log "     ${MESHCTL_BIN} --state-dir ${resolved_dir} status"
@@ -460,7 +464,7 @@ main() {
     log "    meshvpn enroll '<invite above>'   (or: meshvpn enroll ${INVITE_OUT:-<invite file>})"
   fi
   if [[ "$bundle_exported" -eq 1 ]]; then
-    log "  - Or import ${BUNDLE_OUT} on your client device offline: meshvpn up --bundle ${BUNDLE_OUT}"
+    log "  - Or import ${BUNDLE_OUT} on your client device offline: meshvpn up --bundle ${BUNDLE_OUT} --network-id ${network_id} --device-id ${device_id}"
   fi
 }
 
