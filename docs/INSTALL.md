@@ -118,14 +118,17 @@ export MESHCTL_PASSPHRASE="choose-a-strong-passphrase"
   --network-id-out ./network_id
 ```
 
-**No root-key recovery today.** The command below does not pass `--recovery`, so `meshctl init`
+**No root-key recovery today.** The command above does not pass `--recovery`, so `meshctl init`
 generates zero recovery keys. `owner.key` (step 1) is the network's entire root of trust: if it is
 lost or compromised, there is currently no way to ever sign a new chain mutation for this network
 again (new devices, revocations, key rotation) — already-enrolled devices keep working, but the
 network can never change. ADR-0045 proposes a recovery-key quorum for this; it is not yet
-implemented. Back up `owner.key` itself (e.g. the
-`meshd backup`/`meshd restore` procedure in `docs/CONTROL_PLANE.md` §7) as the only mitigation
-available right now.
+implemented. `meshd backup`/`meshd restore` (`docs/CONTROL_PLANE.md` §7) backs up the *server's*
+own state (`key_dir`, `data_dir`, the authority secrets file) and does not cover `owner.key` at
+all, by design, since `owner.key` must never leave the admin laptop (see above). The only
+mitigation available right now is to back up `owner.key` separately yourself — an ordinary,
+securely stored copy of the file on the admin laptop — since nothing server-side can substitute
+for it.
 
 This runs:
 1. `meshctl init` (creates offline `owner.key`, admin key, and `Network` op; prints `network_id`, e.g. `7777...`)
