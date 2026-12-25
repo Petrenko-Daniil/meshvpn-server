@@ -208,7 +208,8 @@ func (s *Server) newPeerTransport(ctx context.Context) (*httpPeerTransport, erro
 	}
 	dialer := &net.Dialer{Timeout: authorityConnectTimeout}
 	tr := &http.Transport{
-		DialContext: dialer.DialContext,
+		DialContext:         dialer.DialContext,
+		TLSHandshakeTimeout: authorityConnectTimeout,
 		TLSClientConfig: &tls.Config{
 			MinVersion:         tls.VersionTLS13,
 			Certificates:       []tls.Certificate{cert},
@@ -219,7 +220,8 @@ func (s *Server) newPeerTransport(ctx context.Context) (*httpPeerTransport, erro
 		},
 	}
 	webpkiTr := &http.Transport{
-		DialContext: dialer.DialContext,
+		DialContext:         dialer.DialContext,
+		TLSHandshakeTimeout: authorityConnectTimeout,
 		TLSClientConfig: &tls.Config{
 			MinVersion:   tls.VersionTLS13,
 			Certificates: []tls.Certificate{cert},

@@ -24,8 +24,11 @@ const (
 	authorityListVersion     = 1
 	maxAuthorityListFileSize = 1 << 20
 	authorityConnectTimeout  = 5 * time.Second
-	authorityRoundTimeout    = 3 * time.Minute
-	authorityRotateInterval  = time.Hour
+	// authorityResponseHeaderTimeout bounds the wait for response headers only;
+	// response bodies are not limited by it.
+	authorityResponseHeaderTimeout = 10 * time.Second
+	authorityRoundTimeout          = 3 * time.Minute
+	authorityRotateInterval        = time.Hour
 )
 
 type authorityCandidate struct {

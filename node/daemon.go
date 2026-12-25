@@ -685,6 +685,10 @@ func computeNextChangeUnix(ns *bundle.NodeSlots, compilerNext, nowSec int64) int
 	return best
 }
 
+// authorityTLSHandshakeTimeout bounds the TLS handshake with an authority.
+// It is a variable only so tests can shorten it.
+var authorityTLSHandshakeTimeout = authorityConnectTimeout
+
 func (d *Daemon) fetchBundle(ctx context.Context, cand authorityCandidate, req *sync.GetBundleRequest) (*sync.GetBundleResponse, error) {
 	peer := cand.peer
 	raw, err := req.Encode()
@@ -705,9 +709,14 @@ func (d *Daemon) fetchBundle(ctx context.Context, cand authorityCandidate, req *
 			return verifyAuthorityConn(cs, peer)
 		}
 	}
+	// A peer that accepts TCP and then stays silent must not hold the node
+	// for the whole client timeout: bound the handshake and the wait for
+	// response headers so the next authority is tried promptly.
 	tr := &http.Transport{
-		DialContext:     (&net.Dialer{Timeout: authorityConnectTimeout}).DialContext,
-		TLSClientConfig: tlsCfg,
+		DialContext:           (&net.Dialer{Timeout: authorityConnectTimeout}).DialContext,
+		TLSClientConfig:       tlsCfg,
+		TLSHandshakeTimeout:   authorityTLSHandshakeTimeout,
+		ResponseHeaderTimeout: authorityResponseHeaderTimeout,
 	}
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, Timeout: 30 * time.Second}
