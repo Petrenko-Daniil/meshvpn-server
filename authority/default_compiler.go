@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"slices"
 	gosync "sync"
 	"sync/atomic"
@@ -36,8 +39,10 @@ type DefaultCompiler struct {
 	// delivery of external seats (ADR-0032 §6); nil delivers none.
 	Snapshots SnapshotSource
 
-	buildMu  gosync.Mutex
-	cachedBC atomic.Pointer[cachedBundleCompiler]
+	buildMu      gosync.Mutex
+	buildGen     uint64
+	buildFlights map[bcFlightKey]*bcFlight
+	cachedBC     atomic.Pointer[cachedBundleCompiler]
 }
 
 type bundleCompilerKey struct {
@@ -53,14 +58,46 @@ type bundleCompilerKey struct {
 	pseudoSecret    [32]byte
 }
 
+type bcFlightKey struct {
+	key           bundleCompilerKey
+	overlayDigest [sha256.Size]byte
+	sinkDigest    [sha256.Size]byte
+	timerSec      int64 // nowUnixSec when hasTimerPlan(st), else 0
+}
+
+type bcFlight struct {
+	done  chan struct{}
+	entry *cachedBundleCompiler
+	err   error
+}
+
+type compileFlight struct {
+	done chan struct{}
+	view *bundle.ClientView
+	dc   *bundle.DeviceCreds
+	err  error
+}
+
 type cachedBundleCompiler struct {
 	key          bundleCompilerKey
 	chains       []compile.Chain // cloned snapshot of Overlay.Chains (only field read by compile.ChainPaths)
 	probeSink    *bundle.ProbeSink
 	hasTimerPlan bool
 	nowUnixSec   int64
-	mu           gosync.Mutex // compile.BundleCompiler lazily mutates nodeKeys/awgBooks
-	bc           *compile.BundleCompiler
+
+	// idle holds reusable *compile.BundleCompiler instances because
+	// compile.BundleCompiler lazily mutates nodeKeys/awgBooks. Unlike
+	// sync.Pool, a bounded freelist survives GC cycles so newBC is not rerun
+	// after every collection; different devices still compile concurrently
+	// without holding poolMu.
+	poolMu  gosync.Mutex
+	idle    []*compile.BundleCompiler
+	maxIdle int
+	newBC   func() (*compile.BundleCompiler, error)
+
+	// flightMu guards only the in-flight map for single-flight per devID.
+	flightMu gosync.Mutex
+	flights  map[string]*compileFlight
 }
 
 func (e *cachedBundleCompiler) matches(key bundleCompilerKey, ov *compile.Overlay, sink *bundle.ProbeSink, nowUnixSec int64) bool {
@@ -71,10 +108,133 @@ func (e *cachedBundleCompiler) matches(key bundleCompilerKey, ov *compile.Overla
 		(!e.hasTimerPlan || e.nowUnixSec == nowUnixSec)
 }
 
+func (e *cachedBundleCompiler) acquireBC() (*compile.BundleCompiler, error) {
+	e.poolMu.Lock()
+	if n := len(e.idle); n > 0 {
+		bc := e.idle[n-1]
+		e.idle[n-1] = nil
+		e.idle = e.idle[:n-1]
+		e.poolMu.Unlock()
+		return bc, nil
+	}
+	e.poolMu.Unlock()
+	return e.newBC()
+}
+
+func (e *cachedBundleCompiler) releaseBC(bc *compile.BundleCompiler) {
+	e.poolMu.Lock()
+	if len(e.idle) < e.maxIdle {
+		e.idle = append(e.idle, bc)
+	}
+	e.poolMu.Unlock()
+}
+
+func (e *cachedBundleCompiler) runCompile(devID []byte) (*bundle.ClientView, *bundle.DeviceCreds, error) {
+	bc, err := e.acquireBC()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer e.releaseBC(bc)
+	return bc.Compile(devID)
+}
+
+// compile returns the compiled ClientView and DeviceCreds for devID.
+// Different devIDs compile concurrently using separate BundleCompiler
+// instances from e.pool; concurrent calls for the same devID are coalesced
+// via single-flight. Returned structs are shallow copies so callers may set
+// top-level fields (AuthorityList, BundleToken) without racing.
 func (e *cachedBundleCompiler) compile(devID []byte) (*bundle.ClientView, *bundle.DeviceCreds, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.bc.Compile(devID)
+	devKey := string(devID)
+	e.flightMu.Lock()
+	if f, ok := e.flights[devKey]; ok {
+		e.flightMu.Unlock()
+		<-f.done
+		if f.err != nil {
+			return nil, nil, f.err
+		}
+		vc := *f.view
+		dcc := *f.dc
+		return &vc, &dcc, nil
+	}
+	if e.flights == nil {
+		e.flights = make(map[string]*compileFlight)
+	}
+	f := &compileFlight{done: make(chan struct{})}
+	e.flights[devKey] = f
+	e.flightMu.Unlock()
+
+	var view *bundle.ClientView
+	var dc *bundle.DeviceCreds
+	var err error
+	defer func() {
+		e.flightMu.Lock()
+		f.view = view
+		f.dc = dc
+		f.err = err
+		delete(e.flights, devKey)
+		close(f.done)
+		e.flightMu.Unlock()
+	}()
+	view, dc, err = e.runCompile(devID)
+	if err != nil {
+		return nil, nil, err
+	}
+	vc := *view
+	dcc := *dc
+	return &vc, &dcc, nil
+}
+
+func cloneProbeSink(s *bundle.ProbeSink) *bundle.ProbeSink {
+	if s == nil {
+		return nil
+	}
+	ps := *s
+	ps.Address = bytes.Clone(s.Address)
+	ps.Paths = slices.Clone(s.Paths)
+	return &ps
+}
+
+func writeLenBytes(h io.Writer, b []byte) {
+	var lenBuf [8]byte
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(b)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write(b)
+}
+
+func digestOverlayChains(chains []compile.Chain) [sha256.Size]byte {
+	h := sha256.New()
+	var lenBuf [8]byte
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(chains)))
+	_, _ = h.Write(lenBuf[:])
+	for _, ch := range chains {
+		writeLenBytes(h, ch.Entry)
+		writeLenBytes(h, ch.Exit)
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+func digestProbeSink(s *bundle.ProbeSink) [sha256.Size]byte {
+	h := sha256.New()
+	if s == nil {
+		_, _ = h.Write([]byte{0})
+	} else {
+		var hdr [3]byte
+		hdr[0] = 1
+		binary.LittleEndian.PutUint16(hdr[1:], s.Port)
+		_, _ = h.Write(hdr[:])
+		writeLenBytes(h, s.Address)
+		var lenBuf [8]byte
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(s.Paths)))
+		_, _ = h.Write(lenBuf[:])
+		for _, p := range s.Paths {
+			writeLenBytes(h, []byte(p))
+		}
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum
 }
 
 func cloneOverlayChains(ov *compile.Overlay) []compile.Chain {
@@ -144,29 +304,88 @@ func (c *DefaultCompiler) bundleCompiler(st *compile.State, sec SecretsSnapshot,
 	if entry := c.cachedBC.Load(); entry.matches(key, c.Overlay, c.ProbeSink, nowUnixSec) {
 		return entry, nil
 	}
+	chains := cloneOverlayChains(c.Overlay)
+	var ovSnap *compile.Overlay
+	if c.Overlay != nil {
+		ovSnap = &compile.Overlay{Chains: chains}
+	}
+	sinkSnap := cloneProbeSink(c.ProbeSink)
+	hasTimer := hasTimerPlan(st)
+	var timerSec int64
+	if hasTimer {
+		timerSec = nowUnixSec
+	}
+	fk := bcFlightKey{
+		key:           key,
+		overlayDigest: digestOverlayChains(chains),
+		sinkDigest:    digestProbeSink(sinkSnap),
+		timerSec:      timerSec,
+	}
+
 	c.buildMu.Lock()
-	defer c.buildMu.Unlock()
-	if entry := c.cachedBC.Load(); entry.matches(key, c.Overlay, c.ProbeSink, nowUnixSec) {
+	if entry := c.cachedBC.Load(); entry.matches(key, ovSnap, sinkSnap, nowUnixSec) {
+		c.buildMu.Unlock()
 		return entry, nil
 	}
-	chains := cloneOverlayChains(c.Overlay)
-	vin, err := c.viewInput(st, bundle.VariantLogical)
-	if err != nil {
+	if f, ok := c.buildFlights[fk]; ok {
+		c.buildMu.Unlock()
+		<-f.done
+		return f.entry, f.err
+	}
+	if c.buildFlights == nil {
+		c.buildFlights = make(map[bcFlightKey]*bcFlight)
+	}
+	c.buildGen++
+	myGen := c.buildGen
+	f := &bcFlight{done: make(chan struct{})}
+	c.buildFlights[fk] = f
+	c.buildMu.Unlock()
+
+	var entry *cachedBundleCompiler
+	var err error
+	defer func() {
+		c.buildMu.Lock()
+		f.entry = entry
+		f.err = err
+		delete(c.buildFlights, fk)
+		if err == nil && entry != nil && myGen == c.buildGen {
+			c.cachedBC.Store(entry)
+		}
+		close(f.done)
+		c.buildMu.Unlock()
+	}()
+
+	vin := defaultViewInput(bundle.VariantLogical)
+	vin.ProbeSink = sinkSnap
+	paths, pathErr := compile.ChainPaths(st, ovSnap)
+	if pathErr != nil {
+		err = fmt.Errorf("authority: chain paths: %w", pathErr)
 		return nil, err
 	}
-	bc, err := compile.NewBundleCompiler(st, issuerSecretsFromSnapshot(sec, nowMs), vin, nowUnixSec)
-	if err != nil {
-		return nil, fmt.Errorf("authority: new bundle compiler: %w", err)
+	vin.Paths = paths
+	issuerSec := issuerSecretsFromSnapshot(sec, nowMs)
+	newBC := func() (*compile.BundleCompiler, error) {
+		bc, bcErr := compile.NewBundleCompiler(st, issuerSec, vin, nowUnixSec)
+		if bcErr != nil {
+			return nil, fmt.Errorf("authority: new bundle compiler: %w", bcErr)
+		}
+		return bc, nil
 	}
-	entry := &cachedBundleCompiler{
+	bc, bcErr := newBC()
+	if bcErr != nil {
+		err = bcErr
+		return nil, err
+	}
+	entry = &cachedBundleCompiler{
 		key:          key,
 		chains:       chains,
 		probeSink:    vin.ProbeSink,
-		hasTimerPlan: hasTimerPlan(st),
+		hasTimerPlan: hasTimer,
 		nowUnixSec:   nowUnixSec,
-		bc:           bc,
+		idle:         []*compile.BundleCompiler{bc},
+		maxIdle:      max(runtime.GOMAXPROCS(0)*2, 4),
+		newBC:        newBC,
 	}
-	c.cachedBC.Store(entry)
 	return entry, nil
 }
 
