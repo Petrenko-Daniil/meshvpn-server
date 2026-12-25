@@ -1546,7 +1546,7 @@ func (s *Server) authenticateRequest(r *http.Request, allowBearer bool) (sync.Ca
 
 func (s *Server) authenticateDeviceBearer(r *http.Request) (*deviceAuth, error) {
 	tok := parseBearerToken(r.Header.Get("Authorization"))
-	if tok == "" {
+	if len(tok) != bundleTokenEncodedLen {
 		return nil, sync.ErrUnauthorized
 	}
 	snap, err := s.snapshot(s.cfg.Clock.Now())
@@ -1623,6 +1623,9 @@ func (s *Server) authenticateRequestWithDevice(r *http.Request, allowBearer bool
 
 	if allowBearer {
 		if tok := parseBearerToken(r.Header.Get("Authorization")); tok != "" {
+			if len(tok) != bundleTokenEncodedLen {
+				return sync.Caller{}, nil, sync.ErrUnauthorized
+			}
 			snap, err := s.snapshot(s.cfg.Clock.Now())
 			if err != nil {
 				return sync.Caller{}, nil, sync.ErrUnavailable
