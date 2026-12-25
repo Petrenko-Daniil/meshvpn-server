@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -145,6 +146,7 @@ type Server struct {
 	// metaMu serializes firstSeq file write leadership and coordinates group
 	// commit; never acquire mu while holding metaMu.
 	compileConfigDigest string
+	secretsDigest       string // guarded by mu
 	metaMu              gosync.Mutex
 	metaCond            *gosync.Cond
 	persistedVer        uint64
@@ -293,10 +295,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	cfgDigest := compileConfigDigest(cfg.Compiler)
+	secDigest := secretsConfigDigest(cfg.Secrets)
 	firstSeq := make(map[string]uint64)
 	firstIssuedAt := make(map[string]int64)
 	if cfg.DataDir != "" {
-		firstSeq, firstIssuedAt = loadFirstSeqFile(filepath.Join(cfg.DataDir, firstSeqFileName), cfg.NetworkID, cfgDigest, cfg.BundleTTL.Milliseconds(), cfg.Logger)
+		firstSeq, firstIssuedAt = loadFirstSeqFile(filepath.Join(cfg.DataDir, firstSeqFileName), cfg.NetworkID, cfgDigest, secDigest, cfg.BundleTTL.Milliseconds(), cfg.Logger)
 	}
 
 	s := &Server{
@@ -308,6 +311,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		subPaths:            subPaths,
 		site:                site,
 		secrets:             cfg.Secrets,
+		secretsDigest:       secDigest,
 		lastSeq:             make(map[string]uint64),
 		firstSeq:            firstSeq,
 		firstIssuedAt:       firstIssuedAt,
@@ -348,8 +352,10 @@ func (s *Server) PopStore() *pop.Store { return s.popStore }
 
 // UpdateSecrets updates the authority's active secret generation material.
 func (s *Server) UpdateSecrets(sec SecretsSnapshot) {
+	secDigest := secretsConfigDigest(sec)
 	s.mu.Lock()
 	s.secrets = sec
+	s.secretsDigest = secDigest
 	s.secretsVer++
 	s.secretsVerAtomic.Store(s.secretsVer)
 	// Invalidate firstSeq so callers holding pre-rotation bundles receive a
@@ -1318,11 +1324,13 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 	}
 	s.mu.Lock()
 	changed := false
-	curIssued, hasCur := s.firstIssuedAt[audKey]
-	if _, ok := s.firstSeq[audKey]; !ok || !hasCur || (curIssued == firstIssuedAt && !bundleFresh(nowMs, curIssued, halfTTLMs)) {
-		s.firstSeq[audKey] = seq
-		s.firstIssuedAt[audKey] = nowMs
-		changed = true
+	if s.secretsVer == secVer {
+		curIssued, hasCur := s.firstIssuedAt[audKey]
+		if _, ok := s.firstSeq[audKey]; !ok || !hasCur || (curIssued == firstIssuedAt && !bundleFresh(nowMs, curIssued, halfTTLMs)) {
+			s.firstSeq[audKey] = seq
+			s.firstIssuedAt[audKey] = nowMs
+			changed = true
+		}
 	}
 	var ver uint64
 	if changed && s.cfg.DataDir != "" {
@@ -2254,6 +2262,7 @@ type persistedFirstSeq struct {
 	Version       int               `json:"version"`
 	NetworkID     string            `json:"network_id"`
 	ConfigDigest  string            `json:"config_digest,omitempty"`
+	SecretsDigest string            `json:"secrets_digest,omitempty"`
 	BundleTTLMs   int64             `json:"bundle_ttl_ms,omitempty"`
 	FirstSeq      map[string]uint64 `json:"first_seq"`
 	FirstIssuedAt map[string]int64  `json:"first_issued_at,omitempty"`
@@ -2261,6 +2270,38 @@ type persistedFirstSeq struct {
 
 func bundleFresh(nowMs, issuedAtMs, halfTTLMs int64) bool {
 	return halfTTLMs > 0 && nowMs >= issuedAtMs && nowMs-issuedAtMs < halfTTLMs
+}
+
+// secretsConfigDigest returns an irreversible SHA-256 digest of all
+// bundle-affecting secret generation parameters and active secret material so
+// rotating secrets across restarts resets persisted firstSeq without writing
+// secrets or secret metadata to first_seq.json or logs.
+func secretsConfigDigest(sec SecretsSnapshot) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte("meshvpn/authority/first_seq/secrets/v1\x00"))
+	var u64 [8]byte
+	for _, v := range []uint64{sec.SecretGen, sec.GRotatedAtUnix, sec.GGraceSec} {
+		binary.LittleEndian.PutUint64(u64[:], v)
+		_, _ = h.Write(u64[:])
+	}
+	writeKey := func(present bool, key *[32]byte) {
+		if !present || key == nil {
+			_, _ = h.Write([]byte{0})
+			return
+		}
+		_, _ = h.Write([]byte{1})
+		_, _ = h.Write(key[:])
+	}
+	writeKey(sec.HasCredSecret, &sec.CredSecret)
+	writeKey(sec.PrevCredSecret != nil, sec.PrevCredSecret)
+	writeKey(sec.HasPseudoSecret, &sec.PseudoSecret)
+	writeKey(sec.HasSubSecret, &sec.SubSecret)
+	writeKey(sec.PrevSubSecret != nil, sec.PrevSubSecret)
+	writeKey(sec.HasExtsubSecret, &sec.ExtsubSecret)
+	writeKey(sec.PrevExtsubSecret != nil, sec.PrevExtsubSecret)
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return "v1:" + hex.EncodeToString(sum[:])
 }
 
 func compileConfigDigest(c Compiler) string {
@@ -2285,7 +2326,7 @@ func compileConfigDigest(c Compiler) string {
 	return "default:" + hex.EncodeToString(sum[:])
 }
 
-func loadFirstSeqFile(path string, netID chain.Hash, cfgDigest string, bundleTTLMs int64, log *slog.Logger) (map[string]uint64, map[string]int64) {
+func loadFirstSeqFile(path string, netID chain.Hash, cfgDigest, secDigest string, bundleTTLMs int64, log *slog.Logger) (map[string]uint64, map[string]int64) {
 	emptySeq := make(map[string]uint64)
 	emptyIssued := make(map[string]int64)
 	f, err := os.Open(path) //nolint:gosec // G304: authority-configured DataDir path
@@ -2321,6 +2362,10 @@ func loadFirstSeqFile(path string, netID chain.Hash, cfgDigest string, bundleTTL
 	}
 	if st.ConfigDigest != cfgDigest {
 		log.Info("authority: compile config changed, resetting persisted first_seq", "path", path)
+		return emptySeq, emptyIssued
+	}
+	if st.SecretsDigest != secDigest {
+		log.Info("authority: secrets changed, resetting persisted first_seq", "path", path)
 		return emptySeq, emptyIssued
 	}
 	if st.BundleTTLMs != bundleTTLMs {
@@ -2372,6 +2417,7 @@ func (s *Server) persistFirstSeq(ver uint64) {
 		target := s.firstSeqVer
 		seqSnap := maps.Clone(s.firstSeq)
 		issuedSnap := maps.Clone(s.firstIssuedAt)
+		secDigest := s.secretsDigest
 		s.mu.Unlock()
 
 		s.metaMu.Lock()
@@ -2380,7 +2426,7 @@ func (s *Server) persistFirstSeq(ver uint64) {
 		}
 		s.metaMu.Unlock()
 
-		err := s.writeFirstSeqSnapshot(seqSnap, issuedSnap, writeFn)
+		err := s.writeFirstSeqSnapshot(seqSnap, issuedSnap, secDigest, writeFn)
 
 		s.metaMu.Lock()
 		if err == nil && target > s.persistedVer {
@@ -2396,12 +2442,13 @@ func (s *Server) persistFirstSeq(ver uint64) {
 	s.metaMu.Unlock()
 }
 
-func (s *Server) writeFirstSeqSnapshot(snap map[string]uint64, issuedSnap map[string]int64, writeFn func(path string, data []byte) error) error {
+func (s *Server) writeFirstSeqSnapshot(snap map[string]uint64, issuedSnap map[string]int64, secDigest string, writeFn func(path string, data []byte) error) error {
 	path := filepath.Join(s.cfg.DataDir, firstSeqFileName)
 	data, err := json.Marshal(persistedFirstSeq{
 		Version:       firstSeqFileVersion,
 		NetworkID:     hex.EncodeToString(s.cfg.NetworkID[:]),
 		ConfigDigest:  s.compileConfigDigest,
+		SecretsDigest: secDigest,
 		BundleTTLMs:   s.cfg.BundleTTL.Milliseconds(),
 		FirstSeq:      snap,
 		FirstIssuedAt: issuedSnap,
