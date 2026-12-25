@@ -6,11 +6,13 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -522,5 +524,44 @@ func TestIdentityHeaders(t *testing.T) {
 		"x-device-model": "server-gw", "Accept-Language": "en"}
 	if fmt.Sprint(id.Headers) != fmt.Sprint(want) || id.UserAgent != fetch.UserAgentThrone {
 		t.Fatalf("identity = %+v", id)
+	}
+}
+
+func TestFetcherSanitizesJoinedErrorsInLogsAndResult(t *testing.T) {
+	const secretTok = "AUTH_FETCH_SECRET_TOK_999" //nolint:gosec // G101: fake test token
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	clk := &clock{t: time.Unix(1_700_000_000, 0)}
+	st := NewMemStore(clk)
+	f, err := New(Config{
+		Self:      nodeA,
+		NetworkID: netID,
+		Clock:     clk,
+		Rand:      rand.NewChaCha8([32]byte{1}),
+		Store:     st,
+		Secrets:   SecretsFunc(func(uint64) ([]byte, error) { return secret, nil }),
+		Parser:    CoreParser{},
+		Logger:    logger,
+		HTTP: func(context.Context, string, fetch.Options) (fetch.RawResponse, error) {
+			return fetch.RawResponse{}, errors.Join(
+				errors.New("first failure"),
+				&url.Error{Op: "Get", URL: "https://provider.example.test/sub/" + secretTok, Err: errors.New("dial boom")},
+			)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := source(t, extsub.ExternalSourcePayload{URL: "https://provider.example.test/sub/" + secretTok}, 0)
+	got := f.Refresh(context.Background(), res)
+	if got.Err == nil {
+		t.Fatal("expected error from Refresh")
+	}
+	if strings.Contains(got.Err.Error(), secretTok) {
+		t.Fatalf("Result.Err leaked secret token: %q", got.Err.Error())
+	}
+	if strings.Contains(logBuf.String(), secretTok) {
+		t.Fatalf("Fetcher logger leaked secret token: %q", logBuf.String())
 	}
 }

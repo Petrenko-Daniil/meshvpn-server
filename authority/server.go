@@ -1139,11 +1139,27 @@ func (s *Server) warnLargeBundle(aud sync.Audience, size int) {
 	if size <= bundleSizeWarnBytes {
 		return
 	}
+	audID := hex.EncodeToString(aud.ID)
+	if aud.Kind == sync.AudienceDevice {
+		// Pseudonymize device_id with the per-process random indexKey so device
+		// identities and bundle-fetch timestamps are never correlated in logs.
+		audID = "dev:" + shortKeyedAudienceID(s.indexKey, aud.ID)
+	}
 	s.log.Warn("authority bundle response is large",
 		"audience_kind", aud.Kind,
-		"audience_id", hex.EncodeToString(aud.ID),
+		"audience_id", audID,
 		"bytes", size,
 		"limit_bytes", sync.MaxGetBundleResponseBytes)
+}
+
+func shortKeyedAudienceID(key [32]byte, id []byte) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte("meshvpn/authority/log/device/v1\x00"))
+	_, _ = h.Write(key[:])
+	_, _ = h.Write(id)
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return hex.EncodeToString(sum[:8])
 }
 
 func mapPopError(err error) error {

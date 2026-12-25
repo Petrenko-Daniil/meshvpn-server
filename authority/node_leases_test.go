@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"log/slog"
 	"net/netip"
 	"path/filepath"
+	"strings"
 	gosync "sync"
 	"testing"
 	"time"
@@ -141,7 +143,10 @@ func TestNodeBundleWith20kAWGSlotsFitsLimit(t *testing.T) {
 func TestWarnLargeBundle(t *testing.T) {
 	t.Parallel()
 	var buf bytes.Buffer
-	s := &Server{log: slog.New(slog.NewTextHandler(&buf, nil))}
+	s := &Server{
+		log:      slog.New(slog.NewTextHandler(&buf, nil)),
+		indexKey: [32]byte{0x42},
+	}
 	aud := sync.Audience{Kind: sync.AudienceNode, ID: []byte{1}}
 	s.warnLargeBundle(aud, bundleSizeWarnBytes)
 	if buf.Len() != 0 {
@@ -150,6 +155,18 @@ func TestWarnLargeBundle(t *testing.T) {
 	s.warnLargeBundle(aud, bundleSizeWarnBytes+1)
 	if !bytes.Contains(buf.Bytes(), []byte("level=WARN")) {
 		t.Fatalf("no warning above the threshold: %q", buf.String())
+	}
+
+	buf.Reset()
+	rawDevID := bytes.Repeat([]byte{0xde, 0xad, 0xbe, 0xef}, 4)
+	devAud := sync.Audience{Kind: sync.AudienceDevice, ID: rawDevID}
+	s.warnLargeBundle(devAud, bundleSizeWarnBytes+1)
+	out := buf.String()
+	if !strings.Contains(out, "level=WARN") || !strings.Contains(out, "dev:") {
+		t.Fatalf("expected pseudonymized device warning, got %q", out)
+	}
+	if strings.Contains(out, fmt.Sprintf("%x", rawDevID)) {
+		t.Fatalf("warnLargeBundle leaked raw device_id in logs: %q", out)
 	}
 }
 

@@ -89,8 +89,8 @@ func TestContractApplyDefaultsJitterFollowsShortInterval(t *testing.T) {
 	if c.Node.PollJitter.Duration() != time.Second {
 		t.Fatalf("jitter for 2s poll = %v, want 1s (half the interval)", c.Node.PollJitter.Duration())
 	}
-	if c.Node.LogLevel != "warn" {
-		t.Fatalf("node log level default = %q, want warn", c.Node.LogLevel)
+	if c.Node.LogLevel != "fatal" {
+		t.Fatalf("node log level default = %q, want fatal", c.Node.LogLevel)
 	}
 
 	explicit := &Config{Node: &NodeConfig{PollInterval: Duration(2 * time.Second), PollJitter: Duration(time.Millisecond)}}

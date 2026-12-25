@@ -349,7 +349,7 @@ func renderRule(r map[string]any, seatPorts map[string]uint16, gwPort uint16, en
 // inbound on 127.0.0.1:gwPort.
 func (p boxPlan) rawConfig(logLevel string, gwPort uint16) (json.RawMessage, error) {
 	if logLevel == "" {
-		logLevel = "warn"
+		logLevel = "fatal"
 	}
 	outbounds := []any{map[string]any{"type": "direct", "tag": directOutboundTag}}
 	if p.ExtGuard {

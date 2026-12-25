@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -902,6 +903,24 @@ func TestRedactionInErrorsAndLogs(t *testing.T) {
 	}
 	if got := RedactURL("://bad-secret-token"); got != "<redacted-url>" {
 		t.Errorf("RedactURL(invalid) = %q, want <redacted-url>", got)
+	}
+}
+
+func TestSanitizeErrorJoinedMultiErrors(t *testing.T) {
+	t.Parallel()
+	const (
+		tokA = "SECRET_JOIN_TOKEN_A" //nolint:gosec // G101: fake test token
+		tokB = "SECRET_JOIN_TOKEN_B" //nolint:gosec // G101: fake test token
+	)
+	uErrA := &url.Error{Op: "Get", URL: "https://example.test/sub/" + tokA + "?k=1", Err: errors.New("fail-a")}
+	uErrB := &url.Error{Op: "Get", URL: "https://example.test/sub/" + tokB + "?k=2", Err: errors.New("fail-b")}
+	joined := SanitizeError(errors.Join(uErrA, uErrB))
+	msg := joined.Error()
+	if strings.Contains(msg, tokA) || strings.Contains(msg, tokB) {
+		t.Fatalf("SanitizeError leaked token in joined error: %q", msg)
+	}
+	if !strings.Contains(msg, "https://example.test/<redacted>") {
+		t.Fatalf("expected redacted URL in joined error: %q", msg)
 	}
 }
 

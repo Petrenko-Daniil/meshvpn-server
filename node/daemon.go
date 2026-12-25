@@ -740,7 +740,7 @@ func (d *Daemon) fetchBundle(ctx context.Context, cand authorityCandidate, req *
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, sync.MaxGetBundleResponseBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, config.SanitizeError(err)
 	}
 	if len(body) > sync.MaxGetBundleResponseBytes {
 		return nil, sync.ErrPayloadTooLarge

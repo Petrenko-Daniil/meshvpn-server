@@ -95,6 +95,31 @@ type Config struct {
 	Overlay *OverlayConfig `json:"overlay,omitempty"`
 }
 
+// String redacts authority secrets, secret base paths, and peer URL paths.
+func (c Config) String() string {
+	return fmt.Sprintf("Config{roles=%v network_id=%s has_authority=%t has_node=%t}",
+		c.Roles, c.NetworkID, c.Authority != nil, c.Node != nil)
+}
+
+// GoString redacts like String.
+func (c Config) GoString() string { return c.String() }
+
+// LogValue redacts authority secrets, secret base paths, and peer URL paths.
+func (c Config) LogValue() slog.Value {
+	attrs := []slog.Attr{
+		slog.Any("roles", c.Roles),
+		slog.String("network_id", c.NetworkID),
+		slog.String("log_level", c.LogLevel),
+	}
+	if c.Authority != nil {
+		attrs = append(attrs, slog.Any("authority", *c.Authority))
+	}
+	if c.Node != nil {
+		attrs = append(attrs, slog.Any("node", *c.Node))
+	}
+	return slog.GroupValue(attrs...)
+}
+
 // AuthorityConfig configures the authority role.
 type AuthorityConfig struct {
 	ListenAddr          string            `json:"listen_addr"`
@@ -132,6 +157,28 @@ type AuthorityConfig struct {
 	// address and paths; listen_addr only supplies the port. Nil falls back
 	// to node.probe_sink of the same meshd.
 	ProbeSink *ProbeSinkConfig `json:"probe_sink,omitempty"`
+}
+
+// String redacts secret base paths, inline secrets, and peer URL paths.
+func (a AuthorityConfig) String() string {
+	return fmt.Sprintf("AuthorityConfig{listen=%s peers=%d api_paths=%d sub_paths=%d has_secrets=%t}",
+		a.ListenAddr, len(a.Peers), len(a.APIPaths), len(a.SubPaths), a.Secrets != nil)
+}
+
+// GoString redacts like String.
+func (a AuthorityConfig) GoString() string { return a.String() }
+
+// LogValue redacts secret base paths, inline secrets, and peer URL paths.
+func (a AuthorityConfig) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("listen_addr", a.ListenAddr),
+		slog.String("public_sub_listen_addr", a.PublicSubListenAddr),
+		slog.Any("peers", a.Peers),
+		slog.Int("api_paths_count", len(a.APIPaths)),
+		slog.Int("sub_paths_count", len(a.SubPaths)),
+		slog.Uint64("secret_gen", a.SecretGen),
+		slog.Bool("has_secrets", a.Secrets != nil),
+	)
 }
 
 // AuthoritySecrets holds authority secret keys (hex-encoded 32-byte values)
@@ -214,6 +261,25 @@ type NodeConfig struct {
 	ExtProbeTarget string `json:"ext_probe_target,omitempty"`
 }
 
+// String redacts authority URL secret base paths.
+func (n NodeConfig) String() string {
+	return fmt.Sprintf("NodeConfig{is_entry=%t authorities=%d log_level=%s}",
+		n.IsEntry, len(n.Authorities), n.LogLevel)
+}
+
+// GoString redacts like String.
+func (n NodeConfig) GoString() string { return n.String() }
+
+// LogValue redacts authority URL secret base paths.
+func (n NodeConfig) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.Bool("is_entry", n.IsEntry),
+		slog.String("overlay_addr", n.OverlayAddr),
+		slog.Any("authorities", n.Authorities),
+		slog.String("log_level", n.LogLevel),
+	)
+}
+
 // Hy2MasqueradeConfig configures the optional HTTP/3 response served to
 // unauthenticated probes on Hysteria2 inbounds.
 type Hy2MasqueradeConfig struct {
@@ -287,8 +353,11 @@ func (c *Config) ApplyDefaults() {
 				c.Node.PollJitter = c.Node.PollInterval / 2
 			}
 		}
+		// Default the embedded data-plane engine to "fatal" so per-connection
+		// errors (e.g. client source IPs on handshake failures, destination
+		// domains on dial failures) are never emitted unless explicitly enabled.
 		if c.Node.LogLevel == "" {
-			c.Node.LogLevel = "warn"
+			c.Node.LogLevel = "fatal"
 		}
 	}
 }
