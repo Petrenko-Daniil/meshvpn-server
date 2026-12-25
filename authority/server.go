@@ -168,6 +168,13 @@ type Server struct {
 	nodeOpCacheMu gosync.Mutex
 	nodeOpCache   *nodeOpCache
 
+	// seatProjCache caches oplog.SeatProjection for DefaultCompiler node
+	// bundles when Snapshots != nil so gateway seat evaluation does not
+	// re-decode the full oplog on every node bundle fetch; leaf lock, never
+	// acquire mu or snapMu while holding seatProjMu.
+	seatProjMu    gosync.Mutex
+	seatProjCache *seatProjCache
+
 	// authListCache caches candidate EntityAuthorityList ops and the winning
 	// valid op bytes (ADR-0042); leaf lock, never acquire mu or snapMu while
 	// holding authListMu.
@@ -1231,15 +1238,6 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 		return nil, err
 	}
 	chainState, _ := s.cfg.Store.ChainState(head)
-	// Node bundles carry only allowlisted ops; device bundles only need raw ops
-	// for the seat projection of gateway exits (ADR-0032 §6) when a snapshot
-	// source is active.
-	var rawOps [][]byte
-	if dc, ok := s.cfg.Compiler.(*DefaultCompiler); ok && dc.Snapshots == nil && req.Audience.Kind == sync.AudienceNode {
-		rawOps = s.nodeCandidateOps(opsDig, opCount)
-	} else if s.needsRawOps(req.Audience.Kind) {
-		rawOps = s.rawOps()
-	}
 
 	// §4.4 rule 3: monotonic Seq across authorities.
 	s.mu.Lock()
@@ -1249,11 +1247,43 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 	secVer := s.secretsVer
 	s.mu.Unlock()
 
-	var compiled *compile.State
+	var (
+		compiled    *compile.State
+		hasResource bool
+		haveSnap    bool
+	)
 	if snap, snapErr := s.snapshot(nowMs); snapErr == nil && snap != nil &&
 		snap.key.hasHead && snap.key.chainHead == head && snap.key.opsDigest == opsDig &&
 		snap.key.secretsVer == secVer && s.snapshotMatchesKey(snap.key, nowMs) {
 		compiled = snap.compiledState
+		hasResource = snap.hasResource
+		haveSnap = true
+	}
+
+	// Node bundles carry only allowlisted ops; gateway seats (ADR-0032 §6)
+	// reuse a cached SeatProjection when a snapshot source is active while
+	// snapshots themselves are still fetched live per resource.
+	var (
+		rawOps             [][]byte
+		preFilteredNodeOps bool
+		seatProj           *oplog.SeatProjection
+	)
+	if dc, ok := s.cfg.Compiler.(*DefaultCompiler); ok && req.Audience.Kind == sync.AudienceNode {
+		rawOps = s.nodeCandidateOps(opsDig, opCount)
+		preFilteredNodeOps = true
+		if dc.Snapshots != nil {
+			if haveSnap && !hasResource {
+				seatProj = &oplog.SeatProjection{Network: bytes.Clone(s.cfg.NetworkID[:])}
+			} else {
+				var spErr error
+				seatProj, spErr = s.seatProjectionCached(head, opsDig, opCount, nowMs, chainPath)
+				if spErr != nil {
+					return nil, spErr
+				}
+			}
+		}
+	} else if s.needsRawOps(req.Audience.Kind) {
+		rawOps = s.rawOps()
 	}
 
 	b, err := s.cfg.Compiler.CompileBundle(ctx, BundleRequest{
@@ -1262,17 +1292,19 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 			Kind: req.Audience.Kind,
 			ID:   bytes.Clone(req.Audience.ID),
 		},
-		Seq:           seq,
-		NowHLC:        nowHLC,
-		NotAfter:      notAfterHLC,
-		Chain:         chainPath,
-		ChainHead:     head,
-		ChainState:    chainState,
-		OplogState:    ost,
-		CompiledState: compiled,
-		RawOps:        rawOps,
-		AuthorityList: authListRaw,
-		Secrets:       sec,
+		Seq:                seq,
+		NowHLC:             nowHLC,
+		NotAfter:           notAfterHLC,
+		Chain:              chainPath,
+		ChainHead:          head,
+		ChainState:         chainState,
+		OplogState:         ost,
+		CompiledState:      compiled,
+		RawOps:             rawOps,
+		AuthorityList:      authListRaw,
+		Secrets:            sec,
+		preFilteredNodeOps: preFilteredNodeOps,
+		seatProjection:     seatProj,
 	})
 	if err != nil {
 		return nil, err
@@ -1587,7 +1619,8 @@ func (s *Server) authenticateRequestWithDevice(r *http.Request, allowBearer bool
 		}
 		kid := chain.KeyIDOf(chain.KeyTypeEd25519, edPub)
 
-		if head, hasHead := s.cfg.Store.ChainHead(); hasHead {
+		head, hasHead := s.cfg.Store.ChainHead()
+		if hasHead {
 			if cs, ok := s.cfg.Store.ChainState(head); ok {
 				if _, rev := cs.Revoked(kid); rev {
 					return sync.Caller{}, nil, sync.ErrForbidden
@@ -1601,42 +1634,22 @@ func (s *Server) authenticateRequestWithDevice(r *http.Request, allowBearer bool
 			}
 		}
 
-		if ost, err := s.oplogState(); err == nil && ost != nil {
-			if derivedID, dErr := creds.NodeID(edPub); dErr == nil {
-				if ost.Revoked[oplog.EntityKey{Type: oplog.EntityNode, ID: string(derivedID)}] {
-					return sync.Caller{}, nil, sync.ErrForbidden
-				}
-			}
-			for ek, fields := range ost.Entities {
-				if ek.Type != oplog.EntityNode {
-					continue
-				}
-				rawSK, has := fields[oplog.NodeSignKey]
-				if !has {
-					continue
-				}
-				var pk []byte
-				if cbor.Unmarshal(rawSK, &pk) == nil && bytes.Equal(pk, edPub) {
-					if ost.Revoked[ek] {
-						return sync.Caller{}, nil, sync.ErrForbidden
-					}
-					role := sync.CallerNode
-					if rawRoles, hasR := fields[oplog.NodeRoles]; hasR {
-						var roles []string
-						if cbor.Unmarshal(rawRoles, &roles) == nil {
-							for _, rn := range roles {
-								if rn == config.RoleAuthority {
-									role = sync.CallerPeerAuthority
-									break
-								}
-							}
-						}
-					}
-					return sync.Caller{Role: role, ID: hex.EncodeToString([]byte(ek.ID))}, nil, nil
-				}
-			}
+		anonCaller := sync.Caller{Role: sync.CallerAnonymous, ID: "ip:" + rateLimitIP(remoteHost(r.RemoteAddr))}
+		if !hasHead {
+			return anonCaller, nil, sync.ErrUnauthorized
 		}
-		return sync.Caller{Role: sync.CallerAnonymous, ID: "ip:" + rateLimitIP(remoteHost(r.RemoteAddr))}, nil, sync.ErrUnauthorized
+		snap, err := s.snapshot(s.cfg.Clock.Now())
+		if err != nil {
+			return sync.Caller{}, nil, sync.ErrUnavailable
+		}
+		caller, authErr := snap.matchNodeSignKey(edPub)
+		if authErr == nil {
+			return caller, nil, nil
+		}
+		if errors.Is(authErr, sync.ErrForbidden) {
+			return sync.Caller{}, nil, sync.ErrForbidden
+		}
+		return anonCaller, nil, sync.ErrUnauthorized
 	}
 
 	if allowBearer {
@@ -1687,6 +1700,340 @@ type nodeOpCache struct {
 	skip      map[oplog.Hash]struct{}
 	kept      map[oplog.Hash]keptNodeOp
 	rawOps    [][]byte
+}
+
+type seatProjKey struct {
+	head       chain.Hash
+	opsDigest  crypto.Hash
+	opCount    uint64
+	stateDig   crypto.Hash
+	nowUnixSec int64
+}
+
+type seatProjCache struct {
+	key  seatProjKey
+	proj *oplog.SeatProjection
+}
+
+// seatProjectionCached evaluates oplog.Evaluator.Seats() over the full store
+// and caches the result until chain head, ops digest, op count, state digest,
+// or the Unix second (for SeatNotAfter expiry) changes. External subscription
+// snapshots are never cached here and are fetched live in gatewaySeats.
+func (s *Server) seatProjectionCached(head chain.Hash, opsDig crypto.Hash, opCount uint64, nowMs int64, chainPath [][]byte) (*oplog.SeatProjection, error) {
+	now := hlc.New(nowMs, 0)
+	stateDig, err := s.cfg.Store.StateDigest(now)
+	if err != nil {
+		return nil, sync.ErrUnavailable
+	}
+	nowUnixSec := nowMs / 1000
+	if nowUnixSec < 0 {
+		nowUnixSec = 0
+	}
+	key := seatProjKey{
+		head:       head,
+		opsDigest:  opsDig,
+		opCount:    opCount,
+		stateDig:   stateDig,
+		nowUnixSec: nowUnixSec,
+	}
+
+	s.seatProjMu.Lock()
+	if c := s.seatProjCache; c != nil && c.key == key {
+		proj := c.proj
+		s.seatProjMu.Unlock()
+		return proj, nil
+	}
+	s.seatProjMu.Unlock()
+
+	ch := chain.New()
+	for i, raw := range chainPath {
+		if _, err := ch.Add(raw); err != nil {
+			return nil, fmt.Errorf("authority: gateway seats: chain aum[%d]: %w", i, err)
+		}
+	}
+	set := oplog.NewSet()
+	for _, raw := range s.rawOps() {
+		_, _ = set.Add(raw)
+	}
+	proj := oplog.NewEvaluator(ch, set, now).Seats()
+
+	headAfter, hasHead := s.cfg.Store.ChainHead()
+	opsDigAfter, errOps := s.cfg.Store.OpsDigest()
+	opCountAfter := s.cfg.Store.OpCount()
+	stateDigAfter, errState := s.cfg.Store.StateDigest(now)
+	if hasHead && errOps == nil && errState == nil &&
+		headAfter == head && opsDigAfter == opsDig && opCountAfter == opCount && stateDigAfter == stateDig {
+		s.seatProjMu.Lock()
+		s.seatProjCache = &seatProjCache{key: key, proj: proj}
+		s.seatProjMu.Unlock()
+	}
+	return proj, nil
+}
+
+// peekOpEntityType extracts Op.Body.Entity.Type (CBOR path root[9][1][1]) from
+// a canonical definite-length CBOR op without running full schema validation.
+// It returns (0, false) on any unexpected encoding so callers fall back to
+// oplog.Decode.
+func peekOpEntityType(raw []byte) (uint8, bool) {
+	n, pos, ok := cborReadHeader(raw, 0, 5)
+	if !ok {
+		return 0, false
+	}
+	var (
+		prev  uint64
+		found bool
+		typ   uint8
+	)
+	for i := range n {
+		k, p, ok := cborReadUint(raw, pos)
+		if !ok || (i > 0 && k <= prev) {
+			return 0, false
+		}
+		prev = k
+		if k == 9 {
+			t, next, ok := peekBodyEntityType(raw, p)
+			if !ok {
+				return 0, false
+			}
+			typ = t
+			found = true
+			pos = next
+			continue
+		}
+		next, ok := cborSkipItem(raw, p, 0)
+		if !ok {
+			return 0, false
+		}
+		pos = next
+	}
+	if !found || pos != len(raw) {
+		return 0, false
+	}
+	return typ, true
+}
+
+func peekBodyEntityType(b []byte, pos int) (uint8, int, bool) {
+	n, pos, ok := cborReadHeader(b, pos, 5)
+	if !ok {
+		return 0, 0, false
+	}
+	var (
+		prev  uint64
+		found bool
+		typ   uint8
+	)
+	for i := range n {
+		k, p, ok := cborReadUint(b, pos)
+		if !ok || (i > 0 && k <= prev) {
+			return 0, 0, false
+		}
+		prev = k
+		if k == 1 {
+			t, next, ok := peekEntityRefType(b, p)
+			if !ok {
+				return 0, 0, false
+			}
+			typ = t
+			found = true
+			pos = next
+			continue
+		}
+		next, ok := cborSkipItem(b, p, 0)
+		if !ok {
+			return 0, 0, false
+		}
+		pos = next
+	}
+	if !found {
+		return 0, 0, false
+	}
+	return typ, pos, true
+}
+
+func peekEntityRefType(b []byte, pos int) (uint8, int, bool) {
+	n, pos, ok := cborReadHeader(b, pos, 5)
+	if !ok {
+		return 0, 0, false
+	}
+	var (
+		prev  uint64
+		found bool
+		typ   uint8
+	)
+	for i := range n {
+		k, p, ok := cborReadUint(b, pos)
+		if !ok || (i > 0 && k <= prev) {
+			return 0, 0, false
+		}
+		prev = k
+		if k == 1 {
+			v, next, ok := cborReadUint(b, p)
+			if !ok || v > 255 {
+				return 0, 0, false
+			}
+			typ = uint8(v)
+			found = true
+			pos = next
+			continue
+		}
+		next, ok := cborSkipItem(b, p, 0)
+		if !ok {
+			return 0, 0, false
+		}
+		pos = next
+	}
+	if !found {
+		return 0, 0, false
+	}
+	return typ, pos, true
+}
+
+func cborReadArg(b []byte, pos int) (major byte, val uint64, next int, ok bool) {
+	if pos >= len(b) {
+		return 0, 0, 0, false
+	}
+	ib := b[pos]
+	major = ib >> 5
+	ai := ib & 0x1f
+	pos++
+	switch {
+	case ai < 24:
+		return major, uint64(ai), pos, true
+	case ai == 24:
+		if pos+1 > len(b) {
+			return 0, 0, 0, false
+		}
+		return major, uint64(b[pos]), pos + 1, true
+	case ai == 25:
+		if pos+2 > len(b) {
+			return 0, 0, 0, false
+		}
+		return major, uint64(b[pos])<<8 | uint64(b[pos+1]), pos + 2, true
+	case ai == 26:
+		if pos+4 > len(b) {
+			return 0, 0, 0, false
+		}
+		v := uint64(b[pos])<<24 | uint64(b[pos+1])<<16 | uint64(b[pos+2])<<8 | uint64(b[pos+3])
+		return major, v, pos + 4, true
+	case ai == 27:
+		if pos+8 > len(b) {
+			return 0, 0, 0, false
+		}
+		v := uint64(b[pos])<<56 | uint64(b[pos+1])<<48 | uint64(b[pos+2])<<40 | uint64(b[pos+3])<<32 |
+			uint64(b[pos+4])<<24 | uint64(b[pos+5])<<16 | uint64(b[pos+6])<<8 | uint64(b[pos+7])
+		return major, v, pos + 8, true
+	default:
+		return 0, 0, 0, false
+	}
+}
+
+func cborReadHeader(b []byte, pos int, wantMajor byte) (uint64, int, bool) {
+	major, val, next, ok := cborReadArg(b, pos)
+	if !ok || major != wantMajor {
+		return 0, 0, false
+	}
+	return val, next, true
+}
+
+func cborReadUint(b []byte, pos int) (uint64, int, bool) {
+	return cborReadHeader(b, pos, 0)
+}
+
+const maxCBORPeekDepth = 16
+
+func cborSkipItem(b []byte, pos, depth int) (int, bool) {
+	if depth >= maxCBORPeekDepth {
+		return 0, false
+	}
+	if pos >= len(b) {
+		return 0, false
+	}
+	ib := b[pos]
+	major := ib >> 5
+	ai := ib & 0x1f
+	if major == 7 {
+		switch {
+		case ai < 24:
+			return pos + 1, true
+		case ai == 24:
+			if pos+2 > len(b) {
+				return 0, false
+			}
+			return pos + 2, true
+		case ai == 25:
+			if pos+3 > len(b) {
+				return 0, false
+			}
+			return pos + 3, true
+		case ai == 26:
+			if pos+5 > len(b) {
+				return 0, false
+			}
+			return pos + 5, true
+		case ai == 27:
+			if pos+9 > len(b) {
+				return 0, false
+			}
+			return pos + 9, true
+		default:
+			return 0, false
+		}
+	}
+	_, val, next, ok := cborReadArg(b, pos)
+	if !ok || next < 0 || next > len(b) {
+		return 0, false
+	}
+	rem := uint64(len(b) - next) //nolint:gosec // G115: next <= len(b) checked above
+	switch major {
+	case 0, 1:
+		return next, true
+	case 2, 3:
+		if val > rem {
+			return 0, false
+		}
+		return next + int(val), true //nolint:gosec // G115: val <= rem <= len(b)-next
+	case 4:
+		if val > rem {
+			return 0, false
+		}
+		p := next
+		for range val {
+			p, ok = cborSkipItem(b, p, depth+1)
+			if !ok {
+				return 0, false
+			}
+		}
+		return p, true
+	case 5:
+		if val > rem/2 {
+			return 0, false
+		}
+		p := next
+		for range val {
+			p, ok = cborSkipItem(b, p, depth+1)
+			if !ok {
+				return 0, false
+			}
+			p, ok = cborSkipItem(b, p, depth+1)
+			if !ok {
+				return 0, false
+			}
+		}
+		return p, true
+	case 6:
+		return cborSkipItem(b, next, depth+1)
+	default:
+		return 0, false
+	}
+}
+
+func isNodeAllowlistedEntity(typ uint8) bool {
+	switch typ {
+	case oplog.EntityNetwork, oplog.EntityNode, oplog.EntityTransportProfile:
+		return true
+	default:
+		return false
+	}
 }
 
 // nodeCandidateOps returns stored ops whose entity type passes the node bundle
@@ -1742,20 +2089,23 @@ func (s *Server) nodeCandidateOps(opsDig crypto.Hash, opCount uint64) [][]byte {
 			continue
 		}
 		raw := copies[0]
+		if typ, peekOK := peekOpEntityType(raw); peekOK && !isNodeAllowlistedEntity(typ) {
+			if hasCH {
+				c.skip[h] = struct{}{}
+			}
+			continue
+		}
 		op, err := oplog.Decode(raw)
 		if err != nil {
 			continue
 		}
-		switch op.Body.Entity.Type {
-		case oplog.EntityNetwork, oplog.EntityNode, oplog.EntityTransportProfile:
+		if isNodeAllowlistedEntity(op.Body.Entity.Type) {
 			if hasCH {
 				c.kept[h] = keptNodeOp{copiesHash: ch, raw: raw}
 			}
 			rawOps = append(rawOps, raw)
-		default:
-			if hasCH {
-				c.skip[h] = struct{}{}
-			}
+		} else if hasCH {
+			c.skip[h] = struct{}{}
 		}
 	}
 
