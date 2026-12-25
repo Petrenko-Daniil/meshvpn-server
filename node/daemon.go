@@ -15,6 +15,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/netip"
 	"strconv"
@@ -87,6 +88,8 @@ type Daemon struct {
 	hasLastGood     bool
 	nextChangeUnix  int64
 	recomputeFailed bool
+	authList        authorityListState
+	roundTimeout    time.Duration // defaults to authorityRoundTimeout; overridable in tests
 
 	rateLimitStreak  int
 	rateLimitBackoff time.Duration
@@ -190,7 +193,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.log.Warn("failed to restore persisted node state", "err", err)
 	}
 
-	if err := d.SyncOnce(ctx); err != nil {
+	if err := d.syncRound(ctx); err != nil {
 		d.log.Warn("initial node sync failed", "err", err)
 	}
 
@@ -208,11 +211,30 @@ func (d *Daemon) Run(ctx context.Context) error {
 			timer.Stop()
 			return nil
 		case <-tickCh:
-			if err := d.SyncOnce(ctx); err != nil {
+			if err := d.syncRound(ctx); err != nil {
 				d.log.Warn("node sync failed", "err", err)
 			}
 		}
 	}
+}
+
+// syncRound bounds one sync round to authorityRoundTimeout (ADR-0042 §1, §2.5)
+// so unresponsive first entries cannot starve later ones or delay local key and
+// window expiry enforcement.
+func (d *Daemon) syncRound(ctx context.Context) error {
+	timeout := d.roundTimeout
+	if timeout <= 0 {
+		timeout = authorityRoundTimeout
+	}
+	roundCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	err := d.SyncOnce(roundCtx)
+	if err != nil && roundCtx.Err() != nil && ctx.Err() == nil {
+		if rErr := d.recomputeIfDue(ctx); rErr != nil {
+			err = errors.Join(err, rErr)
+		}
+	}
+	return err
 }
 
 func (d *Daemon) nextWakeDelay() time.Duration {
@@ -369,13 +391,28 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 
 	// errs keeps every authority's failure: the last one alone (often an
 	// unreachable authority) would hide e.g. a compile error from another.
+	ordered := d.orderedAuthorities(d.cfg.Clock.Now())
+	if len(ordered) == 0 {
+		err := errors.New("node: no authorities available")
+		d.recordSyncOutcome(err)
+		if rErr := d.recomputeIfDue(ctx); rErr != nil {
+			return rErr
+		}
+		return err
+	}
 	var errs []error
-	for _, peer := range d.cfg.Authorities {
+	for i, cand := range ordered {
 		if ctx.Err() != nil {
+			d.recordTimedOutAuthorities(ordered, i)
 			return ctx.Err()
 		}
-		resp, err := d.fetchBundle(ctx, peer, req)
+		peer := cand.peer
+		resp, err := d.fetchBundle(ctx, cand, req)
 		if err != nil {
+			if ctx.Err() != nil {
+				d.recordTimedOutAuthorities(ordered, i+1)
+				return ctx.Err()
+			}
 			errs = append(errs, err)
 			continue
 		}
@@ -384,11 +421,16 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("node: authority %s reported stale", config.RedactURL(peer.URL)))
 			continue
 		case sync.BundleNotModified:
+			if localCopy == nil {
+				errs = append(errs, fmt.Errorf("node: authority %s returned not_modified without local bundle", config.RedactURL(peer.URL)))
+				continue
+			}
+			d.recordAuthoritySuccess(cand, d.cfg.Clock.Now())
 			err := d.recomputeIfDue(ctx)
 			d.recordSyncOutcome(err)
 			return err
 		case sync.BundleOK:
-			if err := d.processBundle(ctx, resp); err != nil {
+			if err := d.processBundleFrom(ctx, resp, &cand); err != nil {
 				errs = append(errs, fmt.Errorf("node: bundle from %s: %w", config.RedactURL(peer.URL), err))
 				continue
 			}
@@ -398,6 +440,7 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("node: unexpected GetBundle status %d from %s", resp.Status, config.RedactURL(peer.URL)))
 		}
 	}
+	d.clearTriedAuthorities()
 	joined := errors.Join(errs...)
 	d.recordSyncOutcome(joined)
 	// Even if all authorities are unreachable, enforce local K_N[g-1] and window expiry.
@@ -408,6 +451,10 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 }
 
 func (d *Daemon) processBundle(ctx context.Context, resp *sync.GetBundleResponse) error {
+	return d.processBundleFrom(ctx, resp, nil)
+}
+
+func (d *Daemon) processBundleFrom(ctx context.Context, resp *sync.GetBundleResponse, cand *authorityCandidate) error {
 	d.applyMu.Lock()
 	defer d.applyMu.Unlock()
 
@@ -441,6 +488,7 @@ func (d *Daemon) processBundle(ctx context.Context, resp *sync.GetBundleResponse
 		return fmt.Errorf("node: verify bundle: %w", err)
 	}
 	if ver.Result == bundle.ResultDuplicate {
+		d.applyBundleAuthorityList(ver, cand, nowMs)
 		return d.recomputeIfDueLocked(ctx)
 	}
 
@@ -478,6 +526,7 @@ func (d *Daemon) processBundle(ctx context.Context, resp *sync.GetBundleResponse
 	if err := d.saveState(resp.Bundle, local, resp.OpsDigest, knownOpCount); err != nil {
 		d.log.Warn("failed to persist node state", "err", err)
 	}
+	d.applyBundleAuthorityList(ver, cand, nowMs)
 	return nil
 }
 
@@ -636,7 +685,8 @@ func computeNextChangeUnix(ns *bundle.NodeSlots, compilerNext, nowSec int64) int
 	return best
 }
 
-func (d *Daemon) fetchBundle(ctx context.Context, peer config.AuthorityPeer, req *sync.GetBundleRequest) (*sync.GetBundleResponse, error) {
+func (d *Daemon) fetchBundle(ctx context.Context, cand authorityCandidate, req *sync.GetBundleRequest) (*sync.GetBundleResponse, error) {
+	peer := cand.peer
 	raw, err := req.Encode()
 	if err != nil {
 		return nil, err
@@ -645,15 +695,19 @@ func (d *Daemon) fetchBundle(ctx context.Context, peer config.AuthorityPeer, req
 	if err != nil {
 		return nil, err
 	}
+	tlsCfg := &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{cert},
+	}
+	if !cand.webpki {
+		tlsCfg.InsecureSkipVerify = true //nolint:gosec // verified in VerifyConnection via Ed25519 SPKI
+		tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			return verifyAuthorityConn(cs, peer)
+		}
+	}
 	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{
-			MinVersion:         tls.VersionTLS13,
-			Certificates:       []tls.Certificate{cert},
-			InsecureSkipVerify: true, //nolint:gosec // verified in VerifyConnection via Ed25519 SPKI
-			VerifyConnection: func(cs tls.ConnectionState) error {
-				return verifyAuthorityConn(cs, peer)
-			},
-		},
+		DialContext:     (&net.Dialer{Timeout: authorityConnectTimeout}).DialContext,
+		TLSClientConfig: tlsCfg,
 	}
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, Timeout: 30 * time.Second}

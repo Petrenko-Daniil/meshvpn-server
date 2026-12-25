@@ -1017,7 +1017,7 @@ func newNodePersistenceFixture(t *testing.T, seedBase byte) *nodePersistenceFixt
 	addIssRaw, _ := addIss.Encode()
 	h1, _ := addIss.Hash()
 
-	addAdm := &chain.AUM{Version: 1, Kind: chain.KindAddKey, Prev: h1[:], Key: mkDef(admin, chain.RoleAdmin, 10, "nodes:write", "users:write"), Created: 1002}
+	addAdm := &chain.AUM{Version: 1, Kind: chain.KindAddKey, Prev: h1[:], Key: mkDef(admin, chain.RoleAdmin, 10, "network:write", "nodes:write", "users:write"), Created: 1002}
 	_ = addAdm.Sign(root)
 	addAdmRaw, _ := addAdm.Encode()
 	head, _ := addAdm.Hash()
@@ -1267,7 +1267,7 @@ func TestNodePersistsStateAndStartsOffline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 2 || entries[0].Name() != "anti_rollback.json" || entries[1].Name() != "state.json" {
+	if len(entries) != 3 || entries[0].Name() != "anti_rollback.json" || entries[1].Name() != "authority_list.json" || entries[2].Name() != "state.json" {
 		t.Fatalf("unexpected files in state dir: %v", entries)
 	}
 	arInfo, err := os.Stat(filepath.Join(stateDir, "anti_rollback.json"))
@@ -1277,6 +1277,15 @@ func TestNodePersistsStateAndStartsOffline(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		if perm := arInfo.Mode().Perm(); perm != 0o600 {
 			t.Fatalf("anti_rollback.json mode = %04o, want 0600", perm)
+		}
+	}
+	listInfo, err := os.Stat(filepath.Join(stateDir, "authority_list.json"))
+	if err != nil {
+		t.Fatalf("stat authority_list.json: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if perm := listInfo.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("authority_list.json mode = %04o, want 0600", perm)
 		}
 	}
 

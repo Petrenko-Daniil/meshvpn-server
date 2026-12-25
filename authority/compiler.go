@@ -72,6 +72,11 @@ type BundleRequest struct {
 	OplogState    *oplog.State
 	CompiledState *compile.State
 	RawOps        [][]byte
+	// AuthorityList is the winning valid signed AuthorityList op bytes
+	// (ADR-0042, spec/proto/authority/README.md §4.8), or nil if none.
+	// Attached to ClientView field 11 (sealed) for devices and NetworkBundle
+	// field 18 over mTLS for nodes; never placed in Ops.
+	AuthorityList []byte
 	Secrets       SecretsSnapshot
 }
 

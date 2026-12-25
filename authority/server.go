@@ -163,6 +163,12 @@ type Server struct {
 	nodeOpCacheMu gosync.Mutex
 	nodeOpCache   *nodeOpCache
 
+	// authListCache caches candidate EntityAuthorityList ops and the winning
+	// valid op bytes (ADR-0042); leaf lock, never acquire mu or snapMu while
+	// holding authListMu.
+	authListMu    gosync.Mutex
+	authListCache *authorityListCache
+
 	ln      net.Listener
 	httpSrv *http.Server
 	pubLn   net.Listener
@@ -462,13 +468,14 @@ func (s *Server) Start(ctx context.Context) error {
 		}
 	}
 
-	if len(s.cfg.Peers) > 0 {
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
-			s.peerSyncLoop(runCtx)
-		}()
-	}
+	// Always run the peer sync loop so an authority with no static
+	// authority.peers starts syncing automatically once an AuthorityList op
+	// adds peers (ADR-0042 §2.5).
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.peerSyncLoop(runCtx)
+	}()
 	if s.cfg.LeaseInterval > 0 {
 		s.wg.Add(1)
 		go func() {
@@ -1183,6 +1190,14 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 		return nil, err
 	}
 
+	// Look up the winning valid AuthorityList op (ADR-0042, spec §4.8). If a
+	// future-dated op crossed into now + MaxFutureMs without changing head or
+	// opsDig, invalidate firstSeq so callers receive the new list immediately.
+	authListRaw, _, _, _, authListTransition := s.authorityListCached(head, opsDig, opCount, nowMs, ost)
+	if authListTransition {
+		s.InvalidateBundles()
+	}
+
 	// §4.4 rule 2: not modified check. The authority's state includes its
 	// local compile inputs and bundle freshness: a caller whose bundle
 	// predates this process or has passed half of BundleTTL gets a fresh
@@ -1250,6 +1265,7 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 		OplogState:    ost,
 		CompiledState: compiled,
 		RawOps:        rawOps,
+		AuthorityList: authListRaw,
 		Secrets:       sec,
 	})
 	if err != nil {

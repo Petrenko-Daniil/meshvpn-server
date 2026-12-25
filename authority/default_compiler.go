@@ -289,30 +289,31 @@ func (c *DefaultCompiler) compileNodeBundle(req BundleRequest) (*bundle.NetworkB
 	nodeOps := filterNodeOps(req.RawOps)
 
 	return &bundle.NetworkBundle{
-		Version:   1,
-		NetworkID: bytes.Clone(req.NetworkID[:]),
-		Audience:  bundle.Audience{Kind: bundle.AudienceNode, ID: bytes.Clone(nodeID)},
-		Seq:       req.Seq,
-		Created:   req.NowHLC,
-		NotAfter:  req.NotAfter,
-		Chain:     req.Chain,
-		ChainHead: bytes.Clone(req.ChainHead[:]),
-		Ops:       nodeOps,
-		NodeKeys:  nodeKeys,
-		NodeSlots: nodeSlots,
-
-		NodeExtCreds: extCreds,
+		Version:       1,
+		NetworkID:     bytes.Clone(req.NetworkID[:]),
+		Audience:      bundle.Audience{Kind: bundle.AudienceNode, ID: bytes.Clone(nodeID)},
+		Seq:           req.Seq,
+		Created:       req.NowHLC,
+		NotAfter:      req.NotAfter,
+		Chain:         req.Chain,
+		ChainHead:     bytes.Clone(req.ChainHead[:]),
+		Ops:           nodeOps,
+		NodeKeys:      nodeKeys,
+		NodeSlots:     nodeSlots,
+		NodeExtCreds:  extCreds,
+		AuthorityList: bytes.Clone(req.AuthorityList),
 	}, nil
 }
 
 // filterNodeOps builds the op list sent to a node using a strict allowlist:
 // only EntityNetwork, EntityNode and EntityTransportProfile ops are kept. All
-// other entity types (including EntityUser, EntityDevice, resource-layer
-// entities, and any future unknown entity types) are dropped so user
-// identities can never leak into node bundles. AwgLease ops are dropped too:
-// their history grows without bound, and the node takes its current AWG peers
-// from NodeSlots (spec/bundle §4.1.1). Nodes learn users only via NodeSlots
-// and ext creds via NodeExtCreds.
+// other entity types (including EntityUser, EntityDevice, EntityAuthorityList,
+// resource-layer entities, and any future unknown entity types) are dropped so
+// user identities can never leak into node bundles and AuthorityList ops never
+// appear in Ops (spec/bundle §4). AwgLease ops are dropped too: their history
+// grows without bound, and the node takes its current AWG peers from NodeSlots
+// (spec/bundle §4.1.1). Nodes learn users only via NodeSlots and ext creds via
+// NodeExtCreds.
 func filterNodeOps(rawOps [][]byte) [][]byte {
 	var nodeOps [][]byte
 	for _, raw := range rawOps {
@@ -392,6 +393,9 @@ func (c *DefaultCompiler) compileDeviceBundle(req BundleRequest) (*bundle.Networ
 		}
 		dc.BundleToken = tokRaw
 	}
+	// Devices receive the signed AuthorityList only inside SealedView
+	// (ClientView field 11), never in NetworkBundle field 18 (ADR-0042).
+	view.AuthorityList = bytes.Clone(req.AuthorityList)
 	sealedView, err := bundle.SealDeviceView(c.Rand, boxPK, req.NetworkID[:], req.Seq, view)
 	if err != nil {
 		return nil, err
