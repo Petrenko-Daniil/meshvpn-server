@@ -134,7 +134,7 @@ func (s *Server) effectivePeers(nowMs int64) []peerTarget {
 // peer authority and usable peer from the published AuthorityList.
 func (s *Server) SyncOnce(ctx context.Context) []sync.Result {
 	peers := s.effectivePeers(s.cfg.Clock.Now())
-	if len(peers) == 0 {
+	if len(peers) == 0 || ctx.Err() != nil {
 		return nil
 	}
 	transport, err := s.newPeerTransport(ctx)
@@ -144,11 +144,19 @@ func (s *Server) SyncOnce(ctx context.Context) []sync.Result {
 	}
 	defer transport.Close()
 
+	// Rotate the starting address so a peer that exhausts the round deadline
+	// cannot starve the peers that follow it.
+	s.syncMu.Lock()
+	start := s.syncStart % len(peers)
+	s.syncStart = (start + 1) % len(peers)
+	s.syncMu.Unlock()
+
 	var results []sync.Result
-	for _, target := range peers {
+	for i := range peers {
 		if ctx.Err() != nil {
 			break
 		}
+		target := peers[(start+i)%len(peers)]
 		peer := target.peer
 		flightKey := peerTargetKey(target)
 		pid := env.NodeID(config.RedactURL(peer.URL))
@@ -207,8 +215,12 @@ func (s *Server) newPeerTransport(ctx context.Context) (*httpPeerTransport, erro
 		server:     s,
 	}
 	dialer := &net.Dialer{Timeout: authorityConnectTimeout}
+	// SyncOps prepares its response before writing headers. The per-request
+	// deadline also covers reading the body and keeps SyncDigest bounded.
 	tr := &http.Transport{
-		DialContext: dialer.DialContext,
+		DialContext:           dialer.DialContext,
+		TLSHandshakeTimeout:   authorityConnectTimeout,
+		ResponseHeaderTimeout: t.opsTimeout,
 		TLSClientConfig: &tls.Config{
 			MinVersion:         tls.VersionTLS13,
 			Certificates:       []tls.Certificate{cert},
@@ -219,7 +231,9 @@ func (s *Server) newPeerTransport(ctx context.Context) (*httpPeerTransport, erro
 		},
 	}
 	webpkiTr := &http.Transport{
-		DialContext: dialer.DialContext,
+		DialContext:           dialer.DialContext,
+		TLSHandshakeTimeout:   authorityConnectTimeout,
+		ResponseHeaderTimeout: t.opsTimeout,
 		TLSClientConfig: &tls.Config{
 			MinVersion:   tls.VersionTLS13,
 			Certificates: []tls.Certificate{cert},

@@ -192,6 +192,7 @@ type Server struct {
 	idleTimeout       time.Duration
 	syncCh            chan struct{}
 	syncMu            gosync.Mutex
+	syncStart         int
 	inFlight          map[string]bool
 	wg                gosync.WaitGroup
 	stopOnce          gosync.Once

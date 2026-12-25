@@ -14,13 +14,109 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"meshvpn.local/core/creds"
 	"meshvpn.local/core/sync"
 	"meshvpn.local/server/config"
+	"meshvpn.local/server/keys"
 )
+
+func TestAuthoritySyncStartsNextRoundAtNextAddressWhenSyncOpsStalls(t *testing.T) {
+	t.Parallel()
+	const roundBudget = 4 * time.Second
+	tn := newTestNet(t)
+	now := time.Now()
+	clk := newFixedClock(now.UnixMilli())
+	working := startTestAuthority(t, tn, tn.auth2ID, tn.auth2Sign, tn.issuer2, loadStore(t, tn, true), clk, nil)
+
+	cert, err := keys.Ed25519LeafCert(tn.auth2Sign, realRand{}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var delayedDigest, sawOps atomic.Bool
+	stop := make(chan struct{})
+	handler := working.Handler()
+	silent := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == sync.PathSyncDigest && delayedDigest.CompareAndSwap(false, true) {
+			time.Sleep(roundBudget/2 + 100*time.Millisecond)
+		}
+		if r.URL.Path == sync.PathSyncOps {
+			sawOps.Store(true)
+			<-stop
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	silent.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{cert},
+		ClientAuth:   tls.RequestClientCert,
+	}
+	silent.StartTLS()
+	t.Cleanup(func() {
+		close(stop)
+		silent.Close()
+	})
+
+	first := config.AuthorityPeer{URL: silent.URL, NodeID: hex.EncodeToString(tn.auth2ID[:])}
+	second := first
+	second.URL = "https://" + working.Addr()
+	client, err := NewServer(ServerConfig{
+		NetworkID:      tn.netID,
+		AuthorityID:    tn.auth1ID,
+		SignKey:        tn.auth1Sign,
+		Store:          loadStore(t, tn, false),
+		Clock:          clk,
+		Rand:           realRand{},
+		Peers:          []config.AuthorityPeer{first, second},
+		SyncOpsTimeout: roundBudget,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), roundBudget)
+	results := client.SyncOnce(ctx)
+	cancel()
+	if !sawOps.Load() {
+		t.Fatalf("first address never received SyncOps: %+v", results)
+	}
+	if len(results) != 1 || !errors.Is(results[0].Err, context.DeadlineExceeded) {
+		t.Fatalf("want the first address to exhaust the round deadline, got %+v", results)
+	}
+
+	nextCtx, nextCancel := context.WithTimeout(context.Background(), roundBudget)
+	defer nextCancel()
+	results = client.SyncOnce(nextCtx)
+	if len(results) == 0 || !results[0].Converged || results[0].OpsAdded == 0 {
+		t.Fatalf("want the next round to reconcile missing ops from the second address first, got %+v", results)
+	}
+}
+
+func TestPeerTransportResponseHeaderTimeoutUsesSyncOpsBudget(t *testing.T) {
+	const opsBudget = 24 * time.Second
+	srv, err := NewServer(ServerConfig{
+		SignKey:        makeKey(t, 0x55),
+		Clock:          newFixedClock(time.Now().UnixMilli()),
+		Rand:           realRand{},
+		SyncOpsTimeout: opsBudget,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := srv.newPeerTransport(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tr.Close)
+	for name, client := range map[string]*http.Client{"pinned": tr.client, "WebPKI": tr.webpkiClient} {
+		if got := client.Transport.(*http.Transport).ResponseHeaderTimeout; got != opsBudget {
+			t.Errorf("%s response header timeout = %v, want %v", name, got, opsBudget)
+		}
+	}
+}
 
 // newTransportTestServer returns a transport pointed at an httptest server whose
 // handler replies with the given status and body, and a counter of requests seen.
