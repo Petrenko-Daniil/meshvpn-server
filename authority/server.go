@@ -688,6 +688,12 @@ func (s *Server) handleNotFound(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleSubmitOp(w http.ResponseWriter, r *http.Request) {
 	caller, authErr := s.authenticateRequest(r, false)
 	if authErr != nil && !errors.Is(authErr, sync.ErrUnauthorized) {
+		if !errors.Is(authErr, sync.ErrUnavailable) {
+			if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
+				writeRateLimitedCBOR(w, retry)
+				return
+			}
+		}
 		writeCBORError(w, authErr)
 		return
 	}
@@ -698,6 +704,10 @@ func (s *Server) handleSubmitOp(w http.ResponseWriter, r *http.Request) {
 		switch caller.Role {
 		case sync.CallerAdmin, sync.CallerPeerAuthority:
 		case sync.CallerAnonymous:
+			if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
+				writeRateLimitedCBOR(w, retry)
+				return
+			}
 			writeCBORError(w, sync.ErrUnauthorized)
 			return
 		default:
@@ -705,6 +715,10 @@ func (s *Server) handleSubmitOp(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if _, hasHead := s.cfg.Store.ChainHead(); hasHead || r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
+			writeRateLimitedCBOR(w, retry)
+			return
+		}
 		writeCBORError(w, authErr)
 		return
 	}
@@ -724,6 +738,10 @@ func (s *Server) handleSubmitOp(w http.ResponseWriter, r *http.Request) {
 	if authErr != nil {
 		var ok bool
 		if caller, ok = s.authenticateBootstrapSubmitOp(r, body); !ok {
+			if allowed, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !allowed {
+				writeRateLimitedCBOR(w, retry)
+				return
+			}
 			writeCBORError(w, authErr)
 			return
 		}
@@ -814,12 +832,22 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCBORPost(w http.ResponseWriter, r *http.Request, maxBytes int, fn func(sync.Caller, []byte) sync.RawResult) {
 	caller, authErr := s.authenticateRequest(r, false)
 	if authErr != nil {
+		if !errors.Is(authErr, sync.ErrUnavailable) {
+			if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
+				writeRateLimitedCBOR(w, retry)
+				return
+			}
+		}
 		writeCBORError(w, authErr)
 		return
 	}
 	switch caller.Role {
 	case sync.CallerAdmin, sync.CallerPeerAuthority:
 	case sync.CallerAnonymous:
+		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
+			writeRateLimitedCBOR(w, retry)
+			return
+		}
 		writeCBORError(w, sync.ErrUnauthorized)
 		return
 	default:
@@ -853,26 +881,32 @@ func setRetryAfter(w http.ResponseWriter, status, retryAfter int) {
 }
 
 func (s *Server) handleGetBundleChallenge(w http.ResponseWriter, r *http.Request) {
-	// Pre-auth per-source-IP guard (§6.2) runs before token HMAC scanning or
-	// challenge allocation so unauthenticated floods cannot exhaust CPU or memory.
-	if s.cfg.RateLimiter != nil {
-		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetBundleChallengePreAuth, sync.CallerAnonymous, "ip:"+rateLimitIP(remoteHost(r.RemoteAddr))); !ok {
-			w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
-			writeCBORError(w, &sync.Error{Code: sync.CodeRateLimited, HTTPStatus: sync.HTTPStatusTooManyRequests, RetryAfter: retry})
+	// Authenticate first when a bearer token is present so known active
+	// devices are not blocked by unrelated strangers exhausting the IP or
+	// subnet failed-auth budget. Only missing or invalid tokens charge them.
+	var (
+		dev     *deviceAuth
+		authErr error = sync.ErrUnauthorized
+	)
+	if s.cfg.Store != nil && parseBearerToken(r.Header.Get("Authorization")) != "" {
+		dev, authErr = s.authenticateDeviceBearer(r)
+		if authErr != nil && !errors.Is(authErr, sync.ErrUnauthorized) {
+			writeCBORError(w, authErr)
 			return
 		}
 	}
-
-	dev, authErr := s.authenticateDeviceBearer(r)
 	if authErr != nil {
+		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "ip", "subnet", remoteHost(r.RemoteAddr)); !ok {
+			writeRateLimitedCBOR(w, retry)
+			return
+		}
 		writeCBORError(w, authErr)
 		return
 	}
 	devHex := hex.EncodeToString(dev.deviceID)
 	if s.cfg.RateLimiter != nil {
 		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetBundleChallenge, sync.CallerDevice, devHex); !ok {
-			w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
-			writeCBORError(w, &sync.Error{Code: sync.CodeRateLimited, HTTPStatus: sync.HTTPStatusTooManyRequests, RetryAfter: retry})
+			writeRateLimitedCBOR(w, retry)
 			return
 		}
 	}
@@ -939,23 +973,36 @@ func (s *Server) handleGetBundleChallenge(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
-	// Pre-auth per-source-IP guard runs before authenticating client certs or
-	// bearer tokens so unknown-cert floods cannot trigger repeated state scans.
-	if s.cfg.RateLimiter != nil {
-		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetBundleChallengePreAuth, sync.CallerAnonymous, "bundle-ip:"+rateLimitIP(remoteHost(r.RemoteAddr))); !ok {
-			w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
-			writeCBORError(w, &sync.Error{Code: sync.CodeRateLimited, HTTPStatus: sync.HTTPStatusTooManyRequests, RetryAfter: retry})
+	// Authenticate first when credentials are presented so known active
+	// devices, nodes, peer authorities, and admins are not blocked by
+	// unrelated strangers exhausting the IP or subnet failed-auth budget.
+	var (
+		caller  sync.Caller
+		dev     *deviceAuth
+		authErr error = sync.ErrUnauthorized
+	)
+	if s.cfg.Store != nil && hasRequestCredentials(r, true) {
+		caller, dev, authErr = s.authenticateRequestWithDevice(r, true)
+		if errors.Is(authErr, sync.ErrUnavailable) {
+			writeCBORError(w, authErr)
 			return
 		}
 	}
-	caller, dev, authErr := s.authenticateRequestWithDevice(r, true)
 	if authErr != nil {
+		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "bundle-ip", "bundle-subnet", remoteHost(r.RemoteAddr)); !ok {
+			writeRateLimitedCBOR(w, retry)
+			return
+		}
 		writeCBORError(w, authErr)
 		return
 	}
 	switch caller.Role {
 	case sync.CallerNode, sync.CallerPeerAuthority, sync.CallerDevice, sync.CallerAdmin:
 	case sync.CallerAnonymous:
+		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "bundle-ip", "bundle-subnet", remoteHost(r.RemoteAddr)); !ok {
+			writeRateLimitedCBOR(w, retry)
+			return
+		}
 		writeCBORError(w, sync.ErrUnauthorized)
 		return
 	default:
@@ -964,8 +1011,7 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.cfg.RateLimiter != nil {
 		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetBundle, caller.Role, caller.ID); !ok {
-			w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
-			writeCBORError(w, &sync.Error{Code: sync.CodeRateLimited, HTTPStatus: sync.HTTPStatusTooManyRequests, RetryAfter: retry})
+			writeRateLimitedCBOR(w, retry)
 			return
 		}
 	}
@@ -1290,15 +1336,14 @@ func checkAudienceStatus(st *oplog.State, aud sync.Audience) error {
 }
 
 // rejectSubscription answers a subscription request that did not present a
-// valid token. It charges the per-IP budget first, so token guessing from one
-// address is limited strictly; it returns 429 once that budget is exhausted.
+// valid token. It charges the per-IP and per-subnet budgets first, so token
+// guessing from one address or subnet is limited strictly; it returns 429 once
+// either budget is exhausted.
 func (s *Server) rejectSubscription(w http.ResponseWriter, r *http.Request, code int, msg string) {
-	if s.cfg.RateLimiter != nil {
-		if ok, retry := s.cfg.RateLimiter.Allow(sync.EndpointGetSubscription, sync.CallerAnonymous, "ip:"+rateLimitIP(remoteHost(r.RemoteAddr))); !ok {
-			w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
-			http.Error(w, "rate limited", http.StatusTooManyRequests)
-			return
-		}
+	if ok, retry := s.allowFailedAuth(sync.EndpointGetSubscription, "ip", "subnet", remoteHost(r.RemoteAddr)); !ok {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
+		http.Error(w, "rate limited", http.StatusTooManyRequests)
+		return
 	}
 	http.Error(w, msg, code)
 }
@@ -1501,7 +1546,7 @@ func (s *Server) authenticateRequest(r *http.Request, allowBearer bool) (sync.Ca
 
 func (s *Server) authenticateDeviceBearer(r *http.Request) (*deviceAuth, error) {
 	tok := parseBearerToken(r.Header.Get("Authorization"))
-	if tok == "" {
+	if len(tok) != bundleTokenEncodedLen {
 		return nil, sync.ErrUnauthorized
 	}
 	snap, err := s.snapshot(s.cfg.Clock.Now())
@@ -1573,11 +1618,14 @@ func (s *Server) authenticateRequestWithDevice(r *http.Request, allowBearer bool
 				}
 			}
 		}
-		return sync.Caller{Role: sync.CallerAnonymous, ID: "ip:" + remoteHost(r.RemoteAddr)}, nil, sync.ErrUnauthorized
+		return sync.Caller{Role: sync.CallerAnonymous, ID: "ip:" + rateLimitIP(remoteHost(r.RemoteAddr))}, nil, sync.ErrUnauthorized
 	}
 
 	if allowBearer {
 		if tok := parseBearerToken(r.Header.Get("Authorization")); tok != "" {
+			if len(tok) != bundleTokenEncodedLen {
+				return sync.Caller{}, nil, sync.ErrUnauthorized
+			}
 			snap, err := s.snapshot(s.cfg.Clock.Now())
 			if err != nil {
 				return sync.Caller{}, nil, sync.ErrUnavailable
@@ -1590,7 +1638,7 @@ func (s *Server) authenticateRequestWithDevice(r *http.Request, allowBearer bool
 		}
 	}
 
-	return sync.Caller{Role: sync.CallerAnonymous, ID: "ip:" + remoteHost(r.RemoteAddr)}, nil, nil
+	return sync.Caller{Role: sync.CallerAnonymous, ID: "ip:" + rateLimitIP(remoteHost(r.RemoteAddr))}, nil, nil
 }
 
 func (s *Server) oplogState() (*oplog.State, error) {
@@ -1791,20 +1839,6 @@ func remoteHost(remoteAddr string) string {
 		return remoteAddr
 	}
 	return host
-}
-
-// rateLimitIP groups IPv6 clients by /64 while keeping IPv4 (including
-// IPv4-mapped IPv6 addresses) at individual-address granularity.
-func rateLimitIP(host string) string {
-	ip, err := netip.ParseAddr(host)
-	if err != nil {
-		return host
-	}
-	ip = ip.Unmap()
-	if ip.Is6() {
-		return netip.PrefixFrom(ip, 64).Masked().String()
-	}
-	return ip.String()
 }
 
 func writeCBORRaw(w http.ResponseWriter, status int, body []byte) {

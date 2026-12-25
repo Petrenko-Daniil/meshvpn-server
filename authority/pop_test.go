@@ -704,7 +704,7 @@ func TestAuthorityChallengeFloodProtection(t *testing.T) {
 	// Unauthenticated flood hits 429 pre-auth limit and never adds to PopStore.
 	bogusTok := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x99}, 24))
 	saw429 := false
-	for range 25 {
+	for range 35 {
 		status, _ := postCBOR(t, client, baseURL+sync.PathGetBundleChallenge, bogusTok, floodBody)
 		if status == http.StatusTooManyRequests {
 			saw429 = true
