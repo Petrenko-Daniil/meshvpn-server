@@ -430,7 +430,7 @@ func (t *httpPeerTransport) postCBOR(path string, payload []byte, maxResp int, t
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxResp)+1))
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, config.SanitizeError(err)
 	}
 	if len(body) > maxResp {
 		return 0, nil, fmt.Errorf("authority: peer response exceeds %d bytes", maxResp)

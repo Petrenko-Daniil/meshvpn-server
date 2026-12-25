@@ -1,9 +1,11 @@
 package config
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -433,5 +435,51 @@ func TestAuthorityPeerValidatePinning(t *testing.T) {
 				t.Fatalf("validate(%+v) unexpected error: %v", tc.peer, err)
 			}
 		})
+	}
+}
+
+func TestConfigAndNodeRedacted(t *testing.T) {
+	t.Parallel()
+	const (
+		secretAPIPath = "/secret-api-base-path-1234567890"
+		secretSubPath = "/secret-sub-base-path-0987654321"
+		secretHex     = "1111111111111111111111111111111111111111111111111111111111111111"
+	)
+	cfg := Config{
+		Roles:     []string{RoleAuthority, RoleNode},
+		NetworkID: testNetID,
+		KeyDir:    "/tmp/k",
+		Authority: &AuthorityConfig{
+			ListenAddr: "127.0.0.1:8443",
+			APIPaths:   []string{secretAPIPath},
+			SubPaths:   []string{secretSubPath},
+			Peers: []AuthorityPeer{{
+				NodeID: testNetID,
+				URL:    "https://198.51.100.10:8443" + secretAPIPath,
+			}},
+			Secrets: &AuthoritySecrets{CredSecretHex: secretHex},
+		},
+		Node: &NodeConfig{
+			Authorities: []AuthorityPeer{{
+				NodeID: testNetID,
+				URL:    "https://198.51.100.10:8443" + secretAPIPath,
+			}},
+			LogLevel: "fatal",
+		},
+	}
+
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	logger.Info("config dump", slog.Any("cfg", cfg), slog.Any("auth", *cfg.Authority), slog.Any("node", *cfg.Node))
+	formatted := fmt.Sprintf("%s %#v %s %#v %s %#v %s",
+		cfg, cfg, *cfg.Authority, *cfg.Authority, *cfg.Node, *cfg.Node, buf.String())
+
+	for _, secret := range []string{secretAPIPath, secretSubPath, secretHex} {
+		if strings.Contains(formatted, secret) {
+			t.Fatalf("Config/AuthorityConfig/NodeConfig leaked %q in formatted/log output: %s", secret, formatted)
+		}
+	}
+	if !strings.Contains(buf.String(), "https://198.51.100.10:8443") {
+		t.Fatalf("expected redacted peer host in log output: %s", buf.String())
 	}
 }

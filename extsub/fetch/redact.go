@@ -38,25 +38,34 @@ func redactParsedURL(u *url.URL) string {
 	return scheme + "://" + host
 }
 
-// sanitizeError redacts the URL of every *url.Error in err's chain in place,
-// so that the full chain (including sentinel wrappers such as ErrFetchTimeout
-// added around it) is preserved for errors.Is / errors.As while the subscription
-// path, query, and credentials never appear in Error().
+// SanitizeError redacts the URL of every *url.Error found in err's unwrap tree
+// in place, preserving errors.Is / errors.As behavior while ensuring secret
+// paths, queries, and credentials never appear in Error().
+func SanitizeError(err error) error {
+	sanitizeErrNode(err)
+	return err
+}
+
 func sanitizeError(err error) error {
+	return SanitizeError(err)
+}
+
+func sanitizeErrNode(err error) {
 	if err == nil {
-		return nil
+		return
 	}
-	cur := err
-	for {
-		var uerr *url.Error
-		if !errors.As(cur, &uerr) {
-			return err
+	// Walk the full unwrap tree directly (not errors.As, which stops at the
+	// first match) so every *url.Error in wrapped or joined errors is redacted.
+	switch e := err.(type) { //nolint:errorlint // intentional full-tree walk
+	case *url.Error:
+		e.URL = RedactURL(e.URL)
+		sanitizeErrNode(e.Err)
+	case interface{ Unwrap() []error }:
+		for _, sub := range e.Unwrap() {
+			sanitizeErrNode(sub)
 		}
-		uerr.URL = RedactURL(uerr.URL)
-		if uerr.Err == nil {
-			return err
-		}
-		cur = uerr.Err
+	case interface{ Unwrap() error }:
+		sanitizeErrNode(e.Unwrap())
 	}
 }
 

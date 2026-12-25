@@ -475,6 +475,8 @@ func (f *Fetcher) finish(res Resource, s *resState, prev *extsub.ExternalSubSnap
 	s.next = next
 	f.mu.Unlock()
 
+	cause = fetch.SanitizeError(cause)
+
 	r := Result{Health: snap.Health, Fetched: kind == okFetched || kind == okNotModified, Changed: changed,
 		Next: next, Err: cause, Snapshot: snap}
 	if err := f.store(res, snap); err != nil {

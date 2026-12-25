@@ -100,7 +100,7 @@ type Adapter struct {
 
 // Options configures an Adapter.
 type Options struct {
-	// LogLevel is the sing-box log level of rebuilt boxes. Default "warn".
+	// LogLevel is the sing-box log level of rebuilt boxes. Default "fatal".
 	LogLevel string
 	// ProbeSinkTarget is the local probe-sink listener (meshd's
 	// probesink.Server). When set, connections to DesiredNode.ProbeSink are
