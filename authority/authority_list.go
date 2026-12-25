@@ -45,7 +45,11 @@ func (s *Server) authorityList(head chain.Hash, opsDig crypto.Hash, opCount uint
 	if err != nil {
 		return nil, nil, nil
 	}
-	raw, _, entries, ch, _ = s.authorityListCached(head, opsDig, opCount, nowMs, ost)
+	var transition bool
+	raw, _, entries, ch, transition = s.authorityListCached(head, opsDig, opCount, nowMs, ost)
+	if transition {
+		s.InvalidateBundles()
+	}
 	return raw, entries, ch
 }
 
@@ -129,22 +133,22 @@ func (s *Server) authorityListCached(head chain.Hash, opsDig crypto.Hash, opCoun
 		}
 	}
 
+	if !listOK || list == nil {
+		// ost.Winners already validated winHash; failing AcceptAuthorityList
+		// here indicates a transient race between reading head and ost. Avoid
+		// caching a stale negative entry under (head, opsDig, opCount).
+		return nil, oplog.Hash{}, nil, nil, false
+	}
+
 	c.hasEval = true
 	c.evalHead = head
 	c.evalOps = opsDig
 	c.evalCount = opCount
 	c.chain = ch
-	if listOK && list != nil {
-		c.raw = list.Raw
-		c.hash = list.Hash
-		c.hasList = true
-		c.entries = list.Entries
-	} else {
-		c.raw = nil
-		c.hash = oplog.Hash{}
-		c.hasList = false
-		c.entries = nil
-	}
-	changed := prevSameInputs && (prevHasList != c.hasList || (c.hasList && prevHash != c.hash))
+	c.raw = list.Raw
+	c.hash = list.Hash
+	c.hasList = true
+	c.entries = list.Entries
+	changed := prevSameInputs && (!prevHasList || prevHash != c.hash)
 	return c.raw, c.hash, c.entries, c.chain, changed
 }

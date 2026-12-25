@@ -337,4 +337,88 @@ func TestAuthorityListSkipsRevokedSigner(t *testing.T) {
 	}
 }
 
+func TestAuthorityListTransitionViaPeerSyncInvalidatesBundles(t *testing.T) {
+	t.Parallel()
+	tn := newTestNet(t)
+	nowMs := time.Now().UnixMilli()
+	clk := newFixedClock(nowMs)
+	st := loadStore(t, tn, true)
+
+	list1Raw, list1Hash := buildSignedAuthorityListOp(t, tn.netID, tn.head, tn.admin, 6, lastOpHash(t, tn), nowMs, []oplog.AuthorityEntry{
+		makeAuthorityListEntry(tn.auth1ID, tn.auth1Sign, "https://192.0.2.10:8443/path-a1-aaaaaaaaaaaa1"),
+	})
+	futureMs := nowMs + oplog.MaxFutureMs + 60_000
+	list2Raw, _ := buildSignedAuthorityListOp(t, tn.netID, tn.head, tn.admin, 7, list1Hash[:], futureMs, []oplog.AuthorityEntry{
+		makeAuthorityListEntry(tn.auth1ID, tn.auth1Sign, "https://192.0.2.10:8443/path-a2-bbbbbbbbbbbb2"),
+	})
+	for _, raw := range [][]byte{list1Raw, list2Raw} {
+		if res, err := st.IngestOp(tn.netID, raw); err != nil || res.RejectReason != "" {
+			t.Fatalf("IngestOp: res=%+v err=%v", res, err)
+		}
+	}
+
+	a1Pub := tn.auth1Sign.Public()
+	srv := startTestAuthority(t, tn, tn.auth1ID, tn.auth1Sign, tn.issuer1, st, clk, nil)
+	baseURL := "https://" + srv.Addr()
+	nodeClient := mTLSClient(t, tn.nodeSign, a1Pub[:])
+
+	// First GetBundle caches list1 and sets firstSeq.
+	req1, _ := (&sync.GetBundleRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: tn.netID[:],
+		Audience:  sync.Audience{Kind: sync.AudienceNode, ID: tn.nodeID[:]},
+	}).Encode()
+	status, body := postCBOR(t, nodeClient, baseURL+sync.PathGetBundle, "", req1)
+	if status != http.StatusOK {
+		t.Fatalf("GetBundle(1) status = %d", status)
+	}
+	gb1, err := sync.DecodeGetBundleResponse(body)
+	if err != nil || gb1.Status != sync.BundleOK {
+		t.Fatalf("GetBundle(1) = (%+v, %v)", gb1, err)
+	}
+	ver1, err := bundle.Verify(gb1.Bundle, bundle.Recipient{
+		NetworkID: tn.netID[:], Kind: bundle.AudienceNode, ID: tn.nodeID[:], BoxKey: tn.nodeBoxSK[:],
+	}, nil, hlc.New(nowMs, 0).Uint64())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(ver1.Bundle.AuthorityList, list1Raw) {
+		t.Fatal("expected list1 in initial bundle")
+	}
+
+	// Advance clock so list2 activates, then trigger effectivePeers() BEFORE
+	// GetBundle (simulating peerSyncLoop waking up first).
+	srv.cfg.Clock.(*failoverClock).Set(futureMs)
+	_ = srv.effectivePeers(futureMs)
+
+	// Next GetBundle must NOT return NotModified; it must deliver list2.
+	req2, _ := (&sync.GetBundleRequest{
+		Version:         sync.ProtocolVersion,
+		NetworkID:       tn.netID[:],
+		Audience:        sync.Audience{Kind: sync.AudienceNode, ID: tn.nodeID[:]},
+		KnownSeq:        ver1.Bundle.Seq,
+		KnownBundleHash: ver1.BundleHash[:],
+		KnownChainHead:  gb1.ChainHead,
+		KnownOpsDigest:  gb1.OpsDigest,
+		KnownOpCount:    st.OpCount(),
+	}).Encode()
+	status, body = postCBOR(t, nodeClient, baseURL+sync.PathGetBundle, "", req2)
+	if status != http.StatusOK {
+		t.Fatalf("GetBundle(2) status = %d", status)
+	}
+	gb2, err := sync.DecodeGetBundleResponse(body)
+	if err != nil || gb2.Status != sync.BundleOK {
+		t.Fatalf("GetBundle(2) = (%+v, %v), want BundleOK after peerSyncLoop-observed transition", gb2, err)
+	}
+	ver2, err := bundle.Verify(gb2.Bundle, bundle.Recipient{
+		NetworkID: tn.netID[:], Kind: bundle.AudienceNode, ID: tn.nodeID[:], BoxKey: tn.nodeBoxSK[:],
+	}, &bundle.Local{Seq: ver1.Bundle.Seq, BundleHash: ver1.BundleHash, Chain: ver1.ChainPath}, hlc.New(futureMs, 0).Uint64())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(ver2.Bundle.AuthorityList, list2Raw) {
+		t.Fatal("expected activated list2 after peerSyncLoop-observed transition")
+	}
+}
+
 var _ = context.Background

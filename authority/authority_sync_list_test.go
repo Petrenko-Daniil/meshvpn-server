@@ -131,5 +131,120 @@ func TestAuthoritySyncDeduplicatesStaticAndListedPeers(t *testing.T) {
 	}
 }
 
+func TestAuthoritySyncStaleStaticPinDoesNotShadowListedPeerAndRedactsResultPeer(t *testing.T) {
+	t.Parallel()
+	tn := newTestNet(t)
+	nowMs := time.Now().UnixMilli()
+	clk := newFixedClock(nowMs)
+
+	st2 := loadStore(t, tn, true)
+	st1 := cloneMemStore(t, tn, st2)
+
+	b2 := newOpBuilder(tn, 5, lastOpHash(t, tn))
+	extraUser := bytes.Repeat([]byte{0x66}, 16)
+	b2.ingest(t, st2, oplog.EntityUser, extraUser, oplog.ActionPut, nowMs+500, map[uint64]any{
+		oplog.UserStatus:  uint64(1),
+		oplog.UserCredGen: uint64(0),
+	})
+
+	const secretPath = "/sync-secret-path-zzzzzzzz1"
+	srv2, err := NewServer(ServerConfig{
+		NetworkID:     tn.netID,
+		AuthorityID:   tn.auth2ID,
+		SignKey:       tn.auth2Sign,
+		IssuerKey:     tn.issuer2,
+		ListenAddr:    "127.0.0.1:0",
+		APIPaths:      []string{secretPath},
+		SubPaths:      []string{"/sub-secret-path-yyyyyyyy1"},
+		Store:         st2,
+		Clock:         clk,
+		Rand:          realRand{},
+		Secrets:       tn.secrets,
+		LeaseInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := srv2.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv2.Close() })
+	url2 := "https://" + srv2.Addr() + secretPath
+
+	// Static peer has the SAME URL as auth2, but a stale wrong SignKey!
+	staleKey := makeKey(t, 0x99).Public()
+	staleStatic := config.AuthorityPeer{
+		NodeID:  hex.EncodeToString(tn.auth2ID[:]),
+		URL:     url2,
+		SignKey: hex.EncodeToString(staleKey[:]),
+	}
+	srv1 := startTestAuthority(t, tn, tn.auth1ID, tn.auth1Sign, tn.issuer1, st1, clk, []config.AuthorityPeer{staleStatic})
+
+	listRaw, _ := buildSignedAuthorityListOp(t, tn.netID, tn.head, tn.admin, 6, lastOpHash(t, tn), nowMs+1000, []oplog.AuthorityEntry{
+		makeAuthorityListEntry(tn.auth2ID, tn.auth2Sign, url2),
+	})
+	if res, err := st1.IngestOp(tn.netID, listRaw); err != nil || res.RejectReason != "" {
+		t.Fatalf("IngestOp(listRaw): res=%+v err=%v", res, err)
+	}
+
+	peers := srv1.effectivePeers(nowMs + 1000)
+	if len(peers) != 2 {
+		t.Fatalf("expected stale static pin and valid listed pin both kept, got %d: %+v", len(peers), peers)
+	}
+
+	results := srv1.SyncOnce(context.Background())
+	if len(results) != 2 {
+		t.Fatalf("expected 2 sync results, got %d: %+v", len(results), results)
+	}
+	if results[0].Err == nil || results[1].Err != nil {
+		t.Fatalf("expected stale static pin to fail and listed pin to succeed, got %+v", results)
+	}
+	for _, r := range results {
+		if strings.Contains(string(r.Peer), secretPath) {
+			t.Fatalf("sync.Result.Peer leaked secret base path: %q", r.Peer)
+		}
+	}
+	ost1, err := st1.OplogStateSnapshot(hlc.New(nowMs+2000, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ost1.Entities[oplog.EntityKey{Type: oplog.EntityUser, ID: string(extraUser)}]; !ok {
+		t.Fatal("authority 1 did not converge via valid AuthorityList entry when shadowed by stale static pin")
+	}
+}
+
+func TestAuthoritySyncWebPKIListedPeerStillRequiresNodeEntity(t *testing.T) {
+	t.Parallel()
+	tn := newTestNet(t)
+	nowMs := time.Now().UnixMilli()
+	clk := newFixedClock(nowMs)
+	st := loadStore(t, tn, true)
+
+	rogueKey := makeKey(t, 0x89)
+	roguePub := rogueKey.Public()
+	rogueIDSlice, _ := creds.NodeID(roguePub[:])
+	var rogueID [32]byte
+	copy(rogueID[:], rogueIDSlice)
+
+	listRaw, _ := buildSignedAuthorityListOp(t, tn.netID, tn.head, tn.admin, 6, lastOpHash(t, tn), nowMs+1000, []oplog.AuthorityEntry{
+		{
+			NodeID:  bytes.Clone(rogueID[:]),
+			SignKey: bytes.Clone(roguePub[:]),
+			URLs:    []oplog.AuthorityURL{{URL: "https://127.0.0.1:1/webpki-rogue", WebPKI: true}},
+		},
+	})
+	if res, err := st.IngestOp(tn.netID, listRaw); err != nil || res.RejectReason != "" {
+		t.Fatalf("IngestOp: res=%+v err=%v", res, err)
+	}
+
+	srv := startTestAuthority(t, tn, tn.auth1ID, tn.auth1Sign, tn.issuer1, st, clk, nil)
+	res := srv.SyncOnce(context.Background())
+	if len(res) != 1 || res[0].Err == nil || !strings.Contains(res[0].Err.Error(), "not an authorized authority") {
+		t.Fatalf("expected webpki listed peer without Node entity to be rejected before dial, got %+v", res)
+	}
+}
+
 var _ = chain.KindGenesis
 var _ = crypto.HashSize

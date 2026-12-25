@@ -31,6 +31,16 @@ type peerTarget struct {
 	requireEntity bool // peers from AuthorityList authenticate via Node entity, not the list
 }
 
+func peerTargetKey(t peerTarget) string {
+	wp := "0"
+	if t.webpki {
+		wp = "1"
+	}
+	return strings.TrimRight(t.peer.URL, "/") + "\x00" +
+		strings.ToLower(t.peer.NodeID) + "\x00" +
+		strings.ToLower(t.peer.SignKey) + "\x00" + wp
+}
+
 func (s *Server) peerSyncLoop(ctx context.Context) {
 	for {
 		delay := s.nextSyncDelay()
@@ -73,12 +83,13 @@ func (s *Server) effectivePeers(nowMs int64) []peerTarget {
 	out := make([]peerTarget, 0, len(s.cfg.Peers))
 	seen := make(map[string]struct{}, len(s.cfg.Peers))
 	for _, p := range s.cfg.Peers {
-		key := strings.TrimRight(p.URL, "/")
+		t := peerTarget{peer: p}
+		key := peerTargetKey(t)
 		if _, dup := seen[key]; dup {
 			continue
 		}
 		seen[key] = struct{}{}
-		out = append(out, peerTarget{peer: p})
+		out = append(out, t)
 	}
 	head, hasHead := s.cfg.Store.ChainHead()
 	if !hasHead {
@@ -99,12 +110,7 @@ func (s *Server) effectivePeers(nowMs int64) []peerTarget {
 		nidHex := hex.EncodeToString(en.NodeID)
 		skHex := hex.EncodeToString(en.SignKey)
 		for _, u := range en.URLs {
-			key := strings.TrimRight(u.URL, "/")
-			if _, dup := seen[key]; dup {
-				continue
-			}
-			seen[key] = struct{}{}
-			out = append(out, peerTarget{
+			t := peerTarget{
 				peer: config.AuthorityPeer{
 					NodeID:  nidHex,
 					URL:     u.URL,
@@ -112,7 +118,13 @@ func (s *Server) effectivePeers(nowMs int64) []peerTarget {
 				},
 				webpki:        u.WebPKI,
 				requireEntity: true,
-			})
+			}
+			key := peerTargetKey(t)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, t)
 		}
 	}
 	return out
@@ -138,11 +150,12 @@ func (s *Server) SyncOnce(ctx context.Context) []sync.Result {
 			break
 		}
 		peer := target.peer
-		pid := env.NodeID(peer.URL)
+		flightKey := peerTargetKey(target)
+		pid := env.NodeID(config.RedactURL(peer.URL))
 		s.syncMu.Lock()
-		busy := s.inFlight[peer.URL]
+		busy := s.inFlight[flightKey]
 		if !busy {
-			s.inFlight[peer.URL] = true
+			s.inFlight[flightKey] = true
 		}
 		s.syncMu.Unlock()
 		if busy {
@@ -157,7 +170,7 @@ func (s *Server) SyncOnce(ctx context.Context) []sync.Result {
 		})
 
 		s.syncMu.Lock()
-		delete(s.inFlight, peer.URL)
+		delete(s.inFlight, flightKey)
 		s.syncMu.Unlock()
 
 		if res.Err != nil {
@@ -222,6 +235,15 @@ func (t *httpPeerTransport) setPeer(id env.NodeID, peer config.AuthorityPeer) {
 }
 
 func (t *httpPeerTransport) setTarget(id env.NodeID, target peerTarget) {
+	// Close pooled TLS connections before switching targets so two targets
+	// sharing host:port (e.g. different pins, base paths, or requireEntity
+	// settings) never reuse a connection verified under a previous target.
+	if t.client != nil {
+		t.client.CloseIdleConnections()
+	}
+	if t.webpkiClient != nil {
+		t.webpkiClient.CloseIdleConnections()
+	}
 	t.peerID = id
 	t.peer = target.peer
 	t.webpki = target.webpki
@@ -272,12 +294,23 @@ func (t *httpPeerTransport) verifyPeerNodeEntity(edPub ed25519.PublicKey) error 
 	if t.server == nil {
 		return errors.New("authority: no state to verify peer cert")
 	}
+	var wantNodeID []byte
+	if t.peer.NodeID != "" {
+		dec, err := hex.DecodeString(t.peer.NodeID)
+		if err != nil {
+			return errors.New("authority: invalid peer node_id")
+		}
+		wantNodeID = dec
+	}
 	ost, err := t.server.oplogState()
 	if err != nil || ost == nil {
 		return errors.New("authority: no state to verify peer cert")
 	}
 	for ek, fields := range ost.Entities {
 		if ek.Type != oplog.EntityNode {
+			continue
+		}
+		if len(wantNodeID) > 0 && !bytes.Equal([]byte(ek.ID), wantNodeID) {
 			continue
 		}
 		rawSK, has := fields[oplog.NodeSignKey]
@@ -302,6 +335,20 @@ func (t *httpPeerTransport) verifyPeerNodeEntity(edPub ed25519.PublicKey) error 
 		}
 	}
 	return errors.New("authority: peer cert is not an authorized authority")
+}
+
+// verifyPeerTargetEntity checks that a WebPKI listed peer corresponds to an
+// active, non-revoked authority Node entity in the oplog before dialing
+// (ADR-0042 §2.5: peers authenticate by the Node entity, not by the list).
+func (t *httpPeerTransport) verifyPeerTargetEntity() error {
+	if !t.requireEntity {
+		return nil
+	}
+	sk, err := hex.DecodeString(t.peer.SignKey)
+	if err != nil || len(sk) != ed25519.PublicKeySize {
+		return errors.New("authority: peer cert is not an authorized authority")
+	}
+	return t.verifyPeerNodeEntity(ed25519.PublicKey(sk))
 }
 
 func (t *httpPeerTransport) SyncDigest(_ env.NodeID, req *sync.SyncDigestRequest, cb func(*sync.SyncDigestResponse, error)) {
@@ -357,6 +404,9 @@ func (t *httpPeerTransport) postCBOR(path string, payload []byte, maxResp int, t
 	req.Header.Set("Accept", "application/cbor")
 	client := t.client
 	if t.webpki && t.webpkiClient != nil {
+		if err := t.verifyPeerTargetEntity(); err != nil {
+			return 0, nil, err
+		}
 		client = t.webpkiClient
 	}
 	resp, err := client.Do(req)
