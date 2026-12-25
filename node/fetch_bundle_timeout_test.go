@@ -5,7 +5,6 @@ import (
 	"context"
 	crand "crypto/rand"
 	"net"
-	gosync "sync"
 	"testing"
 	"time"
 
@@ -45,26 +44,21 @@ func TestFetchBundleSilentAuthorityFailsInBoundedTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = ln.Close() }()
-
-	var (
-		mu    gosync.Mutex
-		conns []net.Conn
-	)
+	var conns []net.Conn
+	acceptDone := make(chan struct{})
 	go func() {
+		defer close(acceptDone)
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			mu.Lock()
 			conns = append(conns, c)
-			mu.Unlock()
 		}
 	}()
 	t.Cleanup(func() {
-		mu.Lock()
-		defer mu.Unlock()
+		_ = ln.Close()
+		<-acceptDone
 		for _, c := range conns {
 			_ = c.Close()
 		}

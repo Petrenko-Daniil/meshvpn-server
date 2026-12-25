@@ -24,9 +24,9 @@ import (
 	"meshvpn.local/server/keys"
 )
 
-func TestAuthoritySyncTriesNextAddressWhenSyncOpsStalls(t *testing.T) {
+func TestAuthoritySyncStartsNextRoundAtNextAddressWhenSyncOpsStalls(t *testing.T) {
 	t.Parallel()
-	const opsBudget = 4 * time.Second
+	const roundBudget = 4 * time.Second
 	tn := newTestNet(t)
 	now := time.Now()
 	clk := newFixedClock(now.UnixMilli())
@@ -36,10 +36,13 @@ func TestAuthoritySyncTriesNextAddressWhenSyncOpsStalls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var sawOps atomic.Bool
+	var delayedDigest, sawOps atomic.Bool
 	stop := make(chan struct{})
 	handler := working.Handler()
 	silent := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == sync.PathSyncDigest && delayedDigest.CompareAndSwap(false, true) {
+			time.Sleep(roundBudget/2 + 100*time.Millisecond)
+		}
 		if r.URL.Path == sync.PathSyncOps {
 			sawOps.Store(true)
 			<-stop
@@ -69,25 +72,49 @@ func TestAuthoritySyncTriesNextAddressWhenSyncOpsStalls(t *testing.T) {
 		Clock:          clk,
 		Rand:           realRand{},
 		Peers:          []config.AuthorityPeer{first, second},
+		SyncOpsTimeout: roundBudget,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), roundBudget)
+	results := client.SyncOnce(ctx)
+	cancel()
+	if !sawOps.Load() {
+		t.Fatalf("first address never received SyncOps: %+v", results)
+	}
+	if len(results) != 1 || !errors.Is(results[0].Err, context.DeadlineExceeded) {
+		t.Fatalf("want the first address to exhaust the round deadline, got %+v", results)
+	}
+
+	nextCtx, nextCancel := context.WithTimeout(context.Background(), roundBudget)
+	defer nextCancel()
+	results = client.SyncOnce(nextCtx)
+	if len(results) == 0 || !results[0].Converged || results[0].OpsAdded == 0 {
+		t.Fatalf("want the next round to reconcile missing ops from the second address first, got %+v", results)
+	}
+}
+
+func TestPeerTransportResponseHeaderTimeoutUsesSyncOpsBudget(t *testing.T) {
+	const opsBudget = 24 * time.Second
+	srv, err := NewServer(ServerConfig{
+		SignKey:        makeKey(t, 0x55),
+		Clock:          newFixedClock(time.Now().UnixMilli()),
+		Rand:           realRand{},
 		SyncOpsTimeout: opsBudget,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), opsBudget)
-	defer cancel()
-	results := client.SyncOnce(ctx)
-	if !sawOps.Load() {
-		t.Fatalf("first address never received SyncOps: %+v", results)
+	tr, err := srv.newPeerTransport(context.Background())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(results) != 2 {
-		t.Fatalf("want results from both addresses before the deadline, got %+v", results)
-	}
-	if err := results[0].Err; err == nil || !strings.Contains(err.Error(), "timeout awaiting response headers") {
-		t.Fatalf("first address error = %v, want response header timeout", err)
-	}
-	if !results[1].Converged || results[1].OpsAdded == 0 {
-		t.Fatalf("second address did not reconcile missing ops: %+v", results[1])
+	t.Cleanup(tr.Close)
+	for name, client := range map[string]*http.Client{"pinned": tr.client, "WebPKI": tr.webpkiClient} {
+		if got := client.Transport.(*http.Transport).ResponseHeaderTimeout; got != opsBudget {
+			t.Errorf("%s response header timeout = %v, want %v", name, got, opsBudget)
+		}
 	}
 }
 
