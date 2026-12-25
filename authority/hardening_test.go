@@ -316,9 +316,22 @@ func TestAuthorityHTTPServerTimeoutDefaultsAndEnforcement(t *testing.T) {
 	}
 
 	// 3. Idle keep-alive connection on authority listener is closed after /v1/health.
-	c3 := dialTLS(srvShort.Addr())
-	if _, err := c3.Write([]byte("GET /v1/health HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n")); err != nil {
-		t.Fatal(err)
+	// On Windows a server-side close can surface on the client's write as
+	// "wsasend: connection aborted". Such an attempt is retried on a fresh
+	// connection; the 200 OK and the idle close are still asserted on the
+	// connection that carries the request.
+	healthReq := []byte("GET /v1/health HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n")
+	var c3 *tls.Conn
+	for attempt := 1; ; attempt++ {
+		c3 = dialTLS(srvShort.Addr())
+		_, wErr := c3.Write(healthReq)
+		if wErr == nil {
+			break
+		}
+		if attempt == 3 {
+			t.Fatalf("idle-keepalive: write health request failed after %d attempts: %v", attempt, wErr)
+		}
+		_ = c3.Close()
 	}
 	if err := c3.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatal(err)

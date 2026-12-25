@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -349,12 +350,14 @@ func TestAuthorityListAcceptanceFallbackAndRevocationFilter(t *testing.T) {
 		t.Fatal("wrong-pin candidate sharing url2 must not confirm active list or clear fallback")
 	}
 
-	// Verify persistence file exists beside state.json with 0600 mode.
+	// Verify persistence file exists beside state.json. POSIX mode 0600 is
+	// asserted only off Windows: Windows does not express permissions in the
+	// file mode (see writeAtomic0600).
 	fi, err := os.Stat(filepath.Join(stateDir, authorityListFileName))
 	if err != nil {
 		t.Fatalf("authority_list.json missing: %v", err)
 	}
-	if fi.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Fatalf("authority_list.json mode = %o, want 0600", fi.Mode().Perm())
 	}
 
