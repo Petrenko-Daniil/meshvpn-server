@@ -1,17 +1,229 @@
 package authority
 
 import (
+	"bytes"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strings"
 	gosync "sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"meshvpn.local/core/bundle"
+	"meshvpn.local/core/hlc"
+	"meshvpn.local/core/oplog"
+	"meshvpn.local/core/pop"
 	"meshvpn.local/core/sync"
 )
+
+func TestDeviceBundleSurvivesFirstSeqWriteFailure(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		bearer     bool
+		revokedErr *sync.Error
+	}{
+		{name: "device bearer", bearer: true, revokedErr: sync.ErrUnauthorized},
+		{name: "admin mTLS", revokedErr: sync.ErrForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tn := newTestNet(t)
+			clk := newFixedClock(time.Now().UnixMilli())
+			store := loadStore(t, tn, true)
+			var logs bytes.Buffer
+			srv, err := NewServer(ServerConfig{
+				NetworkID:     tn.netID,
+				AuthorityID:   tn.auth1ID,
+				SignKey:       tn.auth1Sign,
+				IssuerKey:     tn.issuer1,
+				APIPaths:      []string{testAPIPath},
+				SubPaths:      []string{testSubPath},
+				Store:         store,
+				Clock:         clk,
+				Rand:          realRand{},
+				Secrets:       tn.secrets,
+				DataDir:       t.TempDir(),
+				Logger:        slog.New(slog.NewTextHandler(&logs, nil)),
+				LeaseInterval: -1,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeAttempts := 0
+			srv.writeFirstSeqFn = func(string, []byte) error {
+				writeAttempts++
+				return errors.New("injected first_seq write failure")
+			}
+
+			var token string
+			var leaf *x509.Certificate
+			if tc.bearer {
+				_, token, err = sync.BundleToken(tn.secrets.SubSecret[:], tn.userID, tn.deviceID)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				leaf = mustParseLeafCert(t, tn.admin, clk.Now())
+			}
+			handler := srv.Handler()
+			post := func(path string, raw []byte) *httptest.ResponseRecorder {
+				r := httptest.NewRequest(http.MethodPost, testAPIPath+path, bytes.NewReader(raw))
+				r.Header.Set("Content-Type", "application/cbor")
+				if tc.bearer {
+					r.Header.Set("Authorization", "Bearer "+token)
+				} else {
+					r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}}
+				}
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, r)
+				return w
+			}
+			postBundle := func(req sync.GetBundleRequest) *httptest.ResponseRecorder {
+				t.Helper()
+				raw, err := req.Encode()
+				if err != nil {
+					t.Fatal(err)
+				}
+				return post(sync.PathGetBundle, raw)
+			}
+			getBundle := func(req sync.GetBundleRequest, wantStatus uint8) *sync.GetBundleResponse {
+				t.Helper()
+				if tc.bearer {
+					req.Pop = firstSeqTestProof(t, tn, post, req)
+				}
+				w := postBundle(req)
+				if w.Code != http.StatusOK {
+					t.Fatalf("GetBundle HTTP status = %d, want 200", w.Code)
+				}
+				resp, err := sync.DecodeGetBundleResponse(w.Body.Bytes())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if resp.Status != wantStatus {
+					t.Fatalf("GetBundle status = %d, want %d", resp.Status, wantStatus)
+				}
+				return resp
+			}
+
+			req := sync.GetBundleRequest{
+				Version:   sync.ProtocolVersion,
+				NetworkID: tn.netID[:],
+				Audience:  sync.Audience{Kind: sync.AudienceDevice, ID: tn.deviceID},
+				KnownSeq:  40,
+			}
+			recipient := bundle.Recipient{
+				NetworkID: tn.netID[:], Kind: bundle.AudienceDevice, ID: tn.deviceID, BoxKey: tn.deviceBoxSK[:],
+			}
+			first := getBundle(req, sync.BundleOK)
+			verified, err := bundle.Verify(first.Bundle, recipient, nil, hlc.New(clk.Now(), 0).Uint64())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if first.Seq != req.KnownSeq+1 || verified.Bundle.Seq != first.Seq {
+				t.Fatalf("first response and signed bundle seq = %d and %d, want %d", first.Seq, verified.Bundle.Seq, req.KnownSeq+1)
+			}
+			if writeAttempts != 1 || !strings.Contains(logs.String(), "authority: persist first_seq failed") ||
+				!strings.Contains(logs.String(), "injected first_seq write failure") {
+				t.Fatalf("expected one logged first_seq write failure, got %d attempts and logs %q", writeAttempts, logs.String())
+			}
+
+			// With the caller still reporting its older sequence, the authority must use its in-memory last sequence.
+			req.KnownChainHead, req.KnownOpsDigest = first.ChainHead, first.OpsDigest
+			second := getBundle(req, sync.BundleOK)
+			local := &bundle.Local{Seq: first.Seq, BundleHash: verified.BundleHash, Chain: verified.ChainPath}
+			verified, err = bundle.Verify(second.Bundle, recipient, local, hlc.New(clk.Now(), 0).Uint64())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if second.Seq != first.Seq+1 || verified.Bundle.Seq != second.Seq {
+				t.Fatalf("second response and signed bundle seq = %d and %d, want %d", second.Seq, verified.Bundle.Seq, first.Seq+1)
+			}
+			local = &bundle.Local{Seq: second.Seq, BundleHash: verified.BundleHash, Chain: verified.ChainPath}
+			if _, err := bundle.Verify(first.Bundle, recipient, local, hlc.New(clk.Now(), 0).Uint64()); bundle.Code(err) != bundle.CodeRollback {
+				t.Fatalf("verifying older delivered bundle = %v, want rollback", err)
+			}
+
+			req.KnownSeq = second.Seq
+			getBundle(req, sync.BundleNotModified)
+			staleReq := req
+			staleReq.KnownChainHead = bytes.Repeat([]byte{0xff}, len(tn.head))
+			getBundle(staleReq, sync.BundleStale)
+
+			// A refresh attempts another write while persistence is still failing.
+			clk.Advance(srv.cfg.BundleTTL / 2)
+			writesBeforeRefresh := writeAttempts
+			refreshed := getBundle(req, sync.BundleOK)
+			if writeAttempts <= writesBeforeRefresh || refreshed.Seq != second.Seq+1 {
+				t.Fatalf("refresh = seq %d with %d new write attempts, want seq %d and a retry", refreshed.Seq, writeAttempts-writesBeforeRefresh, second.Seq+1)
+			}
+
+			req.KnownSeq = refreshed.Seq
+			if tc.bearer {
+				req.Pop = firstSeqTestProof(t, tn, post, req)
+			}
+			builder := newOpBuilder(tn, uint64(len(tn.initialOps)), lastOpHash(t, tn))
+			builder.ingest(t, store, oplog.EntityDevice, tn.deviceID, oplog.ActionRevoke, clk.Now(), nil)
+			if !tc.bearer {
+				// Match the authority's current digest to exercise revocation before its conditional cache check.
+				digest, err := store.OpsDigest()
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.KnownOpsDigest = digest[:]
+			}
+			writesBeforeRevokeCheck := writeAttempts
+			w := postBundle(req)
+			if w.Code != tc.revokedErr.HTTPStatus || mustDecodeErrResp(t, w.Body.Bytes()).Code != tc.revokedErr.Code {
+				t.Fatalf("revoked GetBundle HTTP status = %d, want %d with %s", w.Code, tc.revokedErr.HTTPStatus, tc.revokedErr.Code)
+			}
+			if writeAttempts != writesBeforeRevokeCheck {
+				t.Fatalf("revoked request attempted %d first_seq writes", writeAttempts-writesBeforeRevokeCheck)
+			}
+		})
+	}
+}
+
+func firstSeqTestProof(t *testing.T, tn *testNet, post func(string, []byte) *httptest.ResponseRecorder, req sync.GetBundleRequest) *sync.BundlePop {
+	t.Helper()
+	raw, err := (&sync.GetBundleChallengeRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: req.NetworkID,
+		DeviceID:  req.Audience.ID,
+	}).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := post(sync.PathGetBundleChallenge, raw)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GetBundleChallenge HTTP status = %d, want 200", w.Code)
+	}
+	ch, err := sync.DecodeGetBundleChallengeResponse(w.Body.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := pop.BuildProof(tn.deviceBoxSK[:], ch.Box, ch.ChallengeID, ch.ExpiresAt, pop.RequestBinding{
+		NetworkID:       req.NetworkID,
+		AudienceKind:    req.Audience.Kind,
+		AudienceID:      req.Audience.ID,
+		KnownSeq:        req.KnownSeq,
+		KnownBundleHash: req.KnownBundleHash,
+		KnownChainHead:  req.KnownChainHead,
+		KnownOpsDigest:  req.KnownOpsDigest,
+		KnownOpCount:    req.KnownOpCount,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &sync.BundlePop{ChallengeID: ch.ChallengeID, Proof: proof[:]}
+}
 
 func newPersistBenchServer(tb testing.TB, n int) *Server {
 	tb.Helper()
