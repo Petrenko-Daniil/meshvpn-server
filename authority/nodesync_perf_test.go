@@ -277,7 +277,7 @@ func TestNodeAuthIndexTracksRoleKeyAndEmptySubSecrets(t *testing.T) {
 	newKey := makeKey(t, 0x99)
 	newPub := newKey.Public()
 	ob := newOpBuilder(tn, 5, lastOpHash(t, tn))
-	ob.ingest(t, ms, oplog.EntityNode, tn.nodeID[:], oplog.ActionPut, baseMs+1, map[uint64]any{
+	ob.ingest(t, ms, oplog.EntityNode, tn.nodeID[:], oplog.ActionPut, baseMs+1000, map[uint64]any{
 		oplog.NodeSignKey: newPub[:],
 		oplog.NodeRoles:   []string{"authority"},
 	})
