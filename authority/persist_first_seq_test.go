@@ -2,8 +2,10 @@ package authority
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	gosync "sync"
 	"sync/atomic"
@@ -18,6 +21,7 @@ import (
 	"time"
 
 	"meshvpn.local/core/bundle"
+	"meshvpn.local/core/creds"
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/oplog"
 	"meshvpn.local/core/pop"
@@ -515,4 +519,319 @@ func BenchmarkPersistFirstSeqParallel(b *testing.B) {
 		}
 	})
 	b.ReportMetric(float64(writes.Load())/float64(b.N), "writes/op")
+}
+
+func TestFirstSeqResetsOnSecretsChangeAcrossRestarts(t *testing.T) {
+	t.Parallel()
+	tn := newTestNet(t)
+	baseSec := time.Now().Unix()
+	clk := newFixedClock(baseSec * 1000)
+	st := loadStore(t, tn, true)
+	dir := t.TempDir()
+
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+
+	newSrv := func(sec SecretsSnapshot) *Server {
+		s, err := NewServer(ServerConfig{
+			NetworkID:     tn.netID,
+			AuthorityID:   tn.auth1ID,
+			SignKey:       tn.auth1Sign,
+			IssuerKey:     tn.issuer1,
+			ListenAddr:    "127.0.0.1:0",
+			Store:         st,
+			Clock:         clk,
+			Rand:          realRand{},
+			Secrets:       sec,
+			DataDir:       dir,
+			Logger:        logger,
+			LeaseInterval: -1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	ctx := context.Background()
+	audDev := sync.Audience{Kind: sync.AudienceDevice, ID: tn.deviceID}
+	audNode := sync.Audience{Kind: sync.AudienceNode, ID: tn.nodeID[:]}
+	devRecip := bundle.Recipient{
+		NetworkID: tn.netID[:], Kind: bundle.AudienceDevice, ID: tn.deviceID, BoxKey: tn.deviceBoxSK[:],
+	}
+	nodeRecip := bundle.Recipient{
+		NetworkID: tn.netID[:], Kind: bundle.AudienceNode, ID: tn.nodeID[:], BoxKey: tn.nodeBoxSK[:],
+	}
+
+	get := func(s *Server, aud sync.Audience, known *sync.GetBundleResponse) *sync.GetBundleResponse {
+		t.Helper()
+		req := &sync.GetBundleRequest{
+			Version:   sync.ProtocolVersion,
+			NetworkID: tn.netID[:],
+			Audience:  aud,
+		}
+		if known != nil {
+			req.KnownSeq = known.Seq
+			req.KnownChainHead = known.ChainHead
+			req.KnownOpsDigest = known.OpsDigest
+		}
+		resp, err := s.serveGetBundle(ctx, req)
+		if err != nil {
+			t.Fatalf("serveGetBundle: %v", err)
+		}
+		return resp
+	}
+
+	// Gen 1 initial issuance.
+	s1 := newSrv(tn.secrets)
+	devB1 := get(s1, audDev, nil)
+	if devB1.Status != sync.BundleOK {
+		t.Fatalf("initial device GetBundle status = %d, want BundleOK", devB1.Status)
+	}
+	nodeB1 := get(s1, audNode, nil)
+	if nodeB1.Status != sync.BundleOK {
+		t.Fatalf("initial node GetBundle status = %d, want BundleOK", nodeB1.Status)
+	}
+
+	// Restart with identical secrets -> NotModified for both device and node.
+	s2 := newSrv(tn.secrets)
+	if got := get(s2, audDev, devB1); got.Status != sync.BundleNotModified {
+		t.Fatalf("device GetBundle after restart with unchanged secrets = %d, want BundleNotModified", got.Status)
+	}
+	if got := get(s2, audNode, nodeB1); got.Status != sync.BundleNotModified {
+		t.Fatalf("node GetBundle after restart with unchanged secrets = %d, want BundleNotModified", got.Status)
+	}
+
+	// Rotate secrets (gen 1 -> gen 2 with prev_* + grace window) and restart with same DataDir and unchanged oplog.
+	master2 := bytes.Repeat([]byte{0x99}, 32)
+	cred2, err := creds.CredSecret(master2, tn.netID[:], 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub2, err := creds.SubSecret(master2, tn.netID[:], 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var extsub1, extsub2 [32]byte
+	copy(extsub1[:], bytes.Repeat([]byte{0x31}, 32))
+	copy(extsub2[:], bytes.Repeat([]byte{0x32}, 32))
+
+	prevCred1 := tn.secrets.CredSecret
+	prevSub1 := tn.secrets.SubSecret
+	sec2 := tn.secrets
+	sec2.SecretGen = 2
+	sec2.GRotatedAtUnix = uint64(baseSec) //nolint:gosec // test unix seconds
+	sec2.GGraceSec = 60
+	copy(sec2.CredSecret[:], cred2)
+	sec2.PrevCredSecret = &prevCred1
+	copy(sec2.SubSecret[:], sub2)
+	sec2.PrevSubSecret = &prevSub1
+	sec2.ExtsubSecret = extsub2
+	sec2.PrevExtsubSecret = &extsub1
+	sec2.HasExtsubSecret = true
+
+	s3 := newSrv(sec2)
+	devB2 := get(s3, audDev, devB1)
+	if devB2.Status != sync.BundleOK || devB2.Seq <= devB1.Seq {
+		t.Fatalf("device GetBundle after secrets rotation + restart = (status %d, seq %d), want BundleOK with seq > %d", devB2.Status, devB2.Seq, devB1.Seq)
+	}
+	verDev2, err := bundle.Verify(devB2.Bundle, devRecip, nil, hlc.New(clk.Now(), 0).Uint64())
+	if err != nil {
+		t.Fatalf("verify rotated device bundle: %v", err)
+	}
+	wantDevTok2, _, err := sync.BundleToken(sec2.SubSecret[:], tn.userID, tn.deviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verDev2.Creds == nil || !bytes.Equal(verDev2.Creds.BundleToken, wantDevTok2) {
+		t.Fatal("rotated device bundle does not carry new generation bundle_token")
+	}
+
+	nodeB2 := get(s3, audNode, nodeB1)
+	if nodeB2.Status != sync.BundleOK || nodeB2.Seq <= nodeB1.Seq {
+		t.Fatalf("node GetBundle after secrets rotation + restart = (status %d, seq %d), want BundleOK with seq > %d", nodeB2.Status, nodeB2.Seq, nodeB1.Seq)
+	}
+	verNode2, err := bundle.Verify(nodeB2.Bundle, nodeRecip, nil, hlc.New(clk.Now(), 0).Uint64())
+	if err != nil {
+		t.Fatalf("verify rotated node bundle: %v", err)
+	}
+	ns2 := verNode2.Bundle.NodeSlots
+	if ns2 == nil || ns2.SecretGen != 2 || ns2.GRotatedAt != sec2.GRotatedAtUnix || ns2.GGrace != sec2.GGraceSec {
+		t.Fatalf("rotated NodeSlots = %+v, want secret_gen=2 g_rotated_at=%d g_grace=%d", ns2, sec2.GRotatedAtUnix, sec2.GGraceSec)
+	}
+	wantKN1, err := creds.NodeKey(prevCred1[:], tn.nodeID[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantKN2, err := creds.NodeKey(sec2.CredSecret[:], tn.nodeID[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeKeys := make(map[uint64][]byte, len(verNode2.NodeKeys))
+	for _, nk := range verNode2.NodeKeys {
+		k := nk.Key
+		nodeKeys[nk.Generation] = k[:]
+	}
+	if len(nodeKeys) != 2 || !bytes.Equal(nodeKeys[1], wantKN1) || !bytes.Equal(nodeKeys[2], wantKN2) {
+		t.Fatalf("rotated NodeKeys mismatch: got gens %v, want gen 1 and gen 2 K_N", nodeKeys)
+	}
+
+	// Restart again with unchanged sec2 -> NotModified.
+	s4 := newSrv(sec2)
+	if got := get(s4, audDev, devB2); got.Status != sync.BundleNotModified {
+		t.Fatalf("device GetBundle after restart with unchanged sec2 = %d, want BundleNotModified", got.Status)
+	}
+	if got := get(s4, audNode, nodeB2); got.Status != sync.BundleNotModified {
+		t.Fatalf("node GetBundle after restart with unchanged sec2 = %d, want BundleNotModified", got.Status)
+	}
+
+	// Changing grace parameters, clearing prev_* fields, or rotating pseudo/extsub
+	// each reset firstSeq across restarts.
+	secGrace := sec2
+	secGrace.GGraceSec = 120
+	sGrace := newSrv(secGrace)
+	devGrace := get(sGrace, audDev, devB2)
+	if devGrace.Status != sync.BundleOK {
+		t.Fatalf("device GetBundle after GGraceSec change = %d, want BundleOK", devGrace.Status)
+	}
+	nodeGrace := get(sGrace, audNode, nodeB2)
+	if nodeGrace.Status != sync.BundleOK {
+		t.Fatalf("node GetBundle after GGraceSec change = %d, want BundleOK", nodeGrace.Status)
+	}
+
+	secRotAt := secGrace
+	secRotAt.GRotatedAtUnix++
+	sRotAt := newSrv(secRotAt)
+	devRotAt := get(sRotAt, audDev, devGrace)
+	if devRotAt.Status != sync.BundleOK {
+		t.Fatalf("device GetBundle after GRotatedAtUnix change = %d, want BundleOK", devRotAt.Status)
+	}
+	nodeRotAt := get(sRotAt, audNode, nodeGrace)
+	if nodeRotAt.Status != sync.BundleOK {
+		t.Fatalf("node GetBundle after GRotatedAtUnix change = %d, want BundleOK", nodeRotAt.Status)
+	}
+
+	secNoPrev := secRotAt
+	secNoPrev.PrevCredSecret = nil
+	secNoPrev.PrevSubSecret = nil
+	secNoPrev.PrevExtsubSecret = nil
+	sNoPrev := newSrv(secNoPrev)
+	devNoPrev := get(sNoPrev, audDev, devRotAt)
+	if devNoPrev.Status != sync.BundleOK {
+		t.Fatalf("device GetBundle after clearing prev_* = %d, want BundleOK", devNoPrev.Status)
+	}
+	nodeNoPrev := get(sNoPrev, audNode, nodeRotAt)
+	if nodeNoPrev.Status != sync.BundleOK {
+		t.Fatalf("node GetBundle after clearing prev_* = %d, want BundleOK", nodeNoPrev.Status)
+	}
+
+	secPseudo := secNoPrev
+	secPseudo.PseudoSecret[0] ^= 0xff
+	sPseudo := newSrv(secPseudo)
+	devPseudo := get(sPseudo, audDev, devNoPrev)
+	if devPseudo.Status != sync.BundleOK {
+		t.Fatalf("device GetBundle after PseudoSecret change = %d, want BundleOK", devPseudo.Status)
+	}
+	nodePseudo := get(sPseudo, audNode, nodeNoPrev)
+	if nodePseudo.Status != sync.BundleOK {
+		t.Fatalf("node GetBundle after PseudoSecret change = %d, want BundleOK", nodePseudo.Status)
+	}
+
+	secExtsub := secPseudo
+	secExtsub.ExtsubSecret[0] ^= 0xff
+	sExtsub := newSrv(secExtsub)
+	devExtsub := get(sExtsub, audDev, devPseudo)
+	if devExtsub.Status != sync.BundleOK {
+		t.Fatalf("device GetBundle after ExtsubSecret change = %d, want BundleOK", devExtsub.Status)
+	}
+
+	// Compatibility with legacy first_seq.json lacking secrets_digest:
+	// resets cleanly once on upgrade, then returns NotModified on subsequent restarts.
+	legacyJSON, err := json.Marshal(persistedFirstSeq{
+		Version:      firstSeqFileVersion,
+		NetworkID:    hex.EncodeToString(tn.netID[:]),
+		ConfigDigest: compileConfigDigest(&DefaultCompiler{Rand: realRand{}}),
+		BundleTTLMs:  DefaultBundleTTL.Milliseconds(),
+		FirstSeq: map[string]uint64{
+			fmt.Sprintf("%d:%x", audDev.Kind, audDev.ID): 1,
+		},
+		FirstIssuedAt: map[string]int64{
+			fmt.Sprintf("%d:%x", audDev.Kind, audDev.ID): clk.Now(),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaPath := filepath.Join(dir, firstSeqFileName)
+	if err := os.WriteFile(metaPath, legacyJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sLegacy := newSrv(secExtsub)
+	devLegacy := get(sLegacy, audDev, devExtsub)
+	if devLegacy.Status != sync.BundleOK {
+		t.Fatalf("device GetBundle with legacy first_seq.json = %d, want BundleOK", devLegacy.Status)
+	}
+	sAfterLegacy := newSrv(secExtsub)
+	if got := get(sAfterLegacy, audDev, devLegacy); got.Status != sync.BundleNotModified {
+		t.Fatalf("device GetBundle after legacy upgrade restart = %d, want BundleNotModified", got.Status)
+	}
+
+	// Neither first_seq.json nor logs may contain raw/hex secret material.
+	diskBytes, err := os.ReadFile(metaPath) //nolint:gosec // G304: test TempDir path
+	if err != nil {
+		t.Fatal(err)
+	}
+	diskAndLogs := string(diskBytes) + "\n" + logs.String()
+	for _, secretBytes := range [][]byte{
+		tn.secrets.CredSecret[:], tn.secrets.PseudoSecret[:], tn.secrets.SubSecret[:],
+		sec2.CredSecret[:], sec2.SubSecret[:], sec2.ExtsubSecret[:], extsub1[:],
+		secPseudo.PseudoSecret[:], secExtsub.ExtsubSecret[:],
+	} {
+		if hexStr := hex.EncodeToString(secretBytes); strings.Contains(diskAndLogs, hexStr) {
+			t.Fatalf("secret hex %s leaked into first_seq.json or logs", hexStr)
+		}
+	}
+
+	// In-process UpdateSecrets also updates persisted secrets digest for subsequent restarts.
+	dirUpd := t.TempDir()
+	newSrvDir := func(d string, sec SecretsSnapshot) *Server {
+		s, err := NewServer(ServerConfig{
+			NetworkID:     tn.netID,
+			AuthorityID:   tn.auth1ID,
+			SignKey:       tn.auth1Sign,
+			IssuerKey:     tn.issuer1,
+			ListenAddr:    "127.0.0.1:0",
+			Store:         st,
+			Clock:         clk,
+			Rand:          realRand{},
+			Secrets:       sec,
+			DataDir:       d,
+			Logger:        logger,
+			LeaseInterval: -1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	su1 := newSrvDir(dirUpd, tn.secrets)
+	bu1 := get(su1, audDev, nil)
+	if bu1.Status != sync.BundleOK {
+		t.Fatalf("UpdateSecrets test initial = %d, want BundleOK", bu1.Status)
+	}
+	su1.UpdateSecrets(sec2)
+	bu1AfterUpd := get(su1, audDev, bu1)
+	if bu1AfterUpd.Status != sync.BundleOK {
+		t.Fatalf("GetBundle after UpdateSecrets = %d, want BundleOK", bu1AfterUpd.Status)
+	}
+	// Restarting with sec2 preserves firstSeq written under sec2.
+	su2 := newSrvDir(dirUpd, sec2)
+	if got := get(su2, audDev, bu1AfterUpd); got.Status != sync.BundleNotModified {
+		t.Fatalf("GetBundle after restart with unchanged sec2 = %d, want BundleNotModified", got.Status)
+	}
+	// Rolling back to gen-1 secrets on restart resets firstSeq written under sec2.
+	su3 := newSrvDir(dirUpd, tn.secrets)
+	if got := get(su3, audDev, bu1AfterUpd); got.Status != sync.BundleOK {
+		t.Fatalf("GetBundle after rollback to gen-1 secrets = %d, want BundleOK", got.Status)
+	}
 }

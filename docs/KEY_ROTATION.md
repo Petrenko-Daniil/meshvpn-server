@@ -153,14 +153,28 @@ All secret hex values are 64 lowercase hex characters (32 bytes). `secrets_file`
    cp -p /etc/meshd/authority-secrets.json /etc/meshd/authority-secrets.json.bak
    ```
 
-2. Update `/etc/meshd/authority-secrets.json` (generated/exported via `meshctl authority secrets export` on the admin laptop; `meshctl` does not emit `prev_*` fields, so add them explicitly), preserving mode `0600` and owner `meshd:meshd`. Keep `prev_cred_secret_hex` / `prev_sub_secret_hex` / `prev_extsub_secret_hex` (and `g_rotated_at_unix` / `g_grace_sec` for `cred`/`sub`) populated for the transition window.
+2. On the admin laptop, run `meshctl authority secrets rotate --grace-sec SECONDS` once,
+   then `meshctl authority secrets export --out NEW_FILE`. Grace starts at rotation and
+   defaults to zero. During grace the export includes `prev_cred_secret_hex` and
+   `prev_sub_secret_hex` with the rotation time and grace duration. For `secret_gen > 0`,
+   it also includes `prev_extsub_secret_hex` for exactly `secret_gen - 1` by default,
+   even after grace. An authority may have sources or seat profiles missing from the
+   local journal. Keeping this key does not extend device credential or subscription URL grace.
+   Install the file as `/etc/meshd/authority-secrets.json` on each remaining authority
+   with mode `0600` and owner `meshd:meshd`. Remove `authority.secret_gen` from
+   `config.json` or set it to match the export.
 3. Restart `meshd`:
 
    ```sh
    sudo systemctl restart meshd
    ```
 
-4. After the grace window expires (and no external subscription resources reference `secret_gen - 1`), remove `prev_cred_secret_hex` / `prev_sub_secret_hex` / `prev_extsub_secret_hex` and restart `meshd` again.
+4. After grace, export again to a fresh file to omit the previous credential and
+   subscription URL keys. Before rotating again, sync with all authorities and replace
+   any external sources or seat profiles that still need `secret_gen - 1`. Once sync
+   confirms none remain, you can add `--drop-prev-extsub` to the export command to
+   omit the previous external subscription key. The CLI warns when dropping it.
+   Install the new export and restart `meshd` again.
 
 ### Rollback
 
