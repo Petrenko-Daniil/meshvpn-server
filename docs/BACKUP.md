@@ -8,7 +8,7 @@ All paths below use the defaults from `server/deploy/install.sh` (`/etc/meshd` a
 
 | Path | Mode | Required | Purpose |
 |---|---|---|---|
-| `/etc/meshd/config.json` | `0644` or `0600` | Yes | Daemon roles, addresses, pins, `key_dir`, `data_dir`, `overlay` config. |
+| `/etc/meshd/config.json` | `0640` (`root:meshd`) | Yes | Daemon roles, addresses, pins, `key_dir`, `data_dir`, `overlay` config. |
 | `/etc/meshd/network_id` | `0644` or `0600` | If `network_id_file` is set | 64-char lowercase hex network ID. |
 | `/etc/meshd/authority-secrets.json` | `0600` | If `authority.secrets_file` is set | Authority secrets (`cred`, `pseudo`, `sub`, `extsub`, `secret_gen`). `meshd` rejects files with any group/other permission bits. |
 | `authority.tls_cert_path`, `authority.tls_key_path` | cert `0644`, key `0600` | If configured | Public subscription listener TLS certificate and key. |
@@ -17,8 +17,8 @@ All paths below use the defaults from `server/deploy/install.sh` (`/etc/meshd` a
 | `/var/lib/meshd/authority/first_seq.json` | `0600` | Optional (authority) | Cached per-audience `firstSeq` thresholds. Safe to omit; if missing or mismatched, `meshd` starts with an empty cache and devices recompile bundles on next fetch. |
 | `/var/lib/meshd/extsub/` | dir `0700`, files `0600` | Optional (authority with `extsub_secret_hex`) | Local `*.rec` external-subscription snapshot cache (not replicated across authorities). |
 | `/var/lib/meshd/node/state.json` | `0600` | Optional (node) | Last verified node bundle and metadata. |
-| `/var/lib/meshd/node/anti_rollback.json` | `0600` | Optional (node) | Verified sequence floor and chain head. Keep together with `state.json`. |
-| `/var/lib/meshd/.install-manifest` | `0600` | Optional | Used only by `server/deploy/install.sh uninstall`. |
+| `/var/lib/meshd/node/anti_rollback.json` | `0600` | Optional (node) | Verified sequence floor, chain head, visible operation count and recent log digests. Keep together with `state.json`. |
+| `/etc/meshd/.install-manifest` | `0600` (root) | Optional | Installation and uninstall records. Never import an old manifest from the data directory. |
 
 If `config.json` leaves `data_dir` empty, `meshd` keeps authority state and external-subscription snapshots in memory and persists no node state.
 

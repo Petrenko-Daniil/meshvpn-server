@@ -68,10 +68,16 @@ What `install.sh` does in this single pass:
 - Verifies none of the requested ports (`127.0.0.1:8443`, `443/tcp`, `8443/udp`) are already in use.
 - Creates system user/group `meshd`, `/etc/meshd`, and `/var/lib/meshd`.
 - Installs `/usr/local/bin/meshd` (`0755`) and runs `meshd init-keys --dir /var/lib/meshd/keys --authority --json` (generating an issuer key plus two independent secret base paths: `api_path` and `sub_path`, per ADR-0043).
-- Writes `/etc/meshd/config.json` (mode `0640`, owner `meshd:meshd`) with `authority.api_paths`, `authority.sub_paths`, referencing `/etc/meshd/network_id` (`network_id_file`) and `/etc/meshd/authority-secrets.json` (`secrets_file`). On combined `authority,node` installs, `node.authorities[0].url` includes the generated API base path.
+- Writes `/etc/meshd/config.json` (mode `0640`, owner `root:meshd`) with `authority.api_paths`, `authority.sub_paths`, referencing `/etc/meshd/network_id` (`network_id_file`) and `/etc/meshd/authority-secrets.json` (`secrets_file`). On combined `authority,node` installs, `node.authorities[0].url` includes the generated API base path.
 - Installs and enables the hardened systemd unit `/etc/systemd/system/meshd.service` (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `StateDirectory=meshd`, `CAP_NET_BIND_SERVICE` + `CAP_NET_ADMIN` only).
 - Opens only `443/tcp` and `8443/udp` in `ufw` (if active) or its own `nftables` table `inet meshd` (never flushing existing rules).
 - Prints `authority_listen`, `authority_api_path`, `authority_url`, `authority_sub_path`, `sub_url`, and all public keys in lowercase hex (`node_id`, `sign_key`, `box_key`, `issuer_key`, `reality_public`, `awg_public`, `overlay_public`, `hy2_cert_sha256`, `hy2_public_key`, `hy2_spki_sha256`).
+
+**Reinstalling or upgrading.** The installer keeps existing JSON settings unless you supply the corresponding flags. Repeatable peer and path flags replace the whole list. When rotating the local authority URL, the installer also updates a matching first local node endpoint and keeps its pins. Use the same `--config-dir` on subsequent installs and uninstall.
+
+The installer stores its private manifest at `/etc/meshd/.install-manifest` (root, `0600`). Keep the configuration directory owned by `root:meshd` with mode `0750` and restrict the service group to the daemon. The daemon can read `config.json` through that group, including any inline secrets. Prefer a separate `0600` secrets file.
+
+For an older installation with daemon-owned configuration, stop the service and restore reviewed configuration in a fresh root-controlled directory with the permissions above before upgrading. Keep the network ID and secrets files readable by the service. Never copy the legacy manifest from the data directory. A managed systemd unit lets the installer recognize the reviewed config. The new manifest cannot reconstruct ownership of older keys, accounts, pending files or firewall rules. Review those separately on uninstall.
 
 Example output (fake values):
 

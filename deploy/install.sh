@@ -282,7 +282,9 @@ parse_args() {
     esac
   fi
 
+  CONFIG_FLAGS=" "
   while [[ $# -gt 0 ]]; do
+    CONFIG_FLAGS+="$1 "
     case "$1" in
       --uninstall)
         ACTION="uninstall"
@@ -454,7 +456,54 @@ resolve_paths() {
   DATA_DIR="${MESHD_ROOT}${DATA_DIR_REL}"
   KEY_DIR="${DATA_DIR}/keys"
   UNIT_PATH="${MESHD_ROOT}${UNIT_PATH_REL}"
-  MANIFEST_PATH="${DATA_DIR}/.install-manifest"
+  # Never read or migrate the legacy manifest in the service-writable data directory.
+  MANIFEST_PATH="${CONFIG_DIR}/.install-manifest"
+}
+
+# Check from the trusted root down, before opening any installer metadata.
+# MESHD_ROOT uses the test runner as the owner in place of root.
+check_trusted_path() {
+  local rel="$1" path="$MESHD_ROOT" part mode owner=0
+  local -a parts
+  [[ -z "$MESHD_ROOT" ]] || owner="$EUID"
+  [[ "$rel" == /* && "$rel" != *[[:cntrl:]]* ]] || die "expected a clean absolute path"
+  IFS=/ read -ra parts <<<"$rel"
+  for part in "${parts[@]}"; do
+    [[ -n "$part" ]] || continue
+    [[ "$part" != .. && "$part" != . ]] || die "unsafe path component"
+    path+="/$part"
+    [[ ! -L "$path" ]] || die "refusing symlink at $path"
+    [[ -e "$path" ]] || continue
+    mode="$(stat -c '%a' "$path")"
+    [[ "$(stat -c '%u' "$path")" == "$owner" ]] && (( (8#$mode & 022) == 0 )) ||
+      die "unsafe ownership or permissions at $path; restore reviewed, root-owned files before upgrading"
+  done
+}
+
+check_install_paths() {
+  check_trusted_path "$CONFIG_DIR_REL/.install-manifest"
+  if [[ -e "$MANIFEST_PATH" ]]; then
+    [[ -f "$MANIFEST_PATH" && "$(stat -c %h "$MANIFEST_PATH")" == 1 ]] || die "invalid install manifest"
+  fi
+  check_trusted_path "$CONFIG_DIR_REL/config.json"
+  [[ ! -e "$CONFIG_DIR/config.json" || -f "$CONFIG_DIR/config.json" ]] || die "invalid config file"
+  # A config directory identifies one installation, even for custom data paths.
+  local saved_data
+  saved_data="$(manifest_get data_path | head -n1)"
+  if [[ -n "$saved_data" && "$CONFIG_FLAGS" != *" --data-dir "* ]]; then
+    DATA_DIR_REL="$saved_data"
+    resolve_paths
+  fi
+  check_trusted_path "$UNIT_PATH_REL"
+  check_trusted_path "$BIN_DEST_REL"
+  check_trusted_path "$(dirname "$DATA_DIR_REL")"
+  [[ "$DATA_DIR_REL" == /* && "$DATA_DIR_REL" != */ && "$DATA_DIR_REL" != */. && "$DATA_DIR_REL" != */.. &&
+     "$DATA_DIR_REL" != *[[:cntrl:]]* && ! -L "$DATA_DIR" ]] || die "unsafe data directory"
+  [[ "$CONFIG_DIR_REL/" != "$DATA_DIR_REL/"* && "$BIN_DEST_REL" != "$DATA_DIR_REL/"* ]] ||
+    die "config and binary must be outside the data directory"
+  if [[ "$ACTION" == uninstall && -n "$saved_data" && "$DATA_DIR_REL" != "$saved_data" ]]; then
+    die "data directory does not match the install manifest"
+  fi
 }
 
 manifest_has() {
@@ -481,10 +530,10 @@ manifest_add() {
     log "[dry-run] record in manifest: ${key}=${val}"
     return 0
   fi
-  mkdir -p "$(dirname "$MANIFEST_PATH")"
-  chmod 0700 "$(dirname "$MANIFEST_PATH")" || true
-  touch "$MANIFEST_PATH"
-  chmod 0600 "$MANIFEST_PATH"
+  [[ "$val" != *[[:cntrl:]]* ]] || die "invalid manifest value"
+  if [[ ! -e "$MANIFEST_PATH" ]]; then
+    (umask 077; set -C; : >"$MANIFEST_PATH")
+  fi
   if ! grep -Fxq "${key}=${val}" "$MANIFEST_PATH"; then
     printf '%s=%s\n' "$key" "$val" >>"$MANIFEST_PATH"
   fi
@@ -496,123 +545,194 @@ manifest_set() {
     log "[dry-run] record in manifest: ${key}=${val}"
     return 0
   fi
-  mkdir -p "$(dirname "$MANIFEST_PATH")"
-  chmod 0700 "$(dirname "$MANIFEST_PATH")" || true
+  [[ "$val" != *[[:cntrl:]]* ]] || die "invalid manifest value"
+  local tmp
+  tmp="$(mktemp "${MANIFEST_PATH}.XXXXXX")"
   if [[ -f "$MANIFEST_PATH" ]]; then
-    local tmp="${MANIFEST_PATH}.tmp.$$"
-    grep -v "^${key}=" "$MANIFEST_PATH" >"$tmp" || true
-    printf '%s=%s\n' "$key" "$val" >>"$tmp"
-    chmod 0600 "$tmp"
-    mv -f "$tmp" "$MANIFEST_PATH"
-  else
-    printf '%s=%s\n' "$key" "$val" >"$MANIFEST_PATH"
-    chmod 0600 "$MANIFEST_PATH"
+    sed "/^${key}=/d" "$MANIFEST_PATH" >"$tmp"
   fi
+  printf '%s=%s\n' "$key" "$val" >>"$tmp"
+  mv -fT "$tmp" "$MANIFEST_PATH"
 }
 
-# Read a string field directly inside "authority" (brace depth 1) in config.json.
-config_get_authority_str() {
-  local field="$1"
-  local cfg_path="${CONFIG_DIR}/config.json"
-  [[ -f "$cfg_path" ]] || return 0
-  awk -v field="$field" '
-    BEGIN { buf=""; key="\"" field "\""; keylen=length(key) }
-    { buf = buf $0 "\n" }
+# Use the same JSON reader for validation, defaults and explicit overrides.
+# Keep raw values (including nested objects and arrays) for all other settings.
+config_json() {
+  local field="$1" cfg="$CONFIG_DIR/config.json"
+  [[ -f "$cfg" ]] || return 0
+  local -a inputs=("$cfg")
+  [[ "$field" != merge ]] || inputs+=(-)
+  awk -v field="$field" -v flags="$CONFIG_FLAGS" '
+    function bad() { print "invalid existing or generated config.json" > "/dev/stderr"; exit 2 }
+    function ws() { while (substr(src,pos,1) ~ /[[:space:]]/) pos++ }
+    function take(c) {
+      ws()
+      if (substr(src,pos,1) != c) return 0
+      pos++
+      return 1
+    }
+    function quoted(    start,c) {
+      if (!take("\"")) bad()
+      start=pos
+      while (pos <= length(src)) {
+        c=substr(src,pos++,1)
+        if (c=="\"") return substr(src,start,pos-start-1)
+        if (c=="\\") pos++
+      }
+      bad()
+    }
+    function value(path,depth,    start,key,child,kind,endchar) {
+      if (depth>64) bad()
+      ws()
+      start=pos
+      kind=substr(src,pos,1)
+      if (kind=="{" || kind=="[") {
+        pos++
+        endchar=(kind=="{" ? "}" : "]")
+        if (!take(endchar)) {
+          do {
+            if (kind=="{") {
+              key=quoted()
+              if (!take(":")) bad()
+            } else key=count[path]+0
+            child=path "." key
+            if (child in raw) bad()
+            names[path,++count[path]]=key
+            value(child,depth+1)
+          } while (take(","))
+          if (!take(endchar)) bad()
+        }
+      } else if (kind=="\"") {
+        quoted()
+      } else {
+        if (!match(substr(src,pos),/^(true|false|null|-?(0|[1-9][0-9]*)([.][0-9]+)?([Ee][+-]?[0-9]+)?)/)) bad()
+        pos+=RLENGTH
+      }
+      raw[path]=substr(src,start,pos-start)
+    }
+    function parse(text,prefix) {
+      src=text; pos=1
+      value(prefix,0)
+      ws()
+      if (pos<=length(src) || substr(raw[prefix],1,1)!="{") bad()
+    }
+    function get(path,    v) {
+      v=raw["old." path]
+      return substr(v,1,1)=="\"" ? substr(v,2,length(v)-2) : v
+    }
+    function flag(name) { return index(flags," --" name " ")>0 }
+    function override(name,path) { if (flag(name)) change["." path]=1 }
+    function merge(path,indent,    old,new,i,key,p,v,out,changed) {
+      old="old" path; new="new" path
+      for (i=1;i<=count[old]+count[new];i++) {
+        if (i<=count[old]) key=names[old,i]
+        else {
+          key=names[new,i-count[old]]
+          if ((old "." key) in raw) continue
+        }
+        p=path "." key
+        v=raw["old" p]
+        if (change[p]) v=raw["new" p]
+        else if (p==".node" || p==".authority" || p==".authority.secrets" || p==".node.probe_sink") {
+          if (!v && (p==".node" || p==".authority")) v=raw["new" p]
+          else v=merge(p,indent "  ")
+        }
+        if (v!=raw["old" p]) changed=1
+        if (v!="") out=out (out!="" ? "," : "") "\n" indent "  \"" key "\": " v
+      }
+      return changed ? "{" out "\n" indent "}" : raw[old]
+    }
+    FILENAME!="-" { existing=existing $0 "\n"; next }
+    { generated=generated $0 "\n" }
     END {
-      if (!match(buf, /"authority"[[:space:]]*:[[:space:]]*\{/)) exit
-      s = substr(buf, RSTART + RLENGTH - 1)
-      depth = 0; in_str = 0; esc = 0
-      n = length(s)
-      for (i = 1; i <= n; i++) {
-        c = substr(s, i, 1)
-        if (in_str) {
-          if (esc) { esc = 0; continue }
-          if (c == "\\") { esc = 1; continue }
-          if (c == "\"") in_str = 0
-          continue
-        }
-        if (c == "\"") {
-          if (depth == 1 && substr(s, i, keylen) == key) {
-            rest = substr(s, i + keylen)
-            if (match(rest, /^[[:space:]]*:[[:space:]]*"[^"]*"/)) {
-              val = substr(rest, RSTART, RLENGTH)
-              sub(/^[[:space:]]*:[[:space:]]*"/, "", val)
-              sub(/"$/, "", val)
-              print val
-              exit
-            }
-          }
-          in_str = 1
-          continue
-        }
-        if (c == "{") depth++
-        else if (c == "}") {
-          depth--
-          if (depth == 0) exit
+      parse(existing,"old")
+      if (field!="merge") {
+        if (substr(get(field),1,1)=="[") {
+          for (i=0;i<count["old." field];i++) print get(field "." i)
+        } else print get(field)
+        exit
+      }
+      parse(generated,"new")
+      if (flag("role") || flag("roles")) {
+        change[".roles"]=1
+        if (!raw["new.node"]) change[".node"]=1
+        if (!raw["new.authority"]) change[".authority"]=1
+      }
+      if (flag("network-id") || flag("network-id-file")) change[".network_id"]=change[".network_id_file"]=1
+      if (flag("data-dir")) change[".key_dir"]=change[".data_dir"]=1
+      override("log-level","log_level")
+      override("authority-listen","authority.listen_addr")
+      override("public-sub-listen","authority.public_sub_listen_addr")
+      override("tls-cert-path","authority.tls_cert_path")
+      override("tls-key-path","authority.tls_key_path")
+      override("api-path","authority.api_paths")
+      override("sub-path","authority.sub_paths")
+      override("site-dir","authority.site_dir")
+      override("authority-peer","authority.peers")
+      override("secrets-file","authority.secrets_file")
+      override("secrets-file","authority.secrets")
+      override("cred-secret-hex","authority.secrets.cred_secret_hex")
+      override("pseudo-secret-hex","authority.secrets.pseudo_secret_hex")
+      override("sub-secret-hex","authority.secrets.sub_secret_hex")
+      if (raw["new.authority.secrets"]) change[".authority.secrets_file"]=1
+      override("entry","node.is_entry")
+      override("no-entry","node.is_entry")
+      override("overlay-addr","node.overlay_addr")
+      override("probe-sink-listen","node.probe_sink.enabled")
+      override("probe-sink-listen","node.probe_sink.listen_addr")
+      override("probe-sink-listen","node.probe_sink.addrs")
+      override("node-authority","node.authorities")
+      # Follow an explicitly rotated local endpoint, retaining custom peers and pins.
+      if ((flag("api-path") || flag("authority-listen")) && !flag("node-authority") && raw["new.authority"]) {
+        hp=get("authority.listen_addr")
+        sub(/^0[.]0[.]0[.]0:|^[*]:/,"127.0.0.1:",hp)
+        sub(/^\[::\]:/,"[::1]:",hp)
+        if (hp && get("node.authorities.0.url")=="https://" hp get("authority.api_paths.0")) {
+          arr=raw["old.node.authorities"]
+          url=raw["old.node.authorities.0.url"]
+          at=index(arr,url)
+          raw["new.node.authorities"]=substr(arr,1,at-1) raw["new.node.authorities.0.url"] substr(arr,at+length(url))
+          change[".node.authorities"]=1
         }
       }
+      print merge("","")
     }
-  ' "$cfg_path"
+  ' "${inputs[@]}"
 }
 
-# Read a string array field directly inside "authority" (brace depth 1) in
-# config.json. Prints one element per line and returns 0 if the key exists;
-# returns 1 if the key is absent.
-config_get_authority_array() {
-  local field="$1"
-  local cfg_path="${CONFIG_DIR}/config.json"
-  [[ -f "$cfg_path" ]] || return 1
-  awk -v field="$field" '
-    BEGIN { buf=""; key="\"" field "\""; keylen=length(key); found=0 }
-    { buf = buf $0 "\n" }
-    END {
-      if (!match(buf, /"authority"[[:space:]]*:[[:space:]]*\{/)) exit 1
-      s = substr(buf, RSTART + RLENGTH - 1)
-      depth = 0; in_str = 0; esc = 0
-      n = length(s)
-      for (i = 1; i <= n; i++) {
-        c = substr(s, i, 1)
-        if (in_str) {
-          if (esc) { esc = 0; continue }
-          if (c == "\\") { esc = 1; continue }
-          if (c == "\"") in_str = 0
-          continue
-        }
-        if (c == "\"") {
-          if (depth == 1 && substr(s, i, keylen) == key) {
-            rest = substr(s, i + keylen)
-            if (match(rest, /^[[:space:]]*:[[:space:]]*\[/)) {
-              arr = substr(rest, RSTART + RLENGTH)
-              found = 1
-              in_astr = 0; aesc = 0; cur = ""
-              m = length(arr)
-              for (j = 1; j <= m; j++) {
-                ac = substr(arr, j, 1)
-                if (in_astr) {
-                  if (aesc) { cur = cur ac; aesc = 0; continue }
-                  if (ac == "\\") { aesc = 1; continue }
-                  if (ac == "\"") { print cur; cur = ""; in_astr = 0; continue }
-                  cur = cur ac
-                  continue
-                }
-                if (ac == "\"") { in_astr = 1; cur = ""; continue }
-                if (ac == "]") exit 0
-              }
-              exit 0
-            }
-          }
-          in_str = 1
-          continue
-        }
-        if (c == "{") depth++
-        else if (c == "}") {
-          depth--
-          if (depth == 0) exit 1
-        }
-      }
-      if (!found) exit 1
-    }
-  ' "$cfg_path"
+load_config_defaults() {
+  [[ -f "$CONFIG_DIR/config.json" ]] || return 0
+  local roles
+  roles="$(config_json roles)"
+  if [[ -n "$roles" && "$CONFIG_FLAGS" != *" --role "* && "$CONFIG_FLAGS" != *" --roles "* ]]; then
+    ROLES_CSV="${roles//$'\n'/,}"
+  fi
+  if [[ -z "$NETWORK_ID$NETWORK_ID_FILE_REL" ]]; then
+    NETWORK_ID="$(config_json network_id)"
+    NETWORK_ID_FILE_REL="$(config_json network_id_file)"
+    NETWORK_ID_FILE_REL="${NETWORK_ID_FILE_REL#"$MESHD_ROOT"}"
+  fi
+  if [[ ",$ROLES_CSV," == *,authority,* ]]; then
+    if [[ -z "$SECRETS_FILE_REL$OPT_CRED_HEX$OPT_PSEUDO_HEX$OPT_SUB_HEX" ]]; then
+      SECRETS_FILE_REL="$(config_json authority.secrets_file)"
+      SECRETS_FILE_REL="${SECRETS_FILE_REL#"$MESHD_ROOT"}"
+    fi
+    [[ -n "$PUBLIC_SUB_LISTEN" ]] || PUBLIC_SUB_LISTEN="$(config_json authority.public_sub_listen_addr)"
+  fi
+  if [[ ",$ROLES_CSV," == *,node,* ]]; then
+    if [[ "$CONFIG_FLAGS" != *" --entry "* && "$CONFIG_FLAGS" != *" --no-entry "* && "$(config_json node.is_entry)" == false ]]; then
+      IS_ENTRY=0
+    fi
+    [[ -n "$OVERLAY_ADDR" ]] || OVERLAY_ADDR="$(config_json node.overlay_addr)"
+    if [[ -z "$PROBE_SINK_LISTEN" && "$(config_json node.probe_sink.enabled)" == true ]]; then
+      PROBE_SINK_LISTEN="$(config_json node.probe_sink.listen_addr)"
+    fi
+    if [[ ${#NODE_AUTHORITIES[@]} -eq 0 && ",$ROLES_CSV," != *,authority,* ]]; then
+      local first
+      first="$(config_json node.authorities.0.url)"
+      [[ -z "$first" ]] || NODE_AUTHORITIES=("$first")
+    fi
+  fi
 }
 
 rand_high_port() {
@@ -887,8 +1007,7 @@ ensure_system_user() {
   else
     die "neither useradd nor adduser found to create system user '$SERVICE_USER'"
   fi
-  manifest_add "user_created" "1"
-  manifest_add "service_user" "$SERVICE_USER"
+  user_created=1
 }
 
 own_path() {
@@ -921,7 +1040,8 @@ install_binary() {
     return 0
   fi
   mkdir -p "$(dirname "$BIN_DEST")"
-  local tmp="${BIN_DEST}.tmp.$$"
+  local tmp
+  tmp="$(mktemp "${BIN_DEST}.XXXXXX")"
   cp "$BINARY_SRC" "$tmp"
   chmod 0755 "$tmp"
   mv -f "$tmp" "$BIN_DEST"
@@ -930,7 +1050,7 @@ install_binary() {
 }
 
 write_atomic_file() {
-  local path="$1" mode="$2" content="$3" owner_meshd="${4:-0}"
+  local path="$1" mode="$2" content="$3" service_config="${4:-0}"
   if [[ -f "$path" ]]; then
     local cur
     cur="$(cat "$path")"
@@ -943,11 +1063,15 @@ write_atomic_file() {
     return 0
   fi
   mkdir -p "$(dirname "$path")"
-  local tmp="${path}.tmp.$$"
+  local tmp
+  tmp="$(mktemp "${path}.XXXXXX")"
   printf '%s\n' "$content" >"$tmp"
   chmod "$mode" "$tmp"
-  if [[ "$owner_meshd" -eq 1 && -z "$MESHD_ROOT" ]]; then
-    chown "${SERVICE_USER}:${SERVICE_USER}" "$tmp"
+  if [[ "$service_config" -eq 1 && -z "$MESHD_ROOT" ]]; then
+    # Grant read access through the private service group. Root retains
+    # ownership so the daemon cannot replace settings read on upgrade.
+    chown "root:${SERVICE_USER}" "$tmp"
+    chmod g+r "$tmp"
   fi
   mv -f "$tmp" "$path"
   return 0
@@ -1135,6 +1259,11 @@ do_install() {
     die "must run as root on target host (or use --dry-run / MESHD_ROOT for testing)"
   fi
 
+  if [[ -e "$CONFIG_DIR/config.json" ]] && ! manifest_has "config_file" "${CONFIG_DIR_REL}/config.json" &&
+     ! grep -Fq '# Managed by MeshVPN server/deploy/install.sh' "$UNIT_PATH" 2>/dev/null; then
+    die "refusing to overwrite unmanaged config file $CONFIG_DIR/config.json"
+  fi
+  load_config_defaults
   local has_auth=0 has_node=0
   local IFS=',' r
   read -r -a role_arr <<<"$ROLES_CSV"
@@ -1192,21 +1321,14 @@ do_install() {
     if [[ "$has_node" -eq 1 && "$IS_ENTRY" -eq 1 ]]; then
       default_auth_host="127.0.0.1"
     fi
-    local saved_port="" existing_listen="" existing_port=""
+    local saved_port=""
     saved_port="$(manifest_get "authority_port" | head -n1)"
     if [[ "$saved_port" =~ ^0*([1-9][0-9]{0,4})$ ]] && (( 10#${BASH_REMATCH[1]} <= 65535 )); then
       saved_port="${BASH_REMATCH[1]}"
     else
       saved_port=""
     fi
-    existing_listen="$(config_get_authority_str "listen_addr")"
-    if [[ -n "$existing_listen" ]]; then
-      if IFS=$'\t' read -r _ existing_port <<<"$(split_host_port "$existing_listen")"; then
-        if [[ -z "$saved_port" || "$existing_port" == "$saved_port" ]]; then
-          AUTHORITY_LISTEN="$existing_listen"
-        fi
-      fi
-    fi
+    AUTHORITY_LISTEN="$(config_json authority.listen_addr)"
     if [[ -z "$AUTHORITY_LISTEN" ]]; then
       if [[ -n "$saved_port" ]]; then
         AUTHORITY_LISTEN="${default_auth_host}:${saved_port}"
@@ -1229,8 +1351,8 @@ do_install() {
   elif [[ "$has_auth" -eq 1 ]]; then
     # Keep existing certificate/key paths across reinstall/upgrade.
     local saved_cert="" saved_key=""
-    saved_cert="$(config_get_authority_str "tls_cert_path")"
-    saved_key="$(config_get_authority_str "tls_key_path")"
+    saved_cert="$(config_json authority.tls_cert_path)"
+    saved_key="$(config_json authority.tls_key_path)"
     if [[ -z "$saved_cert" ]]; then
       saved_cert="$(manifest_get "tls_cert_path" | head -n1)"
     fi
@@ -1261,7 +1383,7 @@ do_install() {
   fi
   if [[ "$has_auth" -eq 1 && -z "$SITE_DIR" ]]; then
     local saved_site_dir=""
-    saved_site_dir="$(config_get_authority_str "site_dir")"
+    saved_site_dir="$(config_json authority.site_dir)"
     if [[ -n "$saved_site_dir" ]]; then
       SITE_DIR="$saved_site_dir"
     fi
@@ -1354,24 +1476,26 @@ do_install() {
   fw_backend="$(detect_firewall)"
 
   # 1. Create system user & directories.
+  local user_created=0
   ensure_system_user
+  if [[ ! -d "$CONFIG_DIR" ]]; then
+    run_cmd mkdir -p -m 0750 "$CONFIG_DIR"
+    if [[ -z "$MESHD_ROOT" ]]; then
+      run_cmd chown "root:${SERVICE_USER}" "$CONFIG_DIR"
+    fi
+    manifest_add "config_dir" "$CONFIG_DIR_REL"
+  fi
+  if [[ "$user_created" -eq 1 ]]; then
+    manifest_add "user_created" "1"
+    manifest_add "service_user" "$SERVICE_USER"
+  fi
 
   if [[ ! -d "$DATA_DIR" ]]; then
     run_cmd mkdir -p "$DATA_DIR"
     own_path 0700 "$DATA_DIR"
     manifest_add "data_dir" "$DATA_DIR_REL"
   fi
-  if [[ ! -d "$KEY_DIR" ]]; then
-    run_cmd mkdir -p "$KEY_DIR"
-    own_path 0700 "$KEY_DIR"
-    manifest_add "keys_dir" "${DATA_DIR_REL}/keys"
-  fi
-  if [[ ! -d "$CONFIG_DIR" ]]; then
-    run_cmd mkdir -p "$CONFIG_DIR"
-    own_path 0750 "$CONFIG_DIR"
-    manifest_add "config_dir" "$CONFIG_DIR_REL"
-  fi
-
+  manifest_set "data_path" "$DATA_DIR_REL"
   # Pending-mode files (network_id, authority-secrets.json) are copied in by the
   # admin after bootstrap-admin.sh. install.sh chose their location, so they are
   # recorded for uninstall unless they already existed before the first install.
@@ -1388,15 +1512,22 @@ do_install() {
   local pub_json_path="${KEY_DIR}/public.json"
   local sign_key_file="${KEY_DIR}/sign.key"
   local issuer_key_file="${KEY_DIR}/issuer.key"
-  local pub_json=""
+  local pub_json="" staging=""
 
+  [[ ! -L "$KEY_DIR" && ! -L "$pub_json_path" ]] || die "refusing symlink in key directory"
   if [[ -f "$sign_key_file" ]]; then
     if [[ "$has_auth" -eq 1 && ! -f "$issuer_key_file" ]]; then
       die "existing keys in $KEY_DIR lack issuer.key required for authority role"
     fi
     log "Existing keys found in ${KEY_DIR}; keeping identity unchanged."
     if [[ -f "$pub_json_path" ]]; then
-      pub_json="$(cat "$pub_json_path")"
+      # Never open a daemon-controlled file as root. The public identity is
+      # informational on upgrades; existing pins are kept in config.json.
+      if [[ -n "$MESHD_ROOT" ]]; then
+        pub_json="$(cat "$pub_json_path")"
+      elif [[ "$DRY_RUN" -eq 0 ]] && command -v su >/dev/null 2>&1; then
+        pub_json="$(su -s /bin/sh -c 'cat "$1"' "$SERVICE_USER" sh "$pub_json_path")"
+      fi
     fi
   else
     local -a init_args=("init-keys" "--dir" "$KEY_DIR" "--json")
@@ -1406,11 +1537,22 @@ do_install() {
     if [[ "$DRY_RUN" -eq 1 ]]; then
       run_cmd "$BIN_DEST" "${init_args[@]}"
     else
-      pub_json="$("$BIN_DEST" "${init_args[@]}")"
-      manifest_add "keys_initialized" "1"
-      if [[ -z "$MESHD_ROOT" ]]; then
-        chown -R "${SERVICE_USER}:${SERVICE_USER}" "$KEY_DIR"
+      # Generate outside the daemon-writable tree, then publish by rename.
+      staging="$(mktemp -d "$(dirname "$DATA_DIR")/.meshd-keys.XXXXXX")"
+      init_args[2]="$staging/keys"
+      if ! pub_json="$("$BIN_DEST" "${init_args[@]}")"; then
+        rm -rf "$staging"
+        die "key initialization failed"
       fi
+      if [[ -z "$MESHD_ROOT" ]]; then
+        chown -R "${SERVICE_USER}:${SERVICE_USER}" "$staging/keys"
+      fi
+      if ! mv -T "$staging/keys" "$KEY_DIR"; then
+        rm -rf "$staging"
+        die "could not install keys in $KEY_DIR"
+      fi
+      rmdir "$staging"
+      manifest_add "keys_initialized" "1"
     fi
   fi
 
@@ -1423,8 +1565,10 @@ do_install() {
     box_key="$(json_get_str "$pub_json" "box_key")"
     issuer_key="$(json_get_str "$pub_json" "issuer_key")"
     issuer_key_id="$(json_get_str "$pub_json" "issuer_key_id")"
-    gen_api_path="$(json_get_str "$pub_json" "api_path")"
-    gen_sub_path="$(json_get_str "$pub_json" "sub_path")"
+    if [[ -n "${staging:-}" ]]; then
+      gen_api_path="$(json_get_str "$pub_json" "api_path")"
+      gen_sub_path="$(json_get_str "$pub_json" "sub_path")"
+    fi
     reality_pub="$(json_get_str "$pub_json" "reality_public")"
     awg_pub="$(json_get_str "$pub_json" "awg_public")"
     overlay_pub="$(json_get_str "$pub_json" "overlay_public")"
@@ -1436,15 +1580,12 @@ do_install() {
   # 4. Write /etc/meshd/config.json in one pass (using network_id_file if --network-id is omitted).
   local cfg_path="${CONFIG_DIR}/config.json"
   local cfg_changed=0
-  if [[ -f "$cfg_path" ]] && ! manifest_has "config_file" "${CONFIG_DIR_REL}/config.json"; then
-    die "refusing to overwrite unmanaged config file $cfg_path"
-  fi
   if [[ "$has_auth" -eq 1 ]]; then
     local existing_cfg=0
     [[ -f "$cfg_path" ]] && existing_cfg=1
     if [[ "$HAS_API_PATHS" -eq 0 ]]; then
       local existing_api_out=""
-      if existing_api_out="$(config_get_authority_array "api_paths")"; then
+      if existing_api_out="$(config_json authority.api_paths)" && [[ -n "$existing_api_out" ]]; then
         API_PATHS=()
         while IFS= read -r line; do
           API_PATHS+=("$line")
@@ -1465,7 +1606,7 @@ do_install() {
     fi
     if [[ "$HAS_SUB_PATHS" -eq 0 ]]; then
       local existing_sub_out=""
-      if existing_sub_out="$(config_get_authority_array "sub_paths")"; then
+      if existing_sub_out="$(config_json authority.sub_paths)" && [[ -n "$existing_sub_out" ]]; then
         SUB_PATHS=()
         while IFS= read -r line; do
           SUB_PATHS+=("$line")
@@ -1493,8 +1634,11 @@ do_install() {
   fi
   local cfg_json
   cfg_json="$(build_config_json "$has_auth" "$has_node" "$sign_key" "$node_id")"
+  if [[ -f "$cfg_path" ]]; then
+    cfg_json="$(config_json merge <<<"$cfg_json")"
+  fi
   local cfg_mode="0640"
-  if [[ -n "$OPT_CRED_HEX" || -n "$OPT_PSEUDO_HEX" || -n "$OPT_SUB_HEX" ]]; then
+  if [[ "$cfg_json" == *\"secrets\"* ]]; then
     cfg_mode="0600"
   fi
   if write_atomic_file "$cfg_path" "$cfg_mode" "$cfg_json" 1; then
@@ -1618,6 +1762,7 @@ do_install() {
 track_pending_file() {
   local key="$1" rel="$2"
   [[ -n "$rel" ]] || return 0
+  check_trusted_path "$(dirname "$rel")"
   if manifest_has "$key" "$rel"; then
     return 0
   fi
@@ -1645,6 +1790,7 @@ do_uninstall() {
 
   # 1. Stop, disable, and remove systemd unit only if we created it.
   if [[ -n "$unit_rel" ]]; then
+    [[ "$unit_rel" == "$UNIT_PATH_REL" ]] || die "unexpected unit path"
     local unit_full="${MESHD_ROOT}${unit_rel}"
     local unit_name
     unit_name="$(basename "$unit_rel")"
@@ -1692,6 +1838,7 @@ do_uninstall() {
 
   # 3. Remove config file we created (leaving any unrelated files intact).
   if [[ -n "$cfg_rel" ]]; then
+    [[ "$cfg_rel" == "$CONFIG_DIR_REL/config.json" ]] || die "unexpected config path"
     local cfg_full="${MESHD_ROOT}${cfg_rel}"
     if [[ -e "$cfg_full" ]]; then
       run_cmd rm -f "$cfg_full"
@@ -1701,38 +1848,35 @@ do_uninstall() {
   for pending_key in network_id_file secrets_file; do
     while IFS= read -r pending_rel; do
       [[ -z "$pending_rel" ]] && continue
+      check_trusted_path "$(dirname "$pending_rel")"
       if [[ -e "${MESHD_ROOT}${pending_rel}" || -L "${MESHD_ROOT}${pending_rel}" ]]; then
         run_cmd rm -f "${MESHD_ROOT}${pending_rel}"
       fi
     done < <(manifest_get "$pending_key")
   done
+  local remove_config_dir=0
   if manifest_has_key "config_dir"; then
-    local cfg_dir_rel
-    cfg_dir_rel="$(manifest_get "config_dir" | head -n1)"
-    local cfg_dir_full="${MESHD_ROOT}${cfg_dir_rel}"
-    if [[ -d "$cfg_dir_full" ]]; then
-      if [[ "$DRY_RUN" -eq 1 ]]; then
-        log "[dry-run] rmdir (if empty) $cfg_dir_full"
-      else
-        rmdir "$cfg_dir_full" 2>/dev/null || true
-      fi
-    fi
+    remove_config_dir=1
   fi
 
   # 4. Remove keys and data created by install.sh / meshd.
   if manifest_has_key "keys_initialized" || manifest_has_key "keys_dir"; then
-    local kf
-    for kf in sign.key box.key issuer.key reality.key awg.key overlay.key hy2.key hy2.crt public.json; do
-      if [[ -e "${KEY_DIR}/${kf}" || "$DRY_RUN" -eq 1 ]]; then
-        run_cmd rm -f "${KEY_DIR}/${kf}"
-      fi
-    done
-    if [[ -d "$KEY_DIR" ]]; then
-      if [[ "$DRY_RUN" -eq 1 ]]; then
-        log "[dry-run] rmdir (if empty) $KEY_DIR"
-      else
-        rmdir "$KEY_DIR" 2>/dev/null || true
-      fi
+    if [[ -d "$KEY_DIR" && ! -L "$KEY_DIR" ]]; then
+      # Pin the directory as cwd and compare it to lstat before removing
+      # individual names. A concurrent symlink swap cannot redirect rm.
+      (
+        cd -P -- "$KEY_DIR"
+        [[ "$(stat -c %d:%i .)" == "$(stat -c %d:%i "$KEY_DIR")" ]] || die "key directory changed"
+        local kf
+        for kf in sign.key box.key issuer.key reality.key awg.key overlay.key hy2.key hy2.crt public.json; do
+          if [[ "$DRY_RUN" -eq 1 ]]; then
+            run_cmd rm -f "$KEY_DIR/$kf"
+          else
+            rm -f -- "$kf"
+          fi
+        done
+      )
+      run_cmd rmdir "$KEY_DIR" 2>/dev/null || true
     fi
   fi
 
@@ -1751,6 +1895,9 @@ do_uninstall() {
       had_data_dir=1
     fi
     run_cmd rm -f "$MANIFEST_PATH"
+    if [[ "$remove_config_dir" -eq 1 ]]; then
+      run_cmd rmdir "$CONFIG_DIR" 2>/dev/null || true
+    fi
 
     if [[ "$had_data_dir" -eq 1 && -d "$DATA_DIR" ]]; then
       if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -1762,6 +1909,7 @@ do_uninstall() {
 
     # 5. Remove binary we installed.
     if [[ -n "$bin_rel" ]]; then
+      check_trusted_path "$bin_rel"
       local bin_full="${MESHD_ROOT}${bin_rel}"
       if [[ -e "$bin_full" ]]; then
         run_cmd rm -f "$bin_full"
@@ -1788,6 +1936,7 @@ do_uninstall() {
 main() {
   parse_args "$@"
   resolve_paths
+  check_install_paths
   case "$ACTION" in
     install)
       do_install
