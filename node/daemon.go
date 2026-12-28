@@ -76,12 +76,12 @@ type Daemon struct {
 
 	mu              gosync.Mutex
 	applyMu         gosync.Mutex
+	restored        bool // guarded by applyMu
 	stateMu         gosync.Mutex
 	lastSavedSeq    uint64
 	closed          bool
 	local           *bundle.Local
-	knownOpsDigest  []byte
-	knownOpCount    uint64
+	progress        opProgress
 	lastVerified    *bundle.Verified
 	activeKeys      map[uint64][bundle.NodeKeySize]byte
 	lastGood        corenode.DesiredNode
@@ -186,11 +186,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 	}()
 
-	if err := d.restoreState(ctx); err != nil {
-		if errors.Is(err, errAntiRollbackCorrupt) {
-			return err
-		}
-		d.log.Warn("failed to restore persisted node state", "err", err)
+	if err := d.ensureRestored(ctx); err != nil {
+		return err
 	}
 
 	if err := d.syncRound(ctx); err != nil {
@@ -353,8 +350,8 @@ func parseRetryAfter(raw string) int {
 // SyncOnce executes one poll/reconcile pass against authorities and applies any
 // updated bundle or expired key/window transition to the engine.
 func (d *Daemon) SyncOnce(ctx context.Context) error {
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if err := d.ensureRestored(ctx); err != nil {
+		return err
 	}
 
 	d.mu.Lock()
@@ -365,8 +362,8 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 		cp.Chain = append([]bundle.Hash(nil), d.local.Chain...)
 		localCopy = &cp
 	}
-	knownOpsDig := bytes.Clone(d.knownOpsDigest)
-	knownOpCount := d.knownOpCount
+	progress := d.progress
+	installed := d.hasLastGood
 	d.mu.Unlock()
 
 	if closed {
@@ -385,8 +382,11 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 			h := localCopy.Chain[n-1]
 			req.KnownChainHead = bytes.Clone(h[:])
 		}
-		req.KnownOpsDigest = knownOpsDig
-		req.KnownOpCount = knownOpCount
+		// Do not solicit NotModified when only the rollback floor survived.
+		if installed {
+			req.KnownOpsDigest = bytes.Clone(progress.KnownOpsDigest)
+		}
+		req.KnownOpCount = progress.KnownOpCount
 	}
 
 	// errs keeps every authority's failure: the last one alone (often an
@@ -421,7 +421,7 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("node: authority %s reported stale", config.RedactURL(peer.URL)))
 			continue
 		case sync.BundleNotModified:
-			if localCopy == nil {
+			if !installed || localCopy == nil {
 				errs = append(errs, fmt.Errorf("node: authority %s returned not_modified without local bundle", config.RedactURL(peer.URL)))
 				continue
 			}
@@ -473,6 +473,7 @@ func (d *Daemon) processBundleFrom(ctx context.Context, resp *sync.GetBundleResp
 		cp.Chain = append([]bundle.Hash(nil), d.local.Chain...)
 		localCopy = &cp
 	}
+	prev, progress, installed := d.lastVerified, d.progress, d.hasLastGood
 	boxKey := d.cfg.BoxKey
 	d.mu.Unlock()
 	defer keys.Zeroize(boxKey[:])
@@ -483,13 +484,18 @@ func (d *Daemon) processBundleFrom(ctx context.Context, resp *sync.GetBundleResp
 		ID:        d.cfg.NodeID[:],
 		BoxKey:    boxKey[:],
 	}
-	ver, err := bundle.Verify(resp.Bundle, rec, localCopy, nowHLC)
+	ver, err := verifyWithForkResolution(resp.Bundle, rec, localCopy, prev, nowHLC)
 	if err != nil {
 		return fmt.Errorf("node: verify bundle: %w", err)
 	}
-	if ver.Result == bundle.ResultDuplicate {
+	if ver.Result == bundle.ResultDuplicate && installed {
 		d.applyBundleAuthorityList(ver, cand, nowMs)
 		return d.recomputeIfDueLocked(ctx)
+	}
+
+	progress, err = progress.advance(localCopy, ver, resp.OpsDigest)
+	if err != nil {
+		return err
 	}
 
 	keysSnap := candidateKeys(ver, nowSec)
@@ -516,14 +522,13 @@ func (d *Daemon) processBundleFrom(ctx context.Context, resp *sync.GetBundleResp
 		Chain:      append([]bundle.Hash(nil), ver.ChainPath...),
 	}
 	d.local = local
-	d.knownOpsDigest = bytes.Clone(resp.OpsDigest)
-	knownOpCount := d.knownOpCount
+	d.progress = progress
 	d.lastVerified = ver
 	d.nextChangeUnix = computeNextChangeUnix(ver.Bundle.NodeSlots, res.NextChangeUnix, nowSec)
 	d.recomputeFailed = false
 	d.mu.Unlock()
 
-	if err := d.saveState(resp.Bundle, local, resp.OpsDigest, knownOpCount); err != nil {
+	if err := d.saveState(resp.Bundle, local, progress); err != nil {
 		d.log.Warn("failed to persist node state", "err", err)
 	}
 	d.applyBundleAuthorityList(ver, cand, nowMs)
@@ -808,4 +813,34 @@ func (d *Daemon) Close() error {
 		err = eErr
 	}
 	return err
+}
+
+// Resolve only genuine forks, using both verified branches (authority §4.4).
+// A hash-only recovery floor cannot prove a competing branch wins.
+func verifyWithForkResolution(raw []byte, rec bundle.Recipient, local *bundle.Local, prev *bundle.Verified, now uint64) (*bundle.Verified, error) {
+	ver, err := bundle.Verify(raw, rec, local, now)
+	if err == nil || bundle.Code(err) != bundle.CodeChainDiverged || prev == nil || local == nil {
+		return ver, err
+	}
+	ch, err := chainFromBundle(prev.Bundle.Chain)
+	if err != nil {
+		return nil, err
+	}
+	b, err := bundle.DecodeBundle(raw)
+	if err != nil {
+		return nil, err
+	}
+	for _, aum := range b.Chain {
+		if _, err := ch.Add(aum); err != nil {
+			return nil, err
+		}
+	}
+	head, ok := ch.Head()
+	if !ok || !bytes.Equal(head[:], b.ChainHead) {
+		return nil, &bundle.Error{Code: bundle.CodeStaleChain}
+	}
+	// Keep the sequence and hash checks when replacing the losing head.
+	resolved := *local
+	resolved.Chain = []bundle.Hash{head}
+	return bundle.Verify(raw, rec, &resolved, now)
 }
