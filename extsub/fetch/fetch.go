@@ -114,10 +114,18 @@ func Raw(ctx context.Context, rawURL string, opts Options) (RawResponse, error) 
 			redirectCount = len(via)
 			finalURL = req.URL
 
-			// Strip sensitive headers on cross-origin redirects.
-			if len(via) > 0 && !sameOrigin(via[len(via)-1].URL, req.URL) {
-				req.Header.Del("Authorization")
-				req.Header.Del("Cookie")
+			// Strip Referer on every redirect so subscription tokens in the URL
+			// path or query string are never leaked (Go's net/http populates
+			// Referer with the previous full URL before calling CheckRedirect).
+			req.Header.Del("Referer")
+
+			// Strip sensitive headers if any hop crossed an origin boundary.
+			for _, prev := range via {
+				if !sameOrigin(prev.URL, req.URL) {
+					req.Header.Del("Authorization")
+					req.Header.Del("Cookie")
+					break
+				}
 			}
 			req.Header.Set("User-Agent", userAgent)
 			req.Header.Set("Accept", accept)

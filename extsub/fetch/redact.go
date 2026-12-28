@@ -59,7 +59,11 @@ func sanitizeErrNode(err error) {
 	switch e := err.(type) { //nolint:errorlint // intentional full-tree walk
 	case *url.Error:
 		e.URL = RedactURL(e.URL)
-		sanitizeErrNode(e.Err)
+		if e.Err != nil && strings.Contains(e.Err.Error(), "failed to parse Location header ") {
+			e.Err = fmt.Errorf("%w: malformed redirect Location header", ErrInvalidURL)
+		} else {
+			sanitizeErrNode(e.Err)
+		}
 	case interface{ Unwrap() []error }:
 		for _, sub := range e.Unwrap() {
 			sanitizeErrNode(sub)
