@@ -73,7 +73,7 @@ func TestNodeBundleWith20kAWGSlotsFitsLimit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		put(oplog.EntityUser, userID, map[uint64]any{oplog.UserStatus: uint64(1)})
+		put(oplog.EntityUser, userID, map[uint64]any{oplog.UserStatus: uint64(1), oplog.UserCredGen: uint64(0)})
 		put(oplog.EntityDevice, userID, map[uint64]any{
 			oplog.DeviceUser: userID, oplog.DeviceBoxKey: tn.deviceBoxPK[:],
 			oplog.DeviceSlot: uint64(0), oplog.DeviceSlotGen: uint64(0),

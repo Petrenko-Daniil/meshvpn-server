@@ -83,7 +83,7 @@ func setupLeaseConflictServer(t *testing.T, clk *leaseAuditClock) (*Server, *tes
 				3: uint64(51820), 4: []byte("p-awg"), 5: []byte("default")}},
 			oplog.NodeAWG: map[uint64]any{1: bytes.Repeat([]byte{0x33}, 32), 2: "10.77.0.0/16", 3: "fd6d:6573:6876::/64"},
 		}),
-		ad.op(t, now+2, oplog.EntityUser, user2, oplog.ActionPut, map[uint64]any{oplog.UserStatus: uint64(1)}),
+		ad.op(t, now+2, oplog.EntityUser, user2, oplog.ActionPut, map[uint64]any{oplog.UserStatus: uint64(1), oplog.UserCredGen: uint64(0)}),
 		ad.op(t, now+3, oplog.EntityDevice, []byte("dev-2"), oplog.ActionPut, map[uint64]any{
 			oplog.DeviceUser: user2, oplog.DeviceBoxKey: bytes.Repeat([]byte{0x44}, 32), oplog.DeviceSlot: uint64(0), oplog.DeviceSlotGen: uint64(0),
 		}),
@@ -235,7 +235,7 @@ func TestLeaseDepsAheadDoesNotStarveOtherGrantsOrResetDelay(t *testing.T) {
 	// MinHLC exceeds MaxFuture for Observe() while still visible in OplogState.
 	user3 := bytes.Repeat([]byte{0x55}, 16)
 	ingest(t, tn.netID, st1,
-		ad.op(t, clk.Now()+10, oplog.EntityUser, user3, oplog.ActionPut, map[uint64]any{oplog.UserStatus: uint64(1)}),
+		ad.op(t, clk.Now()+10, oplog.EntityUser, user3, oplog.ActionPut, map[uint64]any{oplog.UserStatus: uint64(1), oplog.UserCredGen: uint64(0)}),
 		ad.op(t, clk.Now()+11, oplog.EntityDevice, []byte("dev-4"), oplog.ActionPut, map[uint64]any{
 			oplog.DeviceUser: user3, oplog.DeviceBoxKey: bytes.Repeat([]byte{0x46}, 32), oplog.DeviceSlot: uint64(0), oplog.DeviceSlotGen: uint64(0),
 		}),

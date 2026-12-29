@@ -459,7 +459,7 @@ func TestPeekOpEntityTypeMatchesDecode(t *testing.T) {
 		filterFixtureOp(t, key, 2, oplog.EntityNetwork, oplog.ActionPut, make([]byte, 32), map[uint64]any{oplog.NetworkName: "net"}),
 		filterFixtureOp(t, key, 3, oplog.EntityNode, oplog.ActionPut, id32, map[uint64]any{oplog.NodeRoles: []string{"entry"}}),
 		filterFixtureOp(t, key, 4, oplog.EntityTransportProfile, oplog.ActionPut, id16, map[uint64]any{oplog.ProfileProtocol: "reality"}),
-		filterFixtureOp(t, key, 5, oplog.EntityUser, oplog.ActionPut, id16, map[uint64]any{oplog.UserStatus: uint64(1)}),
+		filterFixtureOp(t, key, 5, oplog.EntityUser, oplog.ActionPut, id16, map[uint64]any{oplog.UserStatus: uint64(1), oplog.UserCredGen: uint64(0)}),
 		filterFixtureOp(t, key, 6, oplog.EntityDevice, oplog.ActionPut, id16, map[uint64]any{oplog.DeviceUser: id16}),
 		filterFixtureOp(t, key, 7, oplog.EntityAwgLease, oplog.ActionTombstone, id32, nil),
 		filterFixtureOp(t, key, 8, oplog.EntityResource, oplog.ActionPut, id16, map[uint64]any{oplog.ResourceOwnerUser: id16}),

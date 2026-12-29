@@ -131,7 +131,7 @@ func TestAuthorityLeaseAllocator(t *testing.T) {
 				3: uint64(51820), 4: []byte("p-awg"), 5: []byte("default")}},
 			oplog.NodeAWG: map[uint64]any{1: bytes.Repeat([]byte{0x33}, 32), 2: "10.77.0.0/16", 3: "fd6d:6573:6876::/64"},
 		}),
-		ad.op(t, now+2, oplog.EntityUser, user2, oplog.ActionPut, map[uint64]any{oplog.UserStatus: uint64(1)}),
+		ad.op(t, now+2, oplog.EntityUser, user2, oplog.ActionPut, map[uint64]any{oplog.UserStatus: uint64(1), oplog.UserCredGen: uint64(0)}),
 		ad.op(t, now+3, oplog.EntityDevice, []byte("dev-2"), oplog.ActionPut, map[uint64]any{
 			oplog.DeviceUser: user2, oplog.DeviceBoxKey: bytes.Repeat([]byte{0x44}, 32), oplog.DeviceSlot: uint64(0), oplog.DeviceSlotGen: uint64(0),
 		}),
