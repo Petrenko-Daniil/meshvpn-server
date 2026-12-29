@@ -582,6 +582,7 @@ func TestAuthoritySubscriptionUnknownTokensDoNotGrowRateLimiter(t *testing.T) {
 	rl := sync.NewRateLimiter(clk, limits)
 
 	tn, srv, baseURL := newHardeningServer(t, nil, nil, rl)
+	srv.failedAuthLimiter = newPreAuthLimiter(clk, limits, sync.DefaultMaxRateLimitBuckets)
 	authPub := tn.auth1Sign.Public()
 	anonClient := mTLSClient(t, crypto.PrivateKey{}, ed25519.PublicKey(authPub[:]))
 
@@ -680,7 +681,8 @@ func TestAuthoritySubscriptionValidTokenNotChargedToIPBudget(t *testing.T) {
 	limits.GetSubscription = sync.RateLimitRule{RatePerMin: 1, Burst: 5}
 	rl := sync.NewRateLimiter(clk, limits)
 
-	tn, _, baseURL := newHardeningServer(t, nil, nil, rl)
+	tn, srv, baseURL := newHardeningServer(t, nil, nil, rl)
+	srv.failedAuthLimiter = newPreAuthLimiter(clk, limits, sync.DefaultMaxRateLimitBuckets)
 	authPub := tn.auth1Sign.Public()
 	client := mTLSClient(t, crypto.PrivateKey{}, ed25519.PublicKey(authPub[:]))
 
@@ -723,6 +725,7 @@ func TestAuthorityTLSALPNAndSubscriptionFormatOrder(t *testing.T) {
 	rl := sync.NewRateLimiter(clk, limits)
 
 	tn, srv, baseURL := newHardeningServer(t, nil, nil, rl)
+	srv.failedAuthLimiter = newPreAuthLimiter(clk, limits, sync.DefaultMaxRateLimitBuckets)
 	authPub := tn.auth1Sign.Public()
 	client := mTLSClient(t, crypto.PrivateKey{}, ed25519.PublicKey(authPub[:]))
 
@@ -921,17 +924,18 @@ func TestAuthorityPublicSubNonLoopbackRequiresTLSAndUnmatchedPaths(t *testing.T)
 	empLimits := sync.DefaultRateLimits()
 	empLimits.GetSubscription = sync.RateLimitRule{RatePerMin: 1, Burst: 2}
 	emptySrv, err := NewServer(ServerConfig{
-		NetworkID:     tn.netID,
-		AuthorityID:   tn.auth1ID,
-		SignKey:       tn.auth1Sign,
-		IssuerKey:     tn.issuer1,
-		ListenAddr:    "127.0.0.1:0",
-		Store:         sync.NewMemStore(),
-		Clock:         clk,
-		Rand:          realRand{},
-		RateLimiter:   sync.NewRateLimiter(clk, empLimits),
-		Secrets:       tn.secrets,
-		LeaseInterval: -1,
+		NetworkID:         tn.netID,
+		AuthorityID:       tn.auth1ID,
+		SignKey:           tn.auth1Sign,
+		IssuerKey:         tn.issuer1,
+		ListenAddr:        "127.0.0.1:0",
+		Store:             sync.NewMemStore(),
+		Clock:             clk,
+		Rand:              realRand{},
+		RateLimiter:       sync.NewRateLimiter(clk, empLimits),
+		PreAuthRateLimits: &empLimits,
+		Secrets:           tn.secrets,
+		LeaseInterval:     -1,
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -67,8 +67,9 @@ type ServerConfig struct {
 	Store               sync.Store
 	Clock               env.Clock
 	Rand                env.Rand
-	RateLimiter         *sync.RateLimiter
-	NegCache            *sync.NegativeCache
+	RateLimiter       *sync.RateLimiter
+	PreAuthRateLimits *sync.RateLimits
+	NegCache          *sync.NegativeCache
 	Compiler            Compiler
 	Secrets             SecretsSnapshot
 	Logger              *slog.Logger
@@ -118,11 +119,12 @@ const (
 // Server serves the six v1 authority endpoints over HTTPS/TLS 1.3 and runs
 // periodic and triggered anti-entropy sync against peer authorities.
 type Server struct {
-	cfg      ServerConfig
-	auth     *sync.Authority
-	hlcClock *hlc.Clock
-	popStore *pop.Store
-	log      *slog.Logger
+	cfg               ServerConfig
+	auth              *sync.Authority
+	hlcClock          *hlc.Clock
+	popStore          *pop.Store
+	failedAuthLimiter *preAuthLimiter
+	log               *slog.Logger
 	apiPaths []string
 	subPaths []string
 	site     http.Handler
@@ -303,10 +305,16 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		firstSeq, firstIssuedAt = loadFirstSeqFile(filepath.Join(cfg.DataDir, firstSeqFileName), cfg.NetworkID, cfgDigest, secDigest, cfg.BundleTTL.Milliseconds(), cfg.Logger)
 	}
 
+	preAuthLimits := sync.DefaultRateLimits()
+	if cfg.PreAuthRateLimits != nil {
+		preAuthLimits = *cfg.PreAuthRateLimits
+	}
+
 	s := &Server{
 		cfg:                 cfg,
 		hlcClock:            hlc.NewClock(cfg.Clock.Now),
 		popStore:            popStore,
+		failedAuthLimiter:   newPreAuthLimiter(cfg.Clock, preAuthLimits, sync.DefaultMaxRateLimitBuckets),
 		log:                 cfg.Logger,
 		apiPaths:            apiPaths,
 		subPaths:            subPaths,
@@ -716,7 +724,7 @@ func (s *Server) handleSubmitOp(w http.ResponseWriter, r *http.Request) {
 	caller, authErr := s.authenticateRequest(r, false)
 	if authErr != nil && !errors.Is(authErr, sync.ErrUnauthorized) {
 		if !errors.Is(authErr, sync.ErrUnavailable) {
-			if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
+			if ok, retry := s.allowFailedAuth(sync.EndpointSubmitOp, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
 				writeRateLimitedCBOR(w, retry)
 				return
 			}
@@ -731,7 +739,7 @@ func (s *Server) handleSubmitOp(w http.ResponseWriter, r *http.Request) {
 		switch caller.Role {
 		case sync.CallerAdmin, sync.CallerPeerAuthority:
 		case sync.CallerAnonymous:
-			if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
+			if ok, retry := s.allowFailedAuth(sync.EndpointSubmitOp, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
 				writeRateLimitedCBOR(w, retry)
 				return
 			}
@@ -742,7 +750,7 @@ func (s *Server) handleSubmitOp(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if _, hasHead := s.cfg.Store.ChainHead(); hasHead || r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
-		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
+		if ok, retry := s.allowFailedAuth(sync.EndpointSubmitOp, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
 			writeRateLimitedCBOR(w, retry)
 			return
 		}
@@ -765,7 +773,7 @@ func (s *Server) handleSubmitOp(w http.ResponseWriter, r *http.Request) {
 	if authErr != nil {
 		var ok bool
 		if caller, ok = s.authenticateBootstrapSubmitOp(r, body); !ok {
-			if allowed, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !allowed {
+			if allowed, retry := s.allowFailedAuth(sync.EndpointSubmitOp, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !allowed {
 				writeRateLimitedCBOR(w, retry)
 				return
 			}
@@ -851,6 +859,19 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	caller, _ := s.authenticateRequest(r, false)
+	if caller.Role == sync.CallerAnonymous {
+		if ok, retry := s.allowAnonymousHealth(remoteHost(r.RemoteAddr)); !ok {
+			writeRateLimitedCBOR(w, retry)
+			return
+		}
+		b, err := s.auth.Health(caller).Encode()
+		if err != nil {
+			writeCBORError(w, err)
+			return
+		}
+		writeCBORRaw(w, sync.HTTPStatusOK, b)
+		return
+	}
 	res := s.auth.HandleHealthRawResult(caller)
 	setRetryAfter(w, res.Status, res.RetryAfter)
 	writeCBORRaw(w, res.Status, res.Body)
@@ -860,7 +881,7 @@ func (s *Server) handleCBORPost(w http.ResponseWriter, r *http.Request, maxBytes
 	caller, authErr := s.authenticateRequest(r, false)
 	if authErr != nil {
 		if !errors.Is(authErr, sync.ErrUnavailable) {
-			if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
+			if ok, retry := s.allowFailedAuth(sync.EndpointSubmitOp, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
 				writeRateLimitedCBOR(w, retry)
 				return
 			}
@@ -871,7 +892,7 @@ func (s *Server) handleCBORPost(w http.ResponseWriter, r *http.Request, maxBytes
 	switch caller.Role {
 	case sync.CallerAdmin, sync.CallerPeerAuthority:
 	case sync.CallerAnonymous:
-		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
+		if ok, retry := s.allowFailedAuth(sync.EndpointSubmitOp, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
 			writeRateLimitedCBOR(w, retry)
 			return
 		}
@@ -1016,7 +1037,7 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if authErr != nil {
-		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "bundle-ip", "bundle-subnet", remoteHost(r.RemoteAddr)); !ok {
+		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundle, "bundle-ip", "bundle-subnet", remoteHost(r.RemoteAddr)); !ok {
 			writeRateLimitedCBOR(w, retry)
 			return
 		}
@@ -1026,7 +1047,7 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 	switch caller.Role {
 	case sync.CallerNode, sync.CallerPeerAuthority, sync.CallerDevice, sync.CallerAdmin:
 	case sync.CallerAnonymous:
-		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "bundle-ip", "bundle-subnet", remoteHost(r.RemoteAddr)); !ok {
+		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundle, "bundle-ip", "bundle-subnet", remoteHost(r.RemoteAddr)); !ok {
 			writeRateLimitedCBOR(w, retry)
 			return
 		}

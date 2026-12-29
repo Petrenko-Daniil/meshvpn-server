@@ -484,17 +484,18 @@ func TestGetBundleUnknownClientCertRateLimited(t *testing.T) {
 	limits := sync.DefaultRateLimits()
 	limits.GetBundleChallengePreAuth = sync.RateLimitRule{RatePerMin: 60, Burst: 5}
 	srv, err := NewServer(ServerConfig{
-		NetworkID:     tn.netID,
-		AuthorityID:   tn.auth1ID,
-		SignKey:       tn.auth1Sign,
-		IssuerKey:     tn.issuer1,
-		ListenAddr:    "127.0.0.1:0",
-		Store:         st,
-		Clock:         clk,
-		Rand:          realRand{},
-		RateLimiter:   sync.NewRateLimiter(clk, limits),
-		Secrets:       tn.secrets,
-		LeaseInterval: -1,
+		NetworkID:         tn.netID,
+		AuthorityID:       tn.auth1ID,
+		SignKey:           tn.auth1Sign,
+		IssuerKey:         tn.issuer1,
+		ListenAddr:        "127.0.0.1:0",
+		Store:             st,
+		Clock:             clk,
+		Rand:              realRand{},
+		RateLimiter:       sync.NewRateLimiter(clk, limits),
+		PreAuthRateLimits: &limits,
+		Secrets:           tn.secrets,
+		LeaseInterval:     -1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -650,17 +651,18 @@ func TestAuthorityConcurrentPopReplay(t *testing.T) {
 	limits.GetBundleChallengePreAuth = sync.RateLimitRule{RatePerMin: 6000, Burst: 100}
 
 	srv, err := NewServer(ServerConfig{
-		NetworkID:     tn.netID,
-		AuthorityID:   tn.auth1ID,
-		SignKey:       tn.auth1Sign,
-		IssuerKey:     tn.issuer1,
-		ListenAddr:    "127.0.0.1:0",
-		Store:         st,
-		Clock:         clk,
-		Rand:          realRand{},
-		RateLimiter:   sync.NewRateLimiter(clk, limits),
-		Secrets:       tn.secrets,
-		LeaseInterval: -1,
+		NetworkID:         tn.netID,
+		AuthorityID:       tn.auth1ID,
+		SignKey:           tn.auth1Sign,
+		IssuerKey:         tn.issuer1,
+		ListenAddr:        "127.0.0.1:0",
+		Store:             st,
+		Clock:             clk,
+		Rand:              realRand{},
+		RateLimiter:       sync.NewRateLimiter(clk, limits),
+		PreAuthRateLimits: &limits,
+		Secrets:           tn.secrets,
+		LeaseInterval:     -1,
 	})
 	if err != nil {
 		t.Fatal(err)
