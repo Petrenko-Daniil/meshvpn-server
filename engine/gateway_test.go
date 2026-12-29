@@ -928,8 +928,8 @@ func TestGatewaySeatExtGuardAllowsNonSeatTraffic(t *testing.T) {
 
 	hyDirectPort := freeUDPPort(t)
 	hyChainPort := freeUDPPort(t)
-	const directPass = "non-seat-direct-pass"
-	const chainPass = "non-seat-chain-pass"
+	const directPass = "non-seat-direct-pass" //nolint:gosec // test tag, not a credential
+	const chainPass = "non-seat-chain-pass"   //nolint:gosec // test tag, not a credential
 	seatExitAddr := netip.MustParseAddr("fd12:3456:789a:bcde:f012:3456:789a:0030")
 	userKey := strings.Repeat("c", 32) + ":0"
 

@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -432,7 +433,7 @@ func TestApplyClosedDatabaseSticky(t *testing.T) {
 	}
 	var b env.Batch
 	b.Put("test", nil)
-	if err := s.Apply(&b); err == nil || s.Sync() != err || s.Err() != err {
+	if err := s.Apply(&b); err == nil || !errors.Is(s.Sync(), err) || !errors.Is(s.Err(), err) {
 		t.Fatalf("Apply failure not recorded: %v", err)
 	}
 }

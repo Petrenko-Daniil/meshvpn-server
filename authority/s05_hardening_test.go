@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -808,7 +809,7 @@ func TestInvalidationDuringBundleCompilation(t *testing.T) {
 	}
 	s.InvalidateBundles()
 	close(bc.release)
-	if err := <-done; err != sync.ErrUnavailable || len(s.firstSeq) != 0 {
+	if err := <-done; !errors.Is(err, sync.ErrUnavailable) || len(s.firstSeq) != 0 {
 		t.Fatalf("stale result: %v", err)
 	}
 }

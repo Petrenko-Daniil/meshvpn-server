@@ -17,7 +17,7 @@ import (
 
 func (e *auditBundleEnv) logResponse(t *testing.T, seq, gen uint64, digest byte, visibleOp, active bool) *sync.GetBundleResponse {
 	t.Helper()
-	r := e.makeResp(t, seq, 1700000000000, gen, byte(gen), 0, 0)
+	r := e.makeResp(t, seq, 1700000000000, gen, byte(gen), 0, 0) //nolint:gosec // small test value
 	b, err := bundle.DecodeBundle(r.Bundle)
 	if err != nil {
 		t.Fatal(err)
@@ -176,7 +176,7 @@ func TestNodeForkResolution(t *testing.T) {
 		winner, loser = loser, winner
 	}
 	d := e.newDaemon(t, newAuditClock(1700000000000), &auditEngine{}, &auditCompiler{})
-	defer d.Close()
+	defer func() { _ = d.Close() }()
 	if err := d.processBundle(ctx, loser.logResponse(t, 2, 1, 1, true, false)); err != nil {
 		t.Fatal(err)
 	}

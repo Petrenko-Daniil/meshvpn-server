@@ -3,6 +3,7 @@ package authority
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -139,7 +140,7 @@ func TestSequenceBoundariesAndDurability(t *testing.T) {
 	}
 	defer func() { _ = s.Close() }()
 	req := &sync.GetBundleRequest{Version: 1, NetworkID: tn.netID[:], Audience: sync.Audience{Kind: sync.AudienceDevice, ID: tn.deviceID}, KnownSeq: math.MaxInt64}
-	if resp, err := s.serveGetBundle(t.Context(), req); resp != nil || err != sync.ErrBadValue {
+	if resp, err := s.serveGetBundle(t.Context(), req); resp != nil || !errors.Is(err, sync.ErrBadValue) {
 		t.Fatalf("overflow: %v %v", resp, err)
 	}
 	req.KnownSeq = 20
@@ -154,7 +155,7 @@ func TestSequenceBoundariesAndDurability(t *testing.T) {
 	if err := s.seqStore.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if resp, err := s.serveGetBundle(t.Context(), req); resp != nil || err != sync.ErrUnavailable {
+	if resp, err := s.serveGetBundle(t.Context(), req); resp != nil || !errors.Is(err, sync.ErrUnavailable) {
 		t.Fatalf("undurable response: %v %v", resp, err)
 	}
 }

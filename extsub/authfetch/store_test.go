@@ -165,7 +165,7 @@ func TestFileStoreRejectsOversizeAndPublicRecord(t *testing.T) {
 	}
 	path := s.pathFor("key")
 	if runtime.GOOS != "windows" {
-		if err := os.Chmod(path, 0644); err != nil {
+		if err := os.Chmod(path, 0644); err != nil { //nolint:gosec // the test needs a too-open file
 			t.Fatal(err)
 		} //nolint:gosec // deliberately unsafe test record
 		if _, _, ok := s.Get("key"); ok {
