@@ -34,6 +34,7 @@ const (
 type snapshotKey struct {
 	hasHead     bool
 	chainHead   chain.Hash
+	opCount     uint64
 	opsDigest   crypto.Hash
 	stateDigest crypto.Hash
 	secretsVer  uint64
@@ -63,6 +64,7 @@ type nodeAuthEntry struct {
 // compiled compile.State and O(1) token and node-auth indexes.
 type authoritySnapshot struct {
 	key            snapshotKey
+	builtAtMs      int64
 	indexKey       [32]byte
 	secrets        SecretsSnapshot
 	compiledState  *compile.State
@@ -135,9 +137,10 @@ func (a *deviceAuth) clone() *deviceAuth {
 
 func buildAuthoritySnapshot(key snapshotKey, indexKey [32]byte, ost *oplog.State, sec SecretsSnapshot, nowMs int64) *authoritySnapshot {
 	snap := &authoritySnapshot{
-		key:      key,
-		indexKey: indexKey,
-		secrets:  sec,
+		key:       key,
+		builtAtMs: nowMs,
+		indexKey:  indexKey,
+		secrets:   sec,
 	}
 	if st, err := compile.FromOplog(ost, compile.MetaFromOplog(ost)); err == nil {
 		snap.compiledState = st
@@ -416,6 +419,7 @@ func (s *Server) snapshotKey(sec SecretsSnapshot, secVer uint64, nowMs int64) (s
 	if !hasHead {
 		return snapshotKey{}, sync.ErrUnavailable
 	}
+	opCount := s.cfg.Store.OpCount()
 	opsDig, err := s.cfg.Store.OpsDigest()
 	if err != nil {
 		return snapshotKey{}, sync.ErrUnavailable
@@ -427,6 +431,7 @@ func (s *Server) snapshotKey(sec SecretsSnapshot, secVer uint64, nowMs int64) (s
 	return snapshotKey{
 		hasHead:     hasHead,
 		chainHead:   head,
+		opCount:     opCount,
 		opsDigest:   opsDig,
 		stateDigest: stateDig,
 		secretsVer:  secVer,

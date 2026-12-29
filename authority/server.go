@@ -185,11 +185,12 @@ type Server struct {
 	// snap caches compiled compile.State and O(1) token indexes; never
 	// acquire mu while holding snapMu or snapFlightMu. Lock order:
 	// snapFlightMu -> snapMu.
-	indexKey     [32]byte
-	snapMu       gosync.RWMutex
-	snap         *authoritySnapshot
-	snapFlightMu gosync.Mutex
-	snapFlights  map[snapshotKey]*snapshotFlight
+	indexKey            [32]byte
+	snapMu              gosync.RWMutex
+	snap                *authoritySnapshot
+	snapFlightMu        gosync.Mutex
+	snapFlights         map[snapshotKey]*snapshotFlight
+	lastDepletedCheckMs atomic.Int64
 
 	// nodeOpCache caches op entity classification for DefaultCompiler node
 	// bundles so node sync does not re-decode user/device ops on every fetch;
@@ -655,6 +656,8 @@ func (s *Server) releaseInFlight() {
 	<-s.inFlightSem
 }
 
+const depletedSnapshotRefreshInterval = 5 * time.Second
+
 func (s *Server) cachedSnapshot() *authoritySnapshot {
 	s.snapMu.RLock()
 	snap := s.snap
@@ -662,9 +665,62 @@ func (s *Server) cachedSnapshot() *authoritySnapshot {
 	return snap
 }
 
+// snapshotPossiblyStale reports whether cheap O(1) store/secret signals
+// indicate snap may no longer reflect the latest committed ops, chain head,
+// or secret generation, without invoking Store.OpsDigest or StateDigest.
+func (s *Server) snapshotPossiblyStale(snap *authoritySnapshot) bool {
+	if snap == nil {
+		return true
+	}
+	if s.secretsVerAtomic.Load() != snap.key.secretsVer {
+		return true
+	}
+	if s.cfg.Store != nil {
+		head, hasHead := s.cfg.Store.ChainHead()
+		if hasHead != snap.key.hasHead || head != snap.key.chainHead {
+			return true
+		}
+		if s.cfg.Store.OpCount() != snap.key.opCount {
+			return true
+		}
+	}
+	return false
+}
+
+// snapshotForDepletedAuth refreshes s.snap when a credential misses the cached
+// snapshot behind an exhausted IP/subnet bucket and either O(1) store signals
+// changed (OpCount, ChainHead, secretsVer) or a bounded refresh interval has
+// elapsed (catching future-dated op activations). Steady-state unknown floods
+// incur zero OpsDigest/StateDigest calls.
+func (s *Server) snapshotForDepletedAuth(snap *authoritySnapshot) *authoritySnapshot {
+	if snap == nil || s.cfg.Store == nil {
+		return snap
+	}
+	nowMs := s.cfg.Clock.Now()
+	if !s.snapshotPossiblyStale(snap) {
+		prev := s.lastDepletedCheckMs.Load()
+		last := max(snap.builtAtMs, prev)
+		if nowMs <= last || nowMs-last < depletedSnapshotRefreshInterval.Milliseconds() {
+			return snap
+		}
+		if !s.lastDepletedCheckMs.CompareAndSwap(prev, nowMs) {
+			return snap
+		}
+	}
+	fresh, err := s.snapshot(nowMs)
+	if err != nil {
+		return snap
+	}
+	return fresh
+}
+
 // cachedCredentialKnown checks whether the request presents a credential that
-// is already known in the in-memory chain state or cached authoritySnapshot,
-// without touching the store (OpsDigest/StateDigest). Returns true when no
+// is known in the in-memory chain state or authoritySnapshot. When the cached
+// snapshot misses, it refreshes via singleflight only if cheap O(1) signals
+// indicate store mutations (new ops/AUMs/secrets) or the bounded periodic
+// interval elapsed, so new devices, unsuspended users, and newly registered
+// nodes behind an exhausted NAT/CDN IP are not stuck behind 429 while steady-
+// state unknown-credential floods never touch OpsDigest. Returns true when no
 // snapshot has been built yet so cold-start legitimate requests are never
 // dropped.
 func (s *Server) cachedCredentialKnown(r *http.Request, allowBearer, checkSubToken bool, rawSubToken string) bool {
@@ -676,7 +732,14 @@ func (s *Server) cachedCredentialKnown(r *http.Request, allowBearer, checkSubTok
 		if snap == nil {
 			return true
 		}
-		_, _, ok := snap.matchSubToken(rawSubToken)
+		if _, _, ok := snap.matchSubToken(rawSubToken); ok {
+			return true
+		}
+		fresh := s.snapshotForDepletedAuth(snap)
+		if fresh == snap {
+			return false
+		}
+		_, _, ok := fresh.matchSubToken(rawSubToken)
 		return ok
 	}
 	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
@@ -702,7 +765,14 @@ func (s *Server) cachedCredentialKnown(r *http.Request, allowBearer, checkSubTok
 		if snap == nil {
 			return true
 		}
-		_, err := snap.matchNodeSignKey(edPub)
+		if _, err := snap.matchNodeSignKey(edPub); err == nil {
+			return true
+		}
+		fresh := s.snapshotForDepletedAuth(snap)
+		if fresh == snap {
+			return false
+		}
+		_, err := fresh.matchNodeSignKey(edPub)
 		return err == nil
 	}
 	if allowBearer {
@@ -714,7 +784,14 @@ func (s *Server) cachedCredentialKnown(r *http.Request, allowBearer, checkSubTok
 		if snap == nil {
 			return true
 		}
-		_, ok := snap.matchBundleToken(tok)
+		if _, ok := snap.matchBundleToken(tok); ok {
+			return true
+		}
+		fresh := s.snapshotForDepletedAuth(snap)
+		if fresh == snap {
+			return false
+		}
+		_, ok := fresh.matchBundleToken(tok)
 		return ok
 	}
 	return false
