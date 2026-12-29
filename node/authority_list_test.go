@@ -20,6 +20,7 @@ import (
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/oplog"
 	"meshvpn.local/server/config"
+	"meshvpn.local/server/internal/privfile"
 )
 
 type seqRand struct {
@@ -350,15 +351,18 @@ func TestAuthorityListAcceptanceFallbackAndRevocationFilter(t *testing.T) {
 		t.Fatal("wrong-pin candidate sharing url2 must not confirm active list or clear fallback")
 	}
 
-	// Verify persistence file exists beside state.json. POSIX mode 0600 is
-	// asserted only off Windows: Windows does not express permissions in the
-	// file mode (see writeAtomic0600).
-	fi, err := os.Stat(filepath.Join(stateDir, authorityListFileName))
+	// Verify persistence file exists beside state.json with owner-only
+	// permissions (POSIX 0600 on Unix, protected restrictive DACL on Windows).
+	authListFile := filepath.Join(stateDir, authorityListFileName)
+	fi, err := os.Stat(authListFile)
 	if err != nil {
 		t.Fatalf("authority_list.json missing: %v", err)
 	}
 	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Fatalf("authority_list.json mode = %o, want 0600", fi.Mode().Perm())
+	}
+	if err := privfile.Check(authListFile); err != nil {
+		t.Fatalf("authority_list.json permissions check failed: %v", err)
 	}
 
 	// Restore into a fresh Daemon preserves active, unconfirmed state, and fallback.

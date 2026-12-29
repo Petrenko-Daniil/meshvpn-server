@@ -100,7 +100,7 @@ func (d *Daemon) saveAntiRollback(local *bundle.Local, progress opProgress) erro
 	if d.lastSavedSeq > local.Seq {
 		return nil
 	}
-	if err := os.MkdirAll(d.cfg.StateDir, 0o700); err != nil {
+	if err := privfile.MkdirAll(d.cfg.StateDir); err != nil {
 		return fmt.Errorf("node: mkdir state dir: %w", err)
 	}
 	if err := writeAtomic0600(d.antiRollbackPath(), data); err != nil {
@@ -135,7 +135,7 @@ func (d *Daemon) saveState(rawBundle []byte, local *bundle.Local, progress opPro
 	if d.lastSavedSeq > local.Seq {
 		return nil
 	}
-	if err := os.MkdirAll(d.cfg.StateDir, 0o700); err != nil {
+	if err := privfile.MkdirAll(d.cfg.StateDir); err != nil {
 		return fmt.Errorf("node: mkdir state dir: %w", err)
 	}
 	// Persist anti-rollback metadata before state.json so a crash or later
@@ -460,39 +460,8 @@ func readPersistedState(path string) (*persistedState, error) {
 }
 
 func writeAtomic0600(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return fmt.Errorf("node: create temp state file: %w", err)
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("node: chmod temp state file: %w", err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("node: write temp state file: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("node: sync temp state file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("node: close temp state file: %w", err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("node: rename state file: %w", err)
-	}
-	cleanup = false
-	if err := privfile.SyncDir(dir); err != nil {
-		return fmt.Errorf("node: sync state dir: %w", err)
+	if err := privfile.WriteAtomic(path, data); err != nil {
+		return fmt.Errorf("node: write state file: %w", err)
 	}
 	return nil
 }

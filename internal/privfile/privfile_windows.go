@@ -24,6 +24,11 @@ import (
 // (blocking inheritance from parent directories).
 const privateFileSDDLBase = "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
 
+// privateDirSDDLBase restricts a private state directory (and objects created
+// inside it via object/container inheritance) to NT AUTHORITY\SYSTEM and
+// BUILTIN\Administrators with a protected DACL.
+const privateDirSDDLBase = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+
 // readOrEscalateMask matches ACE masks that grant reading file contents (or
 // extended attributes) or modifying the DACL/owner to gain read access.
 const readOrEscalateMask = windows.FILE_READ_DATA |
@@ -275,13 +280,21 @@ func createTempPrivateFile(dir string, sa *windows.SecurityAttributes) (*os.File
 }
 
 func privateSDDL() (string, error) {
+	return privateSDDLWith(privateFileSDDLBase, "")
+}
+
+func privateDirSDDL() (string, error) {
+	return privateSDDLWith(privateDirSDDLBase, "OICI")
+}
+
+func privateSDDLWith(base, aceFlags string) (string, error) {
 	tok := windows.GetCurrentProcessToken()
 	tu, err := tok.GetTokenUser()
 	if err != nil {
 		return "", fmt.Errorf("query current token user: %w", err)
 	}
 	if tu.User.Sid.IsWellKnown(windows.WinLocalSystemSid) {
-		return privateFileSDDLBase, nil
+		return base, nil
 	}
 	groups, err := tok.GetTokenGroups()
 	if err != nil {
@@ -289,10 +302,45 @@ func privateSDDL() (string, error) {
 	}
 	for _, g := range groups.AllGroups() {
 		if g.Sid != nil && g.Sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) && g.Attributes&windows.SE_GROUP_ENABLED != 0 {
-			return privateFileSDDLBase, nil
+			return base, nil
 		}
 	}
-	return privateFileSDDLBase + "(A;;FA;;;" + tu.User.Sid.String() + ")", nil
+	return base + "(A;" + aceFlags + ";FA;;;" + tu.User.Sid.String() + ")", nil
+}
+
+// MkdirAll creates dir (and any missing parents) and applies a protected
+// inheritable DACL restricting access to SYSTEM, Administrators, and the
+// current user (when not running as SYSTEM or with an enabled Administrators
+// group).
+func MkdirAll(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	sddl, err := privateDirSDDL()
+	if err != nil {
+		return err
+	}
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return fmt.Errorf("parse private dir SDDL: %w", err)
+	}
+	defer runtime.KeepAlive(sd)
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return fmt.Errorf("private dir DACL: %w", err)
+	}
+	if dacl == nil {
+		return errors.New("private dir SDDL produced a null DACL")
+	}
+	return windows.SetNamedSecurityInfo(
+		dir,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil,
+		nil,
+		dacl,
+		nil,
+	)
 }
 
 // SyncDir is a no-op on Windows because fsync on a directory handle fails with

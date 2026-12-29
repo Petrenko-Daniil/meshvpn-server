@@ -17,6 +17,7 @@ import (
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/oplog"
 	"meshvpn.local/server/config"
+	"meshvpn.local/server/internal/privfile"
 )
 
 const (
@@ -234,7 +235,7 @@ func (d *Daemon) saveAuthorityListSnapshot(snap persistedAuthorityList) {
 	}
 	d.stateMu.Lock()
 	defer d.stateMu.Unlock()
-	if err := os.MkdirAll(d.cfg.StateDir, 0o700); err != nil {
+	if err := privfile.MkdirAll(d.cfg.StateDir); err != nil {
 		d.log.Warn("node: mkdir state dir for authority list failed", "err", err)
 		return
 	}

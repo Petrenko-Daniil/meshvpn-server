@@ -111,6 +111,15 @@ func WriteAtomic(path string, data []byte) error {
 	return nil
 }
 
+// MkdirAll creates dir (and any missing parents) and enforces owner-only mode
+// 0700 on dir.
+func MkdirAll(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	return os.Chmod(dir, 0o700)
+}
+
 // SyncDir fsyncs dir so preceding renames and creates are durable on POSIX
 // filesystems. On Windows directory fsync is unsupported and returns nil.
 func SyncDir(dir string) error {
