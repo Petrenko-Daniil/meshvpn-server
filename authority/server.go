@@ -2089,21 +2089,46 @@ type nodeOpCache struct {
 }
 
 type seatProjKey struct {
-	head       chain.Hash
-	opsDigest  crypto.Hash
-	opCount    uint64
-	stateDig   crypto.Hash
-	nowUnixSec int64
+	head      chain.Hash
+	opsDigest crypto.Hash
+	opCount   uint64
+	stateDig  crypto.Hash
 }
 
 type seatProjCache struct {
-	key  seatProjKey
-	proj *oplog.SeatProjection
+	key           seatProjKey
+	minSec        uint64
+	validUntilSec uint64 // earliest SeatNotAfter > minSec, or 0 if none
+	proj          *oplog.SeatProjection
 }
 
-// seatProjectionCached evaluates oplog.Evaluator.Seats() over the full store
-// and caches the result until chain head, ops digest, op count, state digest,
-// or the Unix second (for SeatNotAfter expiry) changes. External subscription
+func seatNextExpirySec(ost *oplog.State, nowSec uint64) uint64 {
+	if ost == nil {
+		return 0
+	}
+	var earliest uint64
+	for ek, fields := range ost.Entities {
+		if ek.Type != oplog.EntitySeatLease || ost.Revoked[ek] {
+			continue
+		}
+		raw, ok := fields[oplog.SeatNotAfter]
+		if !ok {
+			continue
+		}
+		var na uint64
+		if cbor.Unmarshal(raw, &na) != nil || na <= nowSec {
+			continue
+		}
+		if earliest == 0 || na < earliest {
+			earliest = na
+		}
+	}
+	return earliest
+}
+
+// seatProjectionCached evaluates oplog.Evaluator.Seats() over the store and
+// caches the result until chain head, ops digest, op count, state digest, or
+// the nearest SeatNotAfter expiry boundary changes. External subscription
 // snapshots are never cached here and are fetched live in gatewaySeats.
 func (s *Server) seatProjectionCached(head chain.Hash, opsDig crypto.Hash, opCount uint64, nowMs int64, chainPath [][]byte) (*oplog.SeatProjection, error) {
 	now := hlc.New(nowMs, 0)
@@ -2111,25 +2136,28 @@ func (s *Server) seatProjectionCached(head chain.Hash, opsDig crypto.Hash, opCou
 	if err != nil {
 		return nil, sync.ErrUnavailable
 	}
-	nowUnixSec := nowMs / 1000
-	if nowUnixSec < 0 {
-		nowUnixSec = 0
+	var nowSec uint64
+	if nowMs > 0 {
+		nowSec = uint64(nowMs / 1000)
 	}
 	key := seatProjKey{
-		head:       head,
-		opsDigest:  opsDig,
-		opCount:    opCount,
-		stateDig:   stateDig,
-		nowUnixSec: nowUnixSec,
+		head:      head,
+		opsDigest: opsDig,
+		opCount:   opCount,
+		stateDig:  stateDig,
 	}
 
 	s.seatProjMu.Lock()
-	if c := s.seatProjCache; c != nil && c.key == key {
+	if c := s.seatProjCache; c != nil && c.key == key &&
+		nowSec >= c.minSec && (c.validUntilSec == 0 || nowSec < c.validUntilSec) {
 		proj := c.proj
 		s.seatProjMu.Unlock()
 		return proj, nil
 	}
 	s.seatProjMu.Unlock()
+
+	ost, _ := s.cfg.Store.OplogStateSnapshot(now)
+	validUntilSec := seatNextExpirySec(ost, nowSec)
 
 	ch := chain.New()
 	for i, raw := range chainPath {
@@ -2150,7 +2178,12 @@ func (s *Server) seatProjectionCached(head chain.Hash, opsDig crypto.Hash, opCou
 	if hasHead && errOps == nil && errState == nil &&
 		headAfter == head && opsDigAfter == opsDig && opCountAfter == opCount && stateDigAfter == stateDig {
 		s.seatProjMu.Lock()
-		s.seatProjCache = &seatProjCache{key: key, proj: proj}
+		s.seatProjCache = &seatProjCache{
+			key:           key,
+			minSec:        nowSec,
+			validUntilSec: validUntilSec,
+			proj:          proj,
+		}
 		s.seatProjMu.Unlock()
 	}
 	return proj, nil
