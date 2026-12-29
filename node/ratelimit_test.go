@@ -149,11 +149,6 @@ func TestDaemonFetchBundleRateLimitedRetryAfterAndBackoff(t *testing.T) {
 	}
 	defer func() { _ = d.Close() }()
 
-	// Even with a stale/near nextChangeUnix, Retry-After backoff must win.
-	d.mu.Lock()
-	d.nextChangeUnix = nowMs/1000 + 1
-	d.mu.Unlock()
-
 	// 1st 429 (CBOR): preserves Retry-After=5s and waits 5s.
 	err = d.SyncOnce(context.Background())
 	var se *sync.Error
@@ -177,15 +172,17 @@ func TestDaemonFetchBundleRateLimitedRetryAfterAndBackoff(t *testing.T) {
 	}
 
 	// Repeated 429s cap at maxRateLimitBackoff (5m).
+	candKey := authorityCandidateKey(authorityCandidate{peer: d.cfg.Authorities[0]})
 	for range 10 {
-		d.recordSyncOutcome(&sync.Error{Code: sync.CodeRateLimited, HTTPStatus: 429, RetryAfter: 1})
+		d.recordAuthorityRateLimit(candKey, 1, clk.Now())
 	}
 	if got := d.nextWakeDelay(); got != maxRateLimitBackoff {
 		t.Fatalf("capped backoff: nextWakeDelay = %v, want %v", got, maxRateLimitBackoff)
 	}
 
-	// Successful sync resets backoff to normal poll interval.
+	// Successful sync after backoff elapses resets backoff to normal poll interval.
 	// Spec §4.8 rejects BundleNotModified without a local bundle, so seed one.
+	clk.ms.Store(clk.Now() + maxRateLimitBackoff.Milliseconds())
 	d.mu.Lock()
 	d.local = &bundle.Local{Seq: 1}
 	d.hasLastGood = true
@@ -194,9 +191,6 @@ func TestDaemonFetchBundleRateLimitedRetryAfterAndBackoff(t *testing.T) {
 	if err := d.SyncOnce(context.Background()); err != nil {
 		t.Fatalf("recovery SyncOnce: %v", err)
 	}
-	d.mu.Lock()
-	d.nextChangeUnix = 0
-	d.mu.Unlock()
 	if got := d.nextWakeDelay(); got != time.Second {
 		t.Fatalf("after recovery: nextWakeDelay = %v, want 1s", got)
 	}
@@ -250,4 +244,234 @@ func encodeHex(b []byte) []byte {
 		out[i*2+1] = digits[v&0x0f]
 	}
 	return out
+}
+
+func TestDaemonRateLimitIsPerAuthority(t *testing.T) {
+	t.Parallel()
+
+	authAPriv, err := crypto.GenerateKey(auditRand{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	authAPub := authAPriv.Public()
+	authBPriv, err := crypto.GenerateKey(auditRand{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	authBPub := authBPriv.Public()
+	nodePriv, err := crypto.GenerateKey(auditRand{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodePub := nodePriv.Public()
+	var nodeID [32]byte
+	copy(nodeID[:], nodePub[:])
+	nodeBoxPriv, _, err := crypto.GenerateBoxKey(auditRand{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nowMs := int64(1_700_000_000_000)
+	certA, err := keys.Ed25519LeafCert(authAPriv, auditRand{}, time.UnixMilli(nowMs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	certB, err := keys.Ed25519LeafCert(authBPriv, auditRand{}, time.UnixMilli(nowMs))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var hitsA atomic.Int32
+	srvA := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hitsA.Add(1)
+		w.Header().Set("Content-Type", "application/cbor")
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+		b, _ := (&sync.ErrorResponse{Code: sync.CodeRateLimited, Detail: "slow down"}).Encode()
+		_, _ = w.Write(b)
+	}))
+	srvA.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certA}}
+	srvA.StartTLS()
+	defer srvA.Close()
+
+	var bMode atomic.Int32 // 0: 503, 1: 200 NotModified
+	var hitsB atomic.Int32
+	srvB := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hitsB.Add(1)
+		if bMode.Load() == 0 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/cbor")
+		w.WriteHeader(http.StatusOK)
+		b, _ := (&sync.GetBundleResponse{
+			Version:   sync.ProtocolVersion,
+			Status:    sync.BundleNotModified,
+			ChainHead: make([]byte, 32),
+			OpsDigest: make([]byte, 32),
+		}).Encode()
+		_, _ = w.Write(b)
+	}))
+	srvB.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certB}}
+	srvB.StartTLS()
+	defer srvB.Close()
+
+	clk := newFakeClock(nowMs)
+	d, err := NewDaemon(Config{
+		NetworkID: chain.Hash{1},
+		NodeID:    nodeID,
+		SignKey:   nodePriv,
+		BoxKey:    nodeBoxPriv,
+		Authorities: []config.AuthorityPeer{
+			{URL: srvA.URL, SignKey: string(encodeHex(authAPub[:]))},
+			{URL: srvB.URL, SignKey: string(encodeHex(authBPub[:]))},
+		},
+		PollInterval: time.Second,
+		PollJitter:   0,
+		Engine:       &auditEngine{},
+		Compiler:     &auditCompiler{},
+		Clock:        clk,
+		Rand:         auditRand{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// Seed local bundle so BundleNotModified is accepted on recovery.
+	d.mu.Lock()
+	d.local = &bundle.Local{Seq: 1}
+	d.hasLastGood = true
+	d.mu.Unlock()
+
+	// Round 1: A returns 429 (60s), B returns 503.
+	if err := d.SyncOnce(context.Background()); err == nil {
+		t.Fatal("expected round 1 error")
+	}
+	if hitsA.Load() != 1 || hitsB.Load() != 1 {
+		t.Fatalf("round 1 hits: A=%d B=%d, want 1, 1", hitsA.Load(), hitsB.Load())
+	}
+	// B is not rate-limited, so nextWakeDelay must stay at PollInterval (1s),
+	// not 60s from A.
+	if got := d.nextWakeDelay(); got != time.Second {
+		t.Fatalf("nextWakeDelay with healthy peer B = %v, want 1s", got)
+	}
+
+	// Round 2 (+1s): B recovers; A is still in its 60s backoff and must NOT be dialed.
+	clk.ms.Store(nowMs + 1_000)
+	bMode.Store(1)
+	if err := d.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("round 2 SyncOnce failed: %v", err)
+	}
+	if hitsA.Load() != 1 {
+		t.Fatalf("rate-limited authority A received %d hits during 60s backoff, want 1", hitsA.Load())
+	}
+	if hitsB.Load() != 2 {
+		t.Fatalf("authority B hits = %d, want 2", hitsB.Load())
+	}
+}
+
+func TestDaemonRateLimitDoesNotDelayLocalKeyExpiry(t *testing.T) {
+	t.Parallel()
+
+	authPriv, err := crypto.GenerateKey(auditRand{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	authPub := authPriv.Public()
+	nodePriv, err := crypto.GenerateKey(auditRand{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodePub := nodePriv.Public()
+	var nodeID [32]byte
+	copy(nodeID[:], nodePub[:])
+	nodeBoxPriv, _, err := crypto.GenerateBoxKey(auditRand{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nowMs := int64(1_700_000_000_000)
+	nowSec := nowMs / 1000
+	cert, err := keys.Ed25519LeafCert(authPriv, auditRand{}, time.UnixMilli(nowMs))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var hits atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/cbor")
+		w.Header().Set("Retry-After", "300")
+		w.WriteHeader(http.StatusTooManyRequests)
+		b, _ := (&sync.ErrorResponse{Code: sync.CodeRateLimited, Detail: "slow down"}).Encode()
+		_, _ = w.Write(b)
+	}))
+	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}
+	srv.StartTLS()
+	defer srv.Close()
+
+	clk := newFakeClock(nowMs)
+	d, err := NewDaemon(Config{
+		NetworkID:    chain.Hash{1},
+		NodeID:       nodeID,
+		SignKey:      nodePriv,
+		BoxKey:       nodeBoxPriv,
+		Authorities:  []config.AuthorityPeer{{URL: srv.URL, SignKey: string(encodeHex(authPub[:]))}},
+		PollInterval: 30 * time.Second,
+		PollJitter:   0,
+		Engine:       &auditEngine{},
+		Compiler:     &auditCompiler{},
+		Clock:        clk,
+		Rand:         auditRand{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// Seed an active bundle with K_N[1] expiring in 2 seconds (g_rotated_at=nowSec, g_grace=2).
+	d.mu.Lock()
+	d.lastVerified = &bundle.Verified{
+		Bundle: &bundle.NetworkBundle{
+			NodeSlots: &bundle.NodeSlots{
+				SecretGen:  2,
+				GRotatedAt: uint64(nowSec),
+				GGrace:     2,
+			},
+		},
+	}
+	d.activeKeys[1] = [bundle.NodeKeySize]byte{0x11}
+	d.activeKeys[2] = [bundle.NodeKeySize]byte{0x22}
+	d.nextChangeUnix = nowSec + 2
+	d.mu.Unlock()
+
+	// Authority returns 429 with Retry-After: 300s.
+	_ = d.SyncOnce(context.Background())
+	if hits.Load() != 1 {
+		t.Fatalf("initial hits = %d, want 1", hits.Load())
+	}
+
+	// nextWakeDelay must NOT delay the local key expiry at +2s!
+	if got := d.nextWakeDelay(); got > 2*time.Second {
+		t.Fatalf("nextWakeDelay = %v, want <= 2s so K_N[g-1] expires on time", got)
+	}
+
+	// Advance 2s and run SyncOnce: K_N[1] must be pruned locally without
+	// dialing the rate-limited authority!
+	clk.ms.Store(nowMs + 2_000)
+	_ = d.SyncOnce(context.Background())
+	if hits.Load() != 1 {
+		t.Fatalf("rate-limited authority received %d hits before 300s Retry-After, want 1", hits.Load())
+	}
+	d.mu.Lock()
+	_, hasOldKey := d.activeKeys[1]
+	_, hasNewKey := d.activeKeys[2]
+	d.mu.Unlock()
+	if hasOldKey {
+		t.Fatal("expired K_N[g-1] was not deleted on time during HTTP 429 backoff")
+	}
+	if !hasNewKey {
+		t.Fatal("active K_N[g] was unexpectedly deleted")
+	}
 }
