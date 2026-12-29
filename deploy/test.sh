@@ -893,8 +893,11 @@ SS
   assert_contains "$stdin_cfg" '"secrets_file":' "config.json references secrets_file"
   assert_not_contains "$stdin_cfg" '"cred_secret_hex"' "config.json does not inline secrets"
 
-  # Test write_atomic_file directly with MESHD_ROOT="" and stubbed chown so the
-  # production branch (service_config=1, mode=0600) is verified not to run chmod g+r.
+  # Test write_secrets_file and write_config_file with MESHD_ROOT="" and stubbed
+  # chown so the production ownership policies are verified: secrets_file stays
+  # strictly 0600 owned by service user, while config.json (even with legacy
+  # inline "secrets") stays root:${SERVICE_USER} 0640 so check_trusted_path
+  # never blocks subsequent upgrades or uninstall.
   local wa_dir="${env3}/wa_test"
   mkdir -p "$wa_dir/bin" "$wa_dir/out"
   cat >"$wa_dir/bin/chown" <<'CHOWN_STUB'
@@ -907,18 +910,21 @@ CHOWN_STUB
   bash -c '
     set -euo pipefail
     eval "$(sed -n "/^write_atomic_file()/,/^}/p" "$1")"
+    eval "$(sed -n "/^write_config_file()/,/^}/p" "$1")"
+    eval "$(sed -n "/^write_secrets_file()/,/^}/p" "$1")"
     DRY_RUN=0
     MESHD_ROOT=""
     SERVICE_USER="meshd"
-    write_atomic_file "$2/secret.json" "0600" "{\"secret\":1}" 1
-    write_atomic_file "$2/config.json" "0640" "{\"ok\":1}" 1
+    write_secrets_file "$2/secret.json" "{\"secret\":1}"
+    write_config_file "$2/config.json" "{\"authority\":{\"secrets\":{\"cred_secret_hex\":\"aa\"}}}"
   ' _ "$INSTALL_SH" "$wa_dir/out"
-  assert_eq "600" "$(stat -c '%a' "$wa_dir/out/secret.json")" "write_atomic_file preserves strict 0600 when service_config=1"
-  assert_eq "640" "$(stat -c '%a' "$wa_dir/out/config.json")" "write_atomic_file sets 0640 when service_config=1"
+  assert_eq "600" "$(stat -c '%a' "$wa_dir/out/secret.json")" "write_secrets_file preserves strict 0600"
+  assert_eq "640" "$(stat -c '%a' "$wa_dir/out/config.json")" "write_config_file keeps 0640 even with legacy inline secrets"
   local chown_log
   chown_log="$(cat "$wa_dir/chown.log")"
-  assert_contains "$chown_log" "chown meshd:meshd " "0600 service_config file owned by service user"
-  assert_contains "$chown_log" "chown root:meshd " "0640 service_config file owned by root:service_group"
+  assert_contains "$chown_log" "chown meshd:meshd $wa_dir/out/secret.json." "secrets_file owned by service user"
+  assert_contains "$chown_log" "chown root:meshd $wa_dir/out/config.json." "config.json with inline secrets stays root:service_group"
+  assert_not_contains "$chown_log" "chown meshd:meshd $wa_dir/out/config.json." "config.json must never be chowned to service user"
 
   # 6. Custom /var/lib/<name> data-dir updates StateDirectory=.
   local env4
@@ -1543,6 +1549,174 @@ test_reinstall_roles() {
   fi
   assert_eq '{"roles": [' "$(cat "$cfg")" "broken configuration left untouched"
 }
+
+test_legacy_inline_secrets_upgrade_and_uninstall() {
+  local env_dir cfg
+  env_dir="$(make_env legacy_inline_secrets)"
+  write_stubs "$env_dir"
+  mkdir -p "${env_dir}/root/etc/meshd" "${env_dir}/root/var/lib/meshd/keys"
+  printf 'stub-sign\n' >"${env_dir}/root/var/lib/meshd/keys/sign.key"
+  printf 'stub-issuer\n' >"${env_dir}/root/var/lib/meshd/keys/issuer.key"
+  printf 'config_file=/etc/meshd/config.json\n' >"${env_dir}/root/etc/meshd/.install-manifest"
+  chmod 0600 "${env_dir}/root/etc/meshd/.install-manifest"
+  cfg="${env_dir}/root/etc/meshd/config.json"
+  cat >"$cfg" <<JSON
+{
+  "roles": ["authority"],
+  "network_id": "${NET_ID}",
+  "key_dir": "${env_dir}/root/var/lib/meshd/keys",
+  "data_dir": "${env_dir}/root/var/lib/meshd",
+  "log_level": "info",
+  "authority": {
+    "listen_addr": "127.0.0.1:18443",
+    "secrets": {
+      "cred_secret_hex": "${NET_ID}",
+      "pseudo_secret_hex": "${NET_ID}",
+      "sub_secret_hex": "${NET_ID}"
+    }
+  }
+}
+JSON
+  chmod 0640 "$cfg"
+
+  # 1. Upgrading a host with legacy inline authority.secrets preserves secrets
+  #    and writes config.json with 0640 (root:meshd policy on real hosts), not
+  #    0600/meshd:meshd which would trip check_trusted_path on the next run.
+  PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+    --binary "${env_dir}/bin/meshd" \
+    --log-level debug \
+    --firewall none \
+    --no-start >/dev/null
+  assert_eq "640" "$(stat -c '%a' "$cfg")" "legacy inline-secrets config.json stays 0640"
+  assert_contains "$(cat "$cfg")" '"log_level": "debug"' "upgrade updated log_level"
+  assert_contains "$(cat "$cfg")" '"cred_secret_hex":' "upgrade preserved legacy inline secrets"
+
+  # 2. Subsequent migration to --secrets-stdin and uninstall both succeed.
+  printf '{"cred_secret_hex":"%s","pseudo_secret_hex":"%s","sub_secret_hex":"%s"}\n' \
+    "$NET_ID" "$NET_ID" "$NET_ID" | \
+    PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+      --binary "${env_dir}/bin/meshd" \
+      --secrets-stdin \
+      --firewall none \
+      --no-start >/dev/null
+  assert_eq "600" "$(stat -c '%a' "${env_dir}/root/etc/meshd/authority-secrets.json")" "migrated secrets_file is 0600"
+  assert_eq "640" "$(stat -c '%a' "$cfg")" "migrated config.json stays 0640"
+  assert_contains "$(cat "$cfg")" '"secrets_file":' "migrated config references secrets_file"
+  assert_not_contains "$(cat "$cfg")" '"cred_secret_hex"' "migrated config drops inline secrets"
+
+  PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" uninstall >/dev/null
+  assert_file_missing "$cfg" "uninstall removes config.json"
+  assert_file_missing "${env_dir}/root/etc/meshd/authority-secrets.json" "uninstall removes migrated secrets_file"
+}
+
+test_secrets_file_path_validation() {
+  local env_dir cwd_dir rc err_out
+  env_dir="$(make_env secrets_path_validation)"
+  write_stubs "$env_dir"
+  cwd_dir="${env_dir}/cwd"
+  mkdir -p "$cwd_dir"
+
+  # 1. Relative --secrets-file with --secrets-stdin must be rejected before
+  #    creating any files in cwd or MESHD_ROOT.
+  rc=0
+  err_out="$(cd "$cwd_dir" && printf '{"cred_secret_hex":"%s"}\n' "$NET_ID" | \
+    PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+      --binary "${env_dir}/bin/meshd" \
+      --network-id "$NET_ID" \
+      --role authority \
+      --secrets-file authority-secrets.json \
+      --secrets-stdin \
+      --firewall none \
+      --no-start 2>&1)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    printf 'FAIL: expected rejection for relative --secrets-file\n' >&2
+    return 1
+  fi
+  assert_contains "$err_out" "clean absolute file path" "explains absolute path requirement"
+  assert_file_missing "${cwd_dir}/authority-secrets.json" "must not create relative secrets file in cwd"
+  assert_file_missing "${env_dir}/root/etc/meshd/config.json" "no config created on relative --secrets-file"
+  assert_file_missing "${env_dir}/root/usr/local/bin/meshd" "no binary installed on relative --secrets-file"
+
+  # 2. Path traversal (..) must be rejected.
+  rc=0
+  err_out="$(printf '{"cred_secret_hex":"%s"}\n' "$NET_ID" | \
+    PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+      --binary "${env_dir}/bin/meshd" \
+      --network-id "$NET_ID" \
+      --role authority \
+      --secrets-file /etc/meshd/../escape.json \
+      --secrets-stdin \
+      --firewall none \
+      --no-start 2>&1)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    printf 'FAIL: expected rejection for traversal --secrets-file\n' >&2
+    return 1
+  fi
+  assert_contains "$err_out" "unsafe path component" "explains traversal rejection"
+  assert_file_missing "${env_dir}/root/etc/escape.json" "traversal target not created"
+
+  # 3. Symlink target at --secrets-file must be rejected without touching victim.
+  mkdir -p "${env_dir}/root/etc/meshd"
+  printf 'victim-content\n' >"${env_dir}/victim.json"
+  ln -s "${env_dir}/victim.json" "${env_dir}/root/etc/meshd/sec-link.json"
+  rc=0
+  err_out="$(printf '{"cred_secret_hex":"%s"}\n' "$NET_ID" | \
+    PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+      --binary "${env_dir}/bin/meshd" \
+      --network-id "$NET_ID" \
+      --role authority \
+      --secrets-file /etc/meshd/sec-link.json \
+      --secrets-stdin \
+      --firewall none \
+      --no-start 2>&1)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    printf 'FAIL: expected rejection for symlink --secrets-file target\n' >&2
+    return 1
+  fi
+  assert_contains "$err_out" "refusing symlink" "explains symlink refusal"
+  assert_eq "victim-content" "$(cat "${env_dir}/victim.json")" "symlink victim untouched"
+  rm -f "${env_dir}/root/etc/meshd/sec-link.json"
+
+  # 4. Symlinked parent directory must be rejected.
+  mkdir -p "${env_dir}/outside"
+  ln -s "${env_dir}/outside" "${env_dir}/root/etc/meshd/linkdir"
+  rc=0
+  err_out="$(printf '{"cred_secret_hex":"%s"}\n' "$NET_ID" | \
+    PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+      --binary "${env_dir}/bin/meshd" \
+      --network-id "$NET_ID" \
+      --role authority \
+      --secrets-file /etc/meshd/linkdir/sec.json \
+      --secrets-stdin \
+      --firewall none \
+      --no-start 2>&1)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    printf 'FAIL: expected rejection for symlinked parent dir in --secrets-file\n' >&2
+    return 1
+  fi
+  assert_contains "$err_out" "refusing symlink" "explains parent symlink refusal"
+  assert_file_missing "${env_dir}/outside/sec.json" "outside dir untouched"
+  rm -f "${env_dir}/root/etc/meshd/linkdir"
+
+  # 5. Clean absolute --secrets-file with --secrets-stdin installs and uninstalls cleanly.
+  printf '{"cred_secret_hex":"%s","pseudo_secret_hex":"%s","sub_secret_hex":"%s"}\n' \
+    "$NET_ID" "$NET_ID" "$NET_ID" | \
+    PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
+      --binary "${env_dir}/bin/meshd" \
+      --network-id "$NET_ID" \
+      --role authority \
+      --secrets-file /etc/meshd/custom-secrets.json \
+      --secrets-stdin \
+      --firewall none \
+      --no-start >/dev/null
+  assert_file_exists "${env_dir}/root/etc/meshd/custom-secrets.json" "custom secrets file created"
+  assert_eq "600" "$(stat -c '%a' "${env_dir}/root/etc/meshd/custom-secrets.json")" "custom secrets file mode 0600"
+  PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" uninstall >/dev/null
+  assert_file_missing "${env_dir}/root/etc/meshd/custom-secrets.json" "uninstall removes custom secrets file"
+}
+
+run_test "legacy_inline_secrets_upgrade_and_uninstall" test_legacy_inline_secrets_upgrade_and_uninstall
+run_test "secrets_file_path_validation" test_secrets_file_path_validation
 
 run_test "protected_manifest" test_protected_manifest
 run_test "reinstall_roles" test_reinstall_roles

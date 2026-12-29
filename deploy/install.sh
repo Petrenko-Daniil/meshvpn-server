@@ -472,6 +472,25 @@ check_trusted_path() {
   done
 }
 
+# Validate a managed file path (e.g. --secrets-file): require a clean absolute
+# file path (no '.', '..', trailing slash, or control characters), verify its
+# parent directory chain with check_trusted_path, and refuse symlink/directory targets.
+validate_managed_file_path() {
+  local rel="$1" flag="$2" part
+  local -a parts
+  [[ "$rel" == /* && "$rel" != */ && "$rel" != *[[:cntrl:]]* ]] ||
+    die "${flag} must be a clean absolute file path"
+  IFS=/ read -ra parts <<<"$rel"
+  for part in "${parts[@]}"; do
+    [[ "$part" != .. && "$part" != . ]] ||
+      die "${flag} contains unsafe path component"
+  done
+  check_trusted_path "$(dirname "$rel")"
+  local full="${MESHD_ROOT}${rel}"
+  [[ ! -L "$full" ]] || die "refusing symlink at $full"
+  [[ ! -d "$full" ]] || die "${flag} path is a directory: $full"
+}
+
 check_install_paths() {
   check_trusted_path "$CONFIG_DIR_REL/.install-manifest"
   if [[ -e "$MANIFEST_PATH" ]]; then
@@ -1040,8 +1059,15 @@ install_binary() {
   return 0
 }
 
+# write_atomic_file PATH MODE CONTENT [OWNER_POLICY]
+# OWNER_POLICY controls ownership/group permissions on real hosts (MESHD_ROOT == ""):
+#   root (or 0, default): root-owned with exact MODE (e.g. systemd unit).
+#   service-group (or 1): root:${SERVICE_USER} with chmod g+r (e.g. config.json,
+#     which install.sh validates as root-owned on every upgrade and uninstall).
+#   service-user (or 2):  ${SERVICE_USER}:${SERVICE_USER} with exact MODE and
+#     never chmod g+r (e.g. strict 0600 authority secrets_file).
 write_atomic_file() {
-  local path="$1" mode="$2" content="$3" service_config="${4:-0}"
+  local path="$1" mode="$2" content="$3" owner_policy="${4:-root}"
   if [[ -f "$path" ]]; then
     local cur
     cur="$(cat "$path")"
@@ -1058,20 +1084,46 @@ write_atomic_file() {
   tmp="$(mktemp "${path}.XXXXXX")"
   printf '%s\n' "$content" >"$tmp"
   chmod "$mode" "$tmp"
-  if [[ "$service_config" -eq 1 && -z "$MESHD_ROOT" ]]; then
-    if [[ "$mode" == "0600" ]]; then
-      # Keep strictly owner-only 0600 (never chmod g+r); assign ownership to
-      # the service user so meshd can read secrets under ReadOnlyPaths=/etc/meshd.
-      chown "${SERVICE_USER}:${SERVICE_USER}" "$tmp"
-    else
-      # Grant read access through the private service group. Root retains
-      # ownership so the daemon cannot replace settings read on upgrade.
-      chown "root:${SERVICE_USER}" "$tmp"
-      chmod g+r "$tmp"
-    fi
+  if [[ -z "$MESHD_ROOT" ]]; then
+    case "$owner_policy" in
+      service-user|2)
+        # Keep strictly owner-only permissions (never chmod g+r); assign
+        # ownership to the service user so meshd can read secrets under
+        # ReadOnlyPaths=/etc/meshd and privfile.Read's 0600 check passes.
+        chown "${SERVICE_USER}:${SERVICE_USER}" "$tmp"
+        ;;
+      service-group|1)
+        # Grant read access through the private service group. Root retains
+        # ownership so check_trusted_path passes on upgrades/uninstall and
+        # the daemon cannot replace settings read on upgrade.
+        chown "root:${SERVICE_USER}" "$tmp"
+        chmod g+r "$tmp"
+        ;;
+      root|0)
+        ;;
+      *)
+        rm -f "$tmp"
+        die "internal error: unknown write_atomic_file policy '$owner_policy'"
+        ;;
+    esac
   fi
   mv -f "$tmp" "$path"
   return 0
+}
+
+# Write config.json as root:${SERVICE_USER} 0640 even when preserving legacy
+# inline authority.secrets, so check_trusted_path never blocks future upgrades
+# or uninstall while meshd can still read the file.
+write_config_file() {
+  local path="$1" content="$2"
+  write_atomic_file "$path" "0640" "$content" "service-group"
+}
+
+# Write the separate authority secrets_file as strictly owner-only 0600 owned
+# by ${SERVICE_USER}:${SERVICE_USER} (never chmod g+r).
+write_secrets_file() {
+  local path="$1" content="$2"
+  write_atomic_file "$path" "0600" "$content" "service-user"
 }
 
 render_peers_json() {
@@ -1295,17 +1347,21 @@ do_install() {
     if [[ -z "$SECRETS_FILE_REL" ]]; then
       SECRETS_FILE_REL="${CONFIG_DIR_REL}/authority-secrets.json"
     fi
+  fi
+  if [[ -n "$SECRETS_FILE_REL" ]]; then
+    [[ "$has_auth" -eq 1 ]] || die "--secrets-file requires authority role"
+    validate_managed_file_path "$SECRETS_FILE_REL" "--secrets-file"
+  elif [[ "$has_auth" -eq 1 && -z "$NETWORK_ID" ]]; then
+    SECRETS_FILE_REL="${CONFIG_DIR_REL}/authority-secrets.json"
+    validate_managed_file_path "$SECRETS_FILE_REL" "--secrets-file"
+  fi
+  if [[ "$SECRETS_STDIN" -eq 1 ]]; then
     SECRETS_STDIN_CONTENT="$(cat)"
     local trimmed_sec
     trimmed_sec="$(printf '%s' "$SECRETS_STDIN_CONTENT" | tr -d ' \t\r\n')"
     if [[ -z "$trimmed_sec" || "${trimmed_sec:0:1}" != "{" || "${trimmed_sec: -1}" != "}" ]]; then
       die "--secrets-stdin requires a non-empty JSON object on stdin"
     fi
-  fi
-  if [[ -n "$SECRETS_FILE_REL" ]]; then
-    [[ "$has_auth" -eq 1 ]] || die "--secrets-file requires authority role"
-  elif [[ "$has_auth" -eq 1 && -z "$NETWORK_ID" ]]; then
-    SECRETS_FILE_REL="${CONFIG_DIR_REL}/authority-secrets.json"
   fi
 
   case "${LOG_LEVEL,,}" in
@@ -1635,17 +1691,14 @@ do_install() {
     cfg_json="$(config_json merge <<<"$cfg_json")"
   fi
   if [[ "$SECRETS_STDIN" -eq 1 ]]; then
+    validate_managed_file_path "$SECRETS_FILE_REL" "--secrets-file"
     local sec_dest="${MESHD_ROOT}${SECRETS_FILE_REL}"
-    if write_atomic_file "$sec_dest" "0600" "$SECRETS_STDIN_CONTENT" 1; then
+    if write_secrets_file "$sec_dest" "$SECRETS_STDIN_CONTENT"; then
       cfg_changed=1
     fi
     manifest_add "secrets_file" "$SECRETS_FILE_REL"
   fi
-  local cfg_mode="0640"
-  if [[ "$cfg_json" == *\"secrets\"* ]]; then
-    cfg_mode="0600"
-  fi
-  if write_atomic_file "$cfg_path" "$cfg_mode" "$cfg_json" 1; then
+  if write_config_file "$cfg_path" "$cfg_json"; then
     cfg_changed=1
   fi
   manifest_add "config_file" "${CONFIG_DIR_REL}/config.json"
@@ -1660,7 +1713,7 @@ do_install() {
   # 5. Install hardened systemd unit.
   local unit_content unit_changed=0
   unit_content="$(build_unit_content)"
-  if write_atomic_file "$UNIT_PATH" "0644" "$unit_content" 0; then
+  if write_atomic_file "$UNIT_PATH" "0644" "$unit_content" "root"; then
     unit_changed=1
   fi
   manifest_add "unit_path" "$UNIT_PATH_REL"
