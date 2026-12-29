@@ -45,7 +45,6 @@ import (
 	"meshvpn.local/core/pop"
 	"meshvpn.local/core/sync"
 	"meshvpn.local/server/config"
-	"meshvpn.local/server/internal/privfile"
 )
 
 // ServerConfig configures the authority HTTPS server and peer sync loop.
@@ -156,21 +155,27 @@ type Server struct {
 	// firstIssuedAt records the earliest authority timestamp (Unix ms) at
 	// which a bundle with Seq >= firstSeq[audKey] was issued, so
 	// BundleNotModified stops once half of BundleTTL has elapsed.
-	firstSeq      map[string]uint64
-	firstIssuedAt map[string]int64
-	firstSeqVer   uint64
+	firstSeq          map[string]uint64
+	firstIssuedAt     map[string]int64
+	firstSeqVer       uint64
+	pendingClearFirst bool
+	pendingSeqUpserts map[string]seqRowUpdate
+	pendingSeqDeletes map[string]struct{}
+	lastPruneOpsDig   crypto.Hash
+	hasPrunedSeq      bool
 
-	// metaMu serializes firstSeq file write leadership and coordinates group
+	// metaMu serializes seqStore write leadership and coordinates group
 	// commit; never acquire mu while holding metaMu.
 	compileConfigDigest string
 	secretsDigest       string // guarded by mu
+	seqStore            *seqStore
 	metaMu              gosync.Mutex
 	metaCond            *gosync.Cond
 	persistedVer        uint64
 	persistActive       bool
 	persistTarget       uint64
 	persistDoneGen      uint64
-	writeFirstSeqFn     func(path string, data []byte) error // test hook; nil uses writeFileAtomic0600
+	writeSeqBatchFn     func(batch seqBatch) error // test hook; nil uses seqStore.ApplyBatch
 
 	// snap caches compiled compile.State and O(1) token indexes; never
 	// acquire mu while holding snapMu or snapFlightMu. Lock order:
@@ -316,8 +321,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	secDigest := secretsConfigDigest(cfg.Secrets)
 	firstSeq := make(map[string]uint64)
 	firstIssuedAt := make(map[string]int64)
+	var ss *seqStore
 	if cfg.DataDir != "" {
-		firstSeq, firstIssuedAt = loadFirstSeqFile(filepath.Join(cfg.DataDir, firstSeqFileName), cfg.NetworkID, cfgDigest, secDigest, cfg.BundleTTL.Milliseconds(), cfg.Logger)
+		ss, firstSeq, firstIssuedAt, _ = openSeqStore(cfg.DataDir, cfg.NetworkID, cfgDigest, secDigest, cfg.BundleTTL.Milliseconds(), cfg.Logger)
 	}
 
 	preAuthLimits := sync.DefaultRateLimits()
@@ -348,9 +354,12 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		site:                site,
 		secrets:             cfg.Secrets,
 		secretsDigest:       secDigest,
+		seqStore:            ss,
 		lastSeq:             make(map[string]uint64),
 		firstSeq:            firstSeq,
 		firstIssuedAt:       firstIssuedAt,
+		pendingSeqUpserts:   make(map[string]seqRowUpdate),
+		pendingSeqDeletes:   make(map[string]struct{}),
 		compileConfigDigest: cfgDigest,
 		indexKey:            indexKey,
 		syncCh:              make(chan struct{}, 1),
@@ -398,6 +407,7 @@ func (s *Server) UpdateSecrets(sec SecretsSnapshot) {
 	// fresh BundleOK carrying the new generation's credentials/tokens.
 	s.firstSeq = make(map[string]uint64)
 	s.firstIssuedAt = make(map[string]int64)
+	s.markClearFirstSeqLocked()
 	var ver uint64
 	if s.cfg.DataDir != "" {
 		s.firstSeqVer++
@@ -427,6 +437,90 @@ func (s *Server) InvalidateBundles() {
 	s.mu.Lock()
 	s.firstSeq = make(map[string]uint64)
 	s.firstIssuedAt = make(map[string]int64)
+	s.markClearFirstSeqLocked()
+	var ver uint64
+	if s.cfg.DataDir != "" {
+		s.firstSeqVer++
+		ver = s.firstSeqVer
+	}
+	s.mu.Unlock()
+	if s.cfg.DataDir != "" {
+		s.persistFirstSeq(ver)
+	}
+}
+
+func (s *Server) markClearFirstSeqLocked() {
+	s.pendingClearFirst = true
+	for k, u := range s.pendingSeqUpserts {
+		if u.hasLast {
+			u.hasFirst = false
+			u.firstSeq = 0
+			u.firstIssuedAt = 0
+			s.pendingSeqUpserts[k] = u
+		} else {
+			delete(s.pendingSeqUpserts, k)
+		}
+	}
+}
+
+func (s *Server) queueFirstSeqUpsertLocked(audKey string, seq uint64, issuedAt int64) {
+	if s.pendingSeqUpserts == nil {
+		s.pendingSeqUpserts = make(map[string]seqRowUpdate)
+	}
+	u := s.pendingSeqUpserts[audKey]
+	u.firstSeq = seq
+	u.firstIssuedAt = issuedAt
+	u.hasFirst = true
+	s.pendingSeqUpserts[audKey] = u
+	delete(s.pendingSeqDeletes, audKey)
+}
+
+func (s *Server) pruneAudienceSeq(ost *oplog.State, opsDig crypto.Hash) {
+	if ost == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.hasPrunedSeq && s.lastPruneOpsDig == opsDig {
+		s.mu.Unlock()
+		return
+	}
+	s.lastPruneOpsDig = opsDig
+	s.hasPrunedSeq = true
+
+	var toDelete []string
+	seen := make(map[string]struct{})
+	check := func(k string) {
+		if _, done := seen[k]; done {
+			return
+		}
+		seen[k] = struct{}{}
+		if isAudiencePermanentlyGone(ost, k) {
+			toDelete = append(toDelete, k)
+		}
+	}
+	for k := range s.firstSeq {
+		check(k)
+	}
+	for k := range s.firstIssuedAt {
+		check(k)
+	}
+	for k := range s.lastSeq {
+		check(k)
+	}
+	if len(toDelete) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	if s.pendingSeqDeletes == nil {
+		s.pendingSeqDeletes = make(map[string]struct{}, len(toDelete))
+	}
+	for _, k := range toDelete {
+		delete(s.firstSeq, k)
+		delete(s.firstIssuedAt, k)
+		delete(s.lastSeq, k)
+		delete(s.pendingSeqUpserts, k)
+		s.pendingSeqDeletes[k] = struct{}{}
+	}
 	var ver uint64
 	if s.cfg.DataDir != "" {
 		s.firstSeqVer++
@@ -830,6 +924,11 @@ func (s *Server) Close() error {
 		}
 		s.wg.Wait()
 		s.stopLeaseWake()
+		if s.seqStore != nil {
+			if cerr := s.seqStore.Close(); err == nil {
+				err = cerr
+			}
+		}
 	})
 	return err
 }
@@ -1444,6 +1543,7 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 	if err := checkAudienceStatus(ost, req.Audience); err != nil {
 		return nil, err
 	}
+	s.pruneAudienceSeq(ost, opsDig)
 
 	// Look up the winning valid AuthorityList op (ADR-0042, spec §4.8). If a
 	// future-dated op crossed into now + MaxFutureMs without changing head or
@@ -1575,6 +1675,7 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 		if _, ok := s.firstSeq[audKey]; !ok || !hasCur || (curIssued == firstIssuedAt && !bundleFresh(nowMs, curIssued, halfTTLMs)) {
 			s.firstSeq[audKey] = seq
 			s.firstIssuedAt[audKey] = nowMs
+			s.queueFirstSeqUpsertLocked(audKey, seq, nowMs)
 			changed = true
 		}
 	}
@@ -2640,14 +2741,15 @@ func loadFirstSeqFile(path string, netID chain.Hash, cfgDigest, secDigest string
 	return maps.Clone(st.FirstSeq), maps.Clone(st.FirstIssuedAt)
 }
 
-// persistFirstSeq ensures the on-disk first_seq file reflects at least ver
+// persistFirstSeq ensures the on-disk SQLite seqStore reflects at least ver
 // before returning. Concurrent callers coalesce via group commit: at most one
-// goroutine snapshots, marshals, and atomically writes+fsyncs the latest map
-// at a time, while callers whose ver is covered by that snapshot wait for it
-// to finish (preserving durability before the response is sent).
+// goroutine drains the dirty delta and commits a single SQLite transaction
+// (O(batch size)), while callers whose ver is covered by that batch wait for
+// it to finish (preserving durability before the response is sent).
 //
-// Write failures follow the existing best-effort contract: a warning is logged
-// and callers covered by the failed attempt return without spinning.
+// Write failures follow the existing best-effort contract: a warning is logged,
+// unpersisted deltas are re-queued so a later retry does not lose updates, and
+// callers covered by the failed attempt return without spinning.
 func (s *Server) persistFirstSeq(ver uint64) {
 	s.metaMu.Lock()
 	if s.metaCond == nil {
@@ -2668,15 +2770,22 @@ func (s *Server) persistFirstSeq(ver uint64) {
 		}
 		s.persistActive = true
 		s.persistTarget = ver
-		writeFn := s.writeFirstSeqFn
+		writeFn := s.writeSeqBatchFn
 		s.metaMu.Unlock()
 
-		// Snapshot outside metaMu so lock ordering stays independent of mu.
+		// Drain only the pending delta outside metaMu so lock ordering stays
+		// independent of mu and work is O(batch size) rather than O(total devices).
 		s.mu.Lock()
 		target := s.firstSeqVer
-		seqSnap := maps.Clone(s.firstSeq)
-		issuedSnap := maps.Clone(s.firstIssuedAt)
-		secDigest := s.secretsDigest
+		batch := seqBatch{
+			clearFirst: s.pendingClearFirst,
+			secDigest:  s.secretsDigest,
+			upserts:    s.pendingSeqUpserts,
+			deletes:    s.pendingSeqDeletes,
+		}
+		s.pendingClearFirst = false
+		s.pendingSeqUpserts = make(map[string]seqRowUpdate)
+		s.pendingSeqDeletes = make(map[string]struct{})
 		s.mu.Unlock()
 
 		s.metaMu.Lock()
@@ -2685,7 +2794,55 @@ func (s *Server) persistFirstSeq(ver uint64) {
 		}
 		s.metaMu.Unlock()
 
-		err := s.writeFirstSeqSnapshot(seqSnap, issuedSnap, secDigest, writeFn)
+		var err error
+		if !batch.empty() {
+			err = s.applySeqBatch(batch, writeFn)
+			if err != nil {
+				// Re-queue failed delta under newer changes so a future retry persists it.
+				s.mu.Lock()
+				if batch.clearFirst {
+					s.pendingClearFirst = true
+				}
+				if s.pendingSeqUpserts == nil {
+					s.pendingSeqUpserts = make(map[string]seqRowUpdate)
+				}
+				if s.pendingSeqDeletes == nil {
+					s.pendingSeqDeletes = make(map[string]struct{})
+				}
+				for k, u := range batch.upserts {
+					if _, del := s.pendingSeqDeletes[k]; del {
+						continue
+					}
+					if cur, exists := s.pendingSeqUpserts[k]; exists {
+						if !cur.hasFirst && u.hasFirst && !s.pendingClearFirst {
+							cur.hasFirst = true
+							cur.firstSeq = u.firstSeq
+							cur.firstIssuedAt = u.firstIssuedAt
+						}
+						if u.hasLast && (!cur.hasLast || u.lastSeq > cur.lastSeq) {
+							cur.hasLast = true
+							cur.lastSeq = u.lastSeq
+						}
+						s.pendingSeqUpserts[k] = cur
+					} else {
+						if s.pendingClearFirst {
+							u.hasFirst = false
+							u.firstSeq = 0
+							u.firstIssuedAt = 0
+						}
+						if u.hasFirst || u.hasLast {
+							s.pendingSeqUpserts[k] = u
+						}
+					}
+				}
+				for k := range batch.deletes {
+					if _, up := s.pendingSeqUpserts[k]; !up {
+						s.pendingSeqDeletes[k] = struct{}{}
+					}
+				}
+				s.mu.Unlock()
+			}
+		}
 
 		s.metaMu.Lock()
 		if err == nil && target > s.persistedVer {
@@ -2701,65 +2858,20 @@ func (s *Server) persistFirstSeq(ver uint64) {
 	s.metaMu.Unlock()
 }
 
-func (s *Server) writeFirstSeqSnapshot(snap map[string]uint64, issuedSnap map[string]int64, secDigest string, writeFn func(path string, data []byte) error) error {
-	path := filepath.Join(s.cfg.DataDir, firstSeqFileName)
-	data, err := json.Marshal(persistedFirstSeq{
-		Version:       firstSeqFileVersion,
-		NetworkID:     hex.EncodeToString(s.cfg.NetworkID[:]),
-		ConfigDigest:  s.compileConfigDigest,
-		SecretsDigest: secDigest,
-		BundleTTLMs:   s.cfg.BundleTTL.Milliseconds(),
-		FirstSeq:      snap,
-		FirstIssuedAt: issuedSnap,
-	})
-	if err != nil {
-		s.log.Warn("authority: marshal first_seq failed", "err", err)
-		return err
+func (s *Server) applySeqBatch(batch seqBatch, writeFn func(batch seqBatch) error) error {
+	if writeFn != nil {
+		if err := writeFn(batch); err != nil {
+			s.log.Warn("authority: persist first_seq failed", "err", err)
+			return err
+		}
+		return nil
 	}
-	if writeFn == nil {
-		writeFn = writeFileAtomic0600
+	if s.seqStore == nil {
+		return nil
 	}
-	if err := writeFn(path, data); err != nil {
-		s.log.Warn("authority: persist first_seq failed", "path", path, "err", err)
+	if err := s.seqStore.ApplyBatch(batch); err != nil {
+		s.log.Warn("authority: persist first_seq failed", "path", s.seqStore.path, "err", err)
 		return err
 	}
 	return nil
-}
-
-func writeFileAtomic0600(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".first_seq-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return privfile.SyncDir(dir)
 }
