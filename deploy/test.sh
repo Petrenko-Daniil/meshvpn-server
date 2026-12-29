@@ -935,6 +935,9 @@ CHOWN_STUB
   unit_txt="$(cat "${env4}/root/etc/systemd/system/meshd.service")"
   assert_contains "$unit_txt" "StateDirectory=meshd-2" "custom /var/lib data-dir updates StateDirectory"
   assert_contains "$unit_txt" "StateDirectoryMode=0700" "custom /var/lib data-dir keeps StateDirectoryMode"
+  assert_contains "$unit_txt" "LimitNOFILE=65536" "meshd.service sets LimitNOFILE for 1000+ users"
+  assert_contains "$unit_txt" "TasksMax=" "meshd.service sets explicit TasksMax budget"
+  assert_contains "$unit_txt" "UMask=0077" "meshd.service sets UMask=0077"
 }
 
 test_authority_random_port_persistence() {
