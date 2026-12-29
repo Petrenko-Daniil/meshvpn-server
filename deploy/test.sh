@@ -851,37 +851,74 @@ SS
   fi
   assert_contains "$err_out" "already in use" "detects unbracketed IPv6 conflict"
 
-  # 4. Inline secrets produce mode 0600 config.json.
+  # 4. Inline CLI secret flags (--*-secret-hex) are rejected so secrets never
+  # appear in /proc/<pid>/cmdline or shell history; --secrets-stdin writes a
+  # mode 0600 secrets_file instead.
   local env3
   env3="$(make_env inline_secrets)"
   write_stubs "$env3"
-  PATH="${env3}/bin:$PATH" MESHD_ROOT="${env3}/root" "$INSTALL_SH" \
-    --binary "${env3}/bin/meshd" \
-    --network-id "$NET_ID" \
-    --role authority \
-    --cred-secret-hex 1111111111111111111111111111111111111111111111111111111111111111 \
-    --firewall none \
-    --no-start >/dev/null
-  assert_eq "600" "$(stat -c '%a' "${env3}/root/etc/meshd/config.json")" "inline secrets config.json mode 0600"
-  PATH="${env3}/bin:$PATH" MESHD_ROOT="${env3}/root" "$INSTALL_SH" \
-    --pseudo-secret-hex "$NET_ID" --firewall none --no-start >/dev/null
-  local inline_config
-  inline_config="$(cat "${env3}/root/etc/meshd/config.json")"
-  assert_contains "$inline_config" '"cred_secret_hex": "1111111111111111111111111111111111111111111111111111111111111111"' "retain other inline credentials"
-  assert_contains "$inline_config" "\"pseudo_secret_hex\": \"${NET_ID}\"" "update only selected credential"
+  for flag in --cred-secret-hex --pseudo-secret-hex --sub-secret-hex; do
+    rc=0
+    err_out="$(PATH="${env3}/bin:$PATH" MESHD_ROOT="${env3}/root" "$INSTALL_SH" \
+      --binary "${env3}/bin/meshd" \
+      --network-id "$NET_ID" \
+      --role authority \
+      "$flag" 1111111111111111111111111111111111111111111111111111111111111111 \
+      --firewall none \
+      --no-start 2>&1)" || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+      printf 'FAIL: expected error for CLI secret flag %s\n' "$flag" >&2
+      return 1
+    fi
+    assert_contains "$err_out" "$flag" "reports rejected CLI secret flag name"
+    assert_contains "$err_out" "--secrets-file" "guides operator to --secrets-file"
+  done
 
-  # 5. Invalid --cred-secret-hex reports flag name, not internal variable name.
-  rc=0
-  err_out="$(PATH="${env3}/bin:$PATH" MESHD_ROOT="${env3}/root" "$INSTALL_SH" \
-    --binary "${env3}/bin/meshd" \
-    --network-id "$NET_ID" \
-    --cred-secret-hex bad \
-    --firewall none 2>&1)" || rc=$?
-  if [[ "$rc" -eq 0 ]]; then
-    printf 'FAIL: expected error for invalid --cred-secret-hex\n' >&2
-    return 1
-  fi
-  assert_contains "$err_out" "--cred-secret-hex" "reports CLI flag name for bad hex"
+  # 5. --secrets-stdin writes mode 0600 authority-secrets.json and keeps config.json
+  # free of inline secrets; write_atomic_file with mode 0600 and service_config=1
+  # never weakens 0600 to 0640 via chmod g+r.
+  printf '{"cred_secret_hex":"%s","pseudo_secret_hex":"%s","sub_secret_hex":"%s"}\n' \
+    "$NET_ID" "$NET_ID" "$NET_ID" | \
+    PATH="${env3}/bin:$PATH" MESHD_ROOT="${env3}/root" "$INSTALL_SH" \
+      --binary "${env3}/bin/meshd" \
+      --network-id "$NET_ID" \
+      --role authority \
+      --secrets-stdin \
+      --firewall none \
+      --no-start >/dev/null
+  assert_file_exists "${env3}/root/etc/meshd/authority-secrets.json" "secrets-stdin creates authority-secrets.json"
+  assert_eq "600" "$(stat -c '%a' "${env3}/root/etc/meshd/authority-secrets.json")" "authority-secrets.json mode 0600"
+  local stdin_cfg
+  stdin_cfg="$(cat "${env3}/root/etc/meshd/config.json")"
+  assert_contains "$stdin_cfg" '"secrets_file":' "config.json references secrets_file"
+  assert_not_contains "$stdin_cfg" '"cred_secret_hex"' "config.json does not inline secrets"
+
+  # Test write_atomic_file directly with MESHD_ROOT="" and stubbed chown so the
+  # production branch (service_config=1, mode=0600) is verified not to run chmod g+r.
+  local wa_dir="${env3}/wa_test"
+  mkdir -p "$wa_dir/bin" "$wa_dir/out"
+  cat >"$wa_dir/bin/chown" <<'CHOWN_STUB'
+#!/usr/bin/env bash
+printf 'chown %s\n' "$*" >>"${WA_CHOWN_LOG}"
+CHOWN_STUB
+  chmod +x "$wa_dir/bin/chown"
+  WA_CHOWN_LOG="${wa_dir}/chown.log" \
+  PATH="${wa_dir}/bin:$PATH" \
+  bash -c '
+    set -euo pipefail
+    eval "$(sed -n "/^write_atomic_file()/,/^}/p" "$1")"
+    DRY_RUN=0
+    MESHD_ROOT=""
+    SERVICE_USER="meshd"
+    write_atomic_file "$2/secret.json" "0600" "{\"secret\":1}" 1
+    write_atomic_file "$2/config.json" "0640" "{\"ok\":1}" 1
+  ' _ "$INSTALL_SH" "$wa_dir/out"
+  assert_eq "600" "$(stat -c '%a' "$wa_dir/out/secret.json")" "write_atomic_file preserves strict 0600 when service_config=1"
+  assert_eq "640" "$(stat -c '%a' "$wa_dir/out/config.json")" "write_atomic_file sets 0640 when service_config=1"
+  local chown_log
+  chown_log="$(cat "$wa_dir/chown.log")"
+  assert_contains "$chown_log" "chown meshd:meshd " "0600 service_config file owned by service user"
+  assert_contains "$chown_log" "chown root:meshd " "0640 service_config file owned by root:service_group"
 
   # 6. Custom /var/lib/<name> data-dir updates StateDirectory=.
   local env4

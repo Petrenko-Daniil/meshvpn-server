@@ -24,6 +24,8 @@ ROLES_CSV="authority,node"
 NETWORK_ID=""
 NETWORK_ID_FILE_REL=""
 SECRETS_FILE_REL=""
+SECRETS_STDIN=0
+SECRETS_STDIN_CONTENT=""
 AUTHORITY_LISTEN=""
 PUBLIC_SUB_LISTEN=""
 TLS_CERT_PATH=""
@@ -68,6 +70,7 @@ Options:
   --network-id HEX             64 lowercase hex network_id (optional; uses --network-id-file for one-pass install if omitted)
   --network-id-file PATH       Path inside MESHD_ROOT for network_id file (default: <config-dir>/network_id when --network-id is omitted)
   --secrets-file PATH          Path inside MESHD_ROOT for 0600 authority secrets JSON (default: <config-dir>/authority-secrets.json in pending mode)
+  --secrets-stdin              Read authority secrets JSON from stdin and write it as a 0600 secrets file (never pass secrets in CLI args)
   --authority-listen HOST:PORT Authority HTTPS listen address (default: 127.0.0.1:<random high port> on entry node, else 0.0.0.0:<random high port>; persisted across reinstalls)
   --public-sub-listen ADDR     Optional public subscription listener (forbidden on entry nodes; non-loopback requires --tls-cert-path and --tls-key-path)
   --tls-cert-path PATH         TLS certificate path for public subscription listener (must be paired with --tls-key-path)
@@ -82,9 +85,6 @@ Options:
   --probe-sink-listen ADDR     Optional loopback/overlay probe-sink listen address
   --port PORT/PROTO            Public port to open in firewall, e.g. 443/tcp or 8443/udp (repeatable)
   --firewall MODE              Firewall backend: auto, nft, ufw, none (default: auto)
-  --cred-secret-hex HEX        Optional 64-hex cred_secret for authority.secrets
-  --pseudo-secret-hex HEX      Optional 64-hex pseudo_secret for authority.secrets
-  --sub-secret-hex HEX         Optional 64-hex sub_secret for authority.secrets
   --log-level LEVEL            Log level: debug, info, warn, error (default: info)
   --no-start                   Install and configure without starting meshd.service
   --dry-run                    Print every action without executing
@@ -411,20 +411,12 @@ parse_args() {
         FIREWALL_MODE="$2"
         shift 2
         ;;
-      --cred-secret-hex)
-        [[ $# -ge 2 ]] || die "--cred-secret-hex requires a value"
-        OPT_CRED_HEX="$2"
-        shift 2
+      --secrets-stdin)
+        SECRETS_STDIN=1
+        shift
         ;;
-      --pseudo-secret-hex)
-        [[ $# -ge 2 ]] || die "--pseudo-secret-hex requires a value"
-        OPT_PSEUDO_HEX="$2"
-        shift 2
-        ;;
-      --sub-secret-hex)
-        [[ $# -ge 2 ]] || die "--sub-secret-hex requires a value"
-        OPT_SUB_HEX="$2"
-        shift 2
+      --cred-secret-hex|--pseudo-secret-hex|--sub-secret-hex)
+        die "$1 is not accepted on the command line (secrets in argv are visible in process lists and shell history); use --secrets-file PATH or --secrets-stdin"
         ;;
       --log-level)
         [[ $# -ge 2 ]] || die "--log-level requires a value"
@@ -671,9 +663,8 @@ config_json() {
       override("authority-peer","authority.peers")
       override("secrets-file","authority.secrets_file")
       override("secrets-file","authority.secrets")
-      override("cred-secret-hex","authority.secrets.cred_secret_hex")
-      override("pseudo-secret-hex","authority.secrets.pseudo_secret_hex")
-      override("sub-secret-hex","authority.secrets.sub_secret_hex")
+      override("secrets-stdin","authority.secrets_file")
+      override("secrets-stdin","authority.secrets")
       if (raw["new.authority.secrets"]) change[".authority.secrets_file"]=1
       override("entry","node.is_entry")
       override("no-entry","node.is_entry")
@@ -1068,10 +1059,16 @@ write_atomic_file() {
   printf '%s\n' "$content" >"$tmp"
   chmod "$mode" "$tmp"
   if [[ "$service_config" -eq 1 && -z "$MESHD_ROOT" ]]; then
-    # Grant read access through the private service group. Root retains
-    # ownership so the daemon cannot replace settings read on upgrade.
-    chown "root:${SERVICE_USER}" "$tmp"
-    chmod g+r "$tmp"
+    if [[ "$mode" == "0600" ]]; then
+      # Keep strictly owner-only 0600 (never chmod g+r); assign ownership to
+      # the service user so meshd can read secrets under ReadOnlyPaths=/etc/meshd.
+      chown "${SERVICE_USER}:${SERVICE_USER}" "$tmp"
+    else
+      # Grant read access through the private service group. Root retains
+      # ownership so the daemon cannot replace settings read on upgrade.
+      chown "root:${SERVICE_USER}" "$tmp"
+      chmod g+r "$tmp"
+    fi
   fi
   mv -f "$tmp" "$path"
   return 0
@@ -1293,21 +1290,21 @@ do_install() {
   elif [[ -z "$NETWORK_ID_FILE_REL" ]]; then
     NETWORK_ID_FILE_REL="${CONFIG_DIR_REL}/network_id"
   fi
-  if [[ -n "$OPT_CRED_HEX" ]]; then
-    is_hex64 "$OPT_CRED_HEX" || die "--cred-secret-hex must be 64 lowercase hex characters"
-  fi
-  if [[ -n "$OPT_PSEUDO_HEX" ]]; then
-    is_hex64 "$OPT_PSEUDO_HEX" || die "--pseudo-secret-hex must be 64 lowercase hex characters"
-  fi
-  if [[ -n "$OPT_SUB_HEX" ]]; then
-    is_hex64 "$OPT_SUB_HEX" || die "--sub-secret-hex must be 64 lowercase hex characters"
+  if [[ "$SECRETS_STDIN" -eq 1 ]]; then
+    [[ "$has_auth" -eq 1 ]] || die "--secrets-stdin requires authority role"
+    if [[ -z "$SECRETS_FILE_REL" ]]; then
+      SECRETS_FILE_REL="${CONFIG_DIR_REL}/authority-secrets.json"
+    fi
+    SECRETS_STDIN_CONTENT="$(cat)"
+    local trimmed_sec
+    trimmed_sec="$(printf '%s' "$SECRETS_STDIN_CONTENT" | tr -d ' \t\r\n')"
+    if [[ -z "$trimmed_sec" || "${trimmed_sec:0:1}" != "{" || "${trimmed_sec: -1}" != "}" ]]; then
+      die "--secrets-stdin requires a non-empty JSON object on stdin"
+    fi
   fi
   if [[ -n "$SECRETS_FILE_REL" ]]; then
     [[ "$has_auth" -eq 1 ]] || die "--secrets-file requires authority role"
-    if [[ -n "$OPT_CRED_HEX" || -n "$OPT_PSEUDO_HEX" || -n "$OPT_SUB_HEX" ]]; then
-      die "--secrets-file cannot be combined with inline --cred-secret-hex/--pseudo-secret-hex/--sub-secret-hex"
-    fi
-  elif [[ "$has_auth" -eq 1 && -z "$NETWORK_ID" && -z "$OPT_CRED_HEX" && -z "$OPT_PSEUDO_HEX" && -z "$OPT_SUB_HEX" ]]; then
+  elif [[ "$has_auth" -eq 1 && -z "$NETWORK_ID" ]]; then
     SECRETS_FILE_REL="${CONFIG_DIR_REL}/authority-secrets.json"
   fi
 
@@ -1636,6 +1633,13 @@ do_install() {
   cfg_json="$(build_config_json "$has_auth" "$has_node" "$sign_key" "$node_id")"
   if [[ -f "$cfg_path" ]]; then
     cfg_json="$(config_json merge <<<"$cfg_json")"
+  fi
+  if [[ "$SECRETS_STDIN" -eq 1 ]]; then
+    local sec_dest="${MESHD_ROOT}${SECRETS_FILE_REL}"
+    if write_atomic_file "$sec_dest" "0600" "$SECRETS_STDIN_CONTENT" 1; then
+      cfg_changed=1
+    fi
+    manifest_add "secrets_file" "$SECRETS_FILE_REL"
   fi
   local cfg_mode="0640"
   if [[ "$cfg_json" == *\"secrets\"* ]]; then
