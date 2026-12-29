@@ -239,6 +239,47 @@ func (l *preAuthLimiter) bucketCount() int {
 	return len(l.buckets)
 }
 
+// Peek reports whether (ep, identityKey) is currently out of tokens without
+// creating or consuming a bucket.
+func (l *preAuthLimiter) Peek(ep sync.Endpoint, identityKey string) (allowed bool, retryAfterSec int) {
+	if l == nil || l.clock == nil {
+		return true, 0
+	}
+	rule := l.ruleFor(ep)
+	if rule.RatePerMin == 0 || rule.Burst == 0 {
+		return true, 0
+	}
+	rate := int64(rule.RatePerMin)
+	maxTokens := int64(rule.Burst) * preAuthBucketScale
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.nowLocked()
+	b, ok := l.buckets[preAuthBucketKey{ep: ep, key: identityKey}]
+	if !ok {
+		return true, 0
+	}
+	milli := b.milliTokens
+	if now > b.lastMs {
+		if b.lastMs < 0 && now > math.MaxInt64+b.lastMs {
+			milli = maxTokens
+		} else {
+			elapsed := now - b.lastMs
+			if elapsed > maxTokens/rate+1 {
+				milli = maxTokens
+			} else {
+				milli = min(maxTokens, milli+elapsed*rate)
+			}
+		}
+	}
+	if milli >= preAuthBucketScale {
+		return true, 0
+	}
+	deficit := preAuthBucketScale - milli
+	waitMs := (deficit + rate - 1) / rate
+	return false, preAuthMsToRetrySec(waitMs)
+}
+
 // rateLimitIP groups IPv6 clients by /64 while keeping IPv4 (including
 // IPv4-mapped IPv6 addresses) at individual-address granularity.
 func rateLimitIP(host string) string {
@@ -302,6 +343,26 @@ func (s *Server) allowFailedAuth(ep sync.Endpoint, ipPrefix, subnetPrefix, host 
 		}
 	}
 	return true, 0
+}
+
+// failedAuthDepleted reports whether the IP or subnet failed-auth bucket for
+// ep is already exhausted (without consuming a token). Handlers use this to
+// reject repeated unknown credentials before incurring snapshot/store lookups
+// while still allowing legitimate credentials behind the same NAT/CDN.
+func (s *Server) failedAuthDepleted(ep sync.Endpoint, ipPrefix, subnetPrefix, host string) (bool, int) {
+	if s.failedAuthLimiter == nil {
+		return false, 0
+	}
+	ipKey := rateLimitIP(host)
+	if ok, retry := s.failedAuthLimiter.Peek(ep, ipPrefix+":"+ipKey); !ok {
+		return true, retry
+	}
+	if subnetKey := rateLimitSubnet(host); subnetKey != "" {
+		if ok, retry := s.failedAuthLimiter.Peek(ep, subnetPrefix+":"+subnetKey); !ok {
+			return true, retry
+		}
+	}
+	return false, 0
 }
 
 // allowAnonymousHealth charges the isolated pre-auth limiter for anonymous

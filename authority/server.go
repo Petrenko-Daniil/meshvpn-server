@@ -25,6 +25,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -106,6 +107,12 @@ type ServerConfig struct {
 	// SiteDir is an optional absolute path to a static site served for
 	// requests outside API and subscription paths. Empty serves a plain 404.
 	SiteDir string
+	// MaxConcurrentCompiles caps simultaneous bundle/subscription compilations
+	// to bound peak memory during reconnect storms; <= 0 uses a sensible default.
+	MaxConcurrentCompiles int
+	// MaxCompileQueue caps requests waiting for a compile slot before returning
+	// 503 Service Unavailable with Retry-After; <= 0 uses a sensible default.
+	MaxCompileQueue int
 }
 
 const (
@@ -114,6 +121,10 @@ const (
 	defaultReadTimeout            = 15 * time.Second
 	defaultWriteTimeout           = 45 * time.Second
 	defaultIdleTimeout            = 60 * time.Second
+	defaultMaxHeaderBytes         = 32 << 10
+	defaultMaxCompileQueue        = 256
+	defaultCompileQueueWait       = 2 * time.Second
+	defaultMaxInFlightRequests    = 1024
 )
 
 // Server serves the six v1 authority endpoints over HTTPS/TLS 1.3 and runs
@@ -124,6 +135,10 @@ type Server struct {
 	hlcClock          *hlc.Clock
 	popStore          *pop.Store
 	failedAuthLimiter *preAuthLimiter
+	compileSem        chan struct{}
+	compileQueueSem   chan struct{}
+	compileQueueWait  time.Duration
+	inFlightSem       chan struct{}
 	log               *slog.Logger
 	apiPaths []string
 	subPaths []string
@@ -309,12 +324,24 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.PreAuthRateLimits != nil {
 		preAuthLimits = *cfg.PreAuthRateLimits
 	}
+	maxCompiles := cfg.MaxConcurrentCompiles
+	if maxCompiles <= 0 {
+		maxCompiles = max(runtime.GOMAXPROCS(0)*2, 16)
+	}
+	maxCompileQueue := cfg.MaxCompileQueue
+	if maxCompileQueue <= 0 {
+		maxCompileQueue = defaultMaxCompileQueue
+	}
 
 	s := &Server{
 		cfg:                 cfg,
 		hlcClock:            hlc.NewClock(cfg.Clock.Now),
 		popStore:            popStore,
 		failedAuthLimiter:   newPreAuthLimiter(cfg.Clock, preAuthLimits, sync.DefaultMaxRateLimitBuckets),
+		compileSem:          make(chan struct{}, maxCompiles),
+		compileQueueSem:     make(chan struct{}, maxCompileQueue),
+		compileQueueWait:    defaultCompileQueueWait,
+		inFlightSem:         make(chan struct{}, defaultMaxInFlightRequests),
 		log:                 cfg.Logger,
 		apiPaths:            apiPaths,
 		subPaths:            subPaths,
@@ -453,8 +480,126 @@ func (s *Server) newHTTPServer(handler http.Handler, tlsCfg *tls.Config) *http.S
 		ReadTimeout:       rt,
 		WriteTimeout:      wt,
 		IdleTimeout:       it,
+		MaxHeaderBytes:    defaultMaxHeaderBytes,
 		TLSConfig:         tlsCfg,
 	}
+}
+
+func (s *Server) acquireCompileSlot(ctx context.Context) (func(), bool) {
+	if s.compileSem == nil {
+		return func() {}, true
+	}
+	select {
+	case s.compileSem <- struct{}{}:
+		return func() { <-s.compileSem }, true
+	default:
+	}
+	if s.compileQueueSem != nil {
+		select {
+		case s.compileQueueSem <- struct{}{}:
+		default:
+			return nil, false
+		}
+		defer func() { <-s.compileQueueSem }()
+	}
+	waitDur := s.compileQueueWait
+	if waitDur <= 0 {
+		waitDur = defaultCompileQueueWait
+	}
+	timer := time.NewTimer(waitDur)
+	defer timer.Stop()
+	select {
+	case s.compileSem <- struct{}{}:
+		return func() { <-s.compileSem }, true
+	case <-ctx.Done():
+		return nil, false
+	case <-timer.C:
+		return nil, false
+	}
+}
+
+func (s *Server) tryAcquireInFlight() bool {
+	if s.inFlightSem == nil {
+		return true
+	}
+	select {
+	case s.inFlightSem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) releaseInFlight() {
+	if s.inFlightSem == nil {
+		return
+	}
+	<-s.inFlightSem
+}
+
+func (s *Server) cachedSnapshot() *authoritySnapshot {
+	s.snapMu.RLock()
+	snap := s.snap
+	s.snapMu.RUnlock()
+	return snap
+}
+
+// cachedCredentialKnown checks whether the request presents a credential that
+// is already known in the in-memory chain state or cached authoritySnapshot,
+// without touching the store (OpsDigest/StateDigest). Returns true when no
+// snapshot has been built yet so cold-start legitimate requests are never
+// dropped.
+func (s *Server) cachedCredentialKnown(r *http.Request, allowBearer, checkSubToken bool, rawSubToken string) bool {
+	if checkSubToken {
+		if len(rawSubToken) != subTokenEncodedLen {
+			return false
+		}
+		snap := s.cachedSnapshot()
+		if snap == nil {
+			return true
+		}
+		_, _, ok := snap.matchSubToken(rawSubToken)
+		return ok
+	}
+	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+		edPub, ok := r.TLS.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
+		if !ok || len(edPub) != ed25519.PublicKeySize {
+			return false
+		}
+		if s.cfg.Store != nil {
+			if head, hasHead := s.cfg.Store.ChainHead(); hasHead {
+				if cs, ok := s.cfg.Store.ChainState(head); ok {
+					kid := chain.KeyIDOf(chain.KeyTypeEd25519, edPub)
+					if _, rev := cs.Revoked(kid); !rev {
+						if kd, active := cs.Key(kid); active {
+							if kd.NotAfter == 0 || nowHLCFromMs(s.cfg.Clock.Now()) <= kd.NotAfter {
+								return true
+							}
+						}
+					}
+				}
+			}
+		}
+		snap := s.cachedSnapshot()
+		if snap == nil {
+			return true
+		}
+		_, err := snap.matchNodeSignKey(edPub)
+		return err == nil
+	}
+	if allowBearer {
+		tok := parseBearerToken(r.Header.Get("Authorization"))
+		if len(tok) != bundleTokenEncodedLen {
+			return false
+		}
+		snap := s.cachedSnapshot()
+		if snap == nil {
+			return true
+		}
+		_, ok := snap.matchBundleToken(tok)
+		return ok
+	}
+	return false
 }
 
 // Start binds the TLS 1.3 HTTPS listener(s) and starts the peer sync loop.
@@ -603,6 +748,12 @@ func (s *Server) publicSubHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		class, endpoint := classifyRequestPath(nil, s.subPaths, listenerSub, rawRequestPath(r))
 		if class == routeClassSubscription {
+			if !s.tryAcquireInFlight() {
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			defer s.releaseInFlight()
 			s.handleGetSubscription(w, cloneRequestWithEndpoint(r, endpoint))
 			return
 		}
@@ -707,8 +858,20 @@ func (s *Server) Handler() http.Handler {
 				s.handleNotFound(w, r)
 				return
 			}
+			if !s.tryAcquireInFlight() {
+				w.Header().Set("Retry-After", "1")
+				writeCBORError(w, sync.ErrUnavailable)
+				return
+			}
+			defer s.releaseInFlight()
 			mux.ServeHTTP(w, cloneRequestWithEndpoint(r, endpoint))
 		case routeClassSubscription:
+			if !s.tryAcquireInFlight() {
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			defer s.releaseInFlight()
 			s.handleGetSubscription(w, cloneRequestWithEndpoint(r, endpoint))
 		default:
 			s.site.ServeHTTP(w, r)
@@ -756,6 +919,13 @@ func (s *Server) handleSubmitOp(w http.ResponseWriter, r *http.Request) {
 		}
 		writeCBORError(w, authErr)
 		return
+	} else {
+		// Bootstrap window (!hasHead with client cert): enforce pre-auth rate
+		// limiting BEFORE reading up to 256 KiB or verifying CBOR/Ed25519.
+		if ok, retry := s.allowFailedAuth(sync.EndpointSubmitOp, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
+			writeRateLimitedCBOR(w, retry)
+			return
+		}
 	}
 	if r.Method != http.MethodPost {
 		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed})
@@ -773,10 +943,6 @@ func (s *Server) handleSubmitOp(w http.ResponseWriter, r *http.Request) {
 	if authErr != nil {
 		var ok bool
 		if caller, ok = s.authenticateBootstrapSubmitOp(r, body); !ok {
-			if allowed, retry := s.allowFailedAuth(sync.EndpointSubmitOp, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !allowed {
-				writeRateLimitedCBOR(w, retry)
-				return
-			}
 			writeCBORError(w, authErr)
 			return
 		}
@@ -858,13 +1024,31 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed})
 		return
 	}
-	caller, _ := s.authenticateRequest(r, false)
-	if caller.Role == sync.CallerAnonymous {
-		if ok, retry := s.allowAnonymousHealth(remoteHost(r.RemoteAddr)); !ok {
+	host := remoteHost(r.RemoteAddr)
+	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+		if ok, retry := s.allowAnonymousHealth(host); !ok {
 			writeRateLimitedCBOR(w, retry)
 			return
 		}
-		b, err := s.auth.Health(caller).Encode()
+		b, err := s.auth.Health(sync.Caller{Role: sync.CallerAnonymous}).Encode()
+		if err != nil {
+			writeCBORError(w, err)
+			return
+		}
+		writeCBORRaw(w, sync.HTTPStatusOK, b)
+		return
+	}
+	if depleted, retry := s.failedAuthDepleted(sync.EndpointHealth, "health-ip", "health-subnet", host); depleted && !s.cachedCredentialKnown(r, false, false, "") {
+		writeRateLimitedCBOR(w, retry)
+		return
+	}
+	caller, authErr := s.authenticateRequest(r, false)
+	if authErr != nil || caller.Role == sync.CallerAnonymous {
+		if ok, retry := s.allowFailedAuth(sync.EndpointHealth, "health-ip", "health-subnet", host); !ok {
+			writeRateLimitedCBOR(w, retry)
+			return
+		}
+		b, err := s.auth.Health(sync.Caller{Role: sync.CallerAnonymous}).Encode()
 		if err != nil {
 			writeCBORError(w, err)
 			return
@@ -932,6 +1116,11 @@ func (s *Server) handleGetBundleChallenge(w http.ResponseWriter, r *http.Request
 	// Authenticate first when a bearer token is present so known active
 	// devices are not blocked by unrelated strangers exhausting the IP or
 	// subnet failed-auth budget. Only missing or invalid tokens charge them.
+	host := remoteHost(r.RemoteAddr)
+	if depleted, retry := s.failedAuthDepleted(sync.EndpointGetBundleChallengePreAuth, "ip", "subnet", host); depleted && !s.cachedCredentialKnown(r, true, false, "") {
+		writeRateLimitedCBOR(w, retry)
+		return
+	}
 	var (
 		dev     *deviceAuth
 		authErr error = sync.ErrUnauthorized
@@ -944,7 +1133,7 @@ func (s *Server) handleGetBundleChallenge(w http.ResponseWriter, r *http.Request
 		}
 	}
 	if authErr != nil {
-		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "ip", "subnet", remoteHost(r.RemoteAddr)); !ok {
+		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "ip", "subnet", host); !ok {
 			writeRateLimitedCBOR(w, retry)
 			return
 		}
@@ -1024,6 +1213,11 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 	// Authenticate first when credentials are presented so known active
 	// devices, nodes, peer authorities, and admins are not blocked by
 	// unrelated strangers exhausting the IP or subnet failed-auth budget.
+	host := remoteHost(r.RemoteAddr)
+	if depleted, retry := s.failedAuthDepleted(sync.EndpointGetBundle, "bundle-ip", "bundle-subnet", host); depleted && !s.cachedCredentialKnown(r, true, false, "") {
+		writeRateLimitedCBOR(w, retry)
+		return
+	}
 	var (
 		caller  sync.Caller
 		dev     *deviceAuth
@@ -1037,7 +1231,7 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if authErr != nil {
-		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundle, "bundle-ip", "bundle-subnet", remoteHost(r.RemoteAddr)); !ok {
+		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundle, "bundle-ip", "bundle-subnet", host); !ok {
 			writeRateLimitedCBOR(w, retry)
 			return
 		}
@@ -1047,7 +1241,7 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 	switch caller.Role {
 	case sync.CallerNode, sync.CallerPeerAuthority, sync.CallerDevice, sync.CallerAdmin:
 	case sync.CallerAnonymous:
-		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundle, "bundle-ip", "bundle-subnet", remoteHost(r.RemoteAddr)); !ok {
+		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundle, "bundle-ip", "bundle-subnet", host); !ok {
 			writeRateLimitedCBOR(w, retry)
 			return
 		}
@@ -1135,6 +1329,10 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := s.serveGetBundle(r.Context(), req)
 	if err != nil {
+		var se *sync.Error
+		if errors.As(err, &se) && se.RetryAfter > 0 {
+			w.Header().Set("Retry-After", fmt.Sprintf("%d", se.RetryAfter))
+		}
 		writeCBORError(w, err)
 		return
 	}
@@ -1276,6 +1474,16 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 			OpsDigest: bytes.Clone(opsDig[:]),
 		}, nil
 	}
+
+	releaseCompile, ok := s.acquireCompileSlot(ctx)
+	if !ok {
+		return nil, &sync.Error{
+			Code:       sync.CodeUnavailable,
+			HTTPStatus: http.StatusServiceUnavailable,
+			RetryAfter: 1,
+		}
+	}
+	defer releaseCompile()
 
 	chainPath, err := s.cfg.Store.ChainPath(head)
 	if err != nil {
@@ -1466,6 +1674,11 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 		s.rejectSubscription(w, r, http.StatusNotFound, "not found")
 		return
 	}
+	if depleted, retry := s.failedAuthDepleted(sync.EndpointGetSubscription, "ip", "subnet", remoteHost(r.RemoteAddr)); depleted && !s.cachedCredentialKnown(r, false, true, token) {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
+		http.Error(w, "rate limited", http.StatusTooManyRequests)
+		return
+	}
 
 	nowMs := s.cfg.Clock.Now()
 	var (
@@ -1486,7 +1699,7 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 				s.rejectSubscription(w, r, http.StatusNotFound, "not found")
 				return
 			}
-			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			s.rejectSubscription(w, r, http.StatusServiceUnavailable, "service unavailable")
 			return
 		}
 		var matched bool
@@ -1535,6 +1748,14 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown format", http.StatusBadRequest)
 		return
 	}
+
+	releaseCompile, ok := s.acquireCompileSlot(r.Context())
+	if !ok {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	defer releaseCompile()
 
 	body, ct, err := s.cfg.Compiler.CompileSubscription(r.Context(), SubscriptionRequest{
 		NetworkID:     s.cfg.NetworkID,
