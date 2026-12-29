@@ -285,7 +285,7 @@ func (t *httpPeerTransport) verifyPeerServer(cs tls.ConnectionState) error {
 			return errors.New("authority: peer sign_key mismatch")
 		}
 		if !t.requireEntity {
-			return nil
+			return t.checkStaticPeerNotRevoked(edPub)
 		}
 	}
 	if t.peer.NodeID != "" {
@@ -297,11 +297,52 @@ func (t *httpPeerTransport) verifyPeerServer(cs tls.ConnectionState) error {
 			return errors.New("authority: peer node_id mismatch")
 		}
 		if !t.requireEntity {
-			return nil
+			return t.checkStaticPeerNotRevoked(edPub)
 		}
 	}
 	// Verify against active authority Node.sign_key in oplog state.
 	return t.verifyPeerNodeEntity(edPub)
+}
+
+// checkStaticPeerNotRevoked fails closed if a statically pinned peer is
+// explicitly marked revoked in the current oplog state (once bootstrapped).
+func (t *httpPeerTransport) checkStaticPeerNotRevoked(edPub ed25519.PublicKey) error {
+	if t.server == nil || t.server.cfg.Store == nil {
+		return nil
+	}
+	if _, hasHead := t.server.cfg.Store.ChainHead(); !hasHead {
+		return nil
+	}
+	ost, err := t.server.oplogState()
+	if err != nil || ost == nil {
+		return nil
+	}
+	if nid, err := creds.NodeID(edPub); err == nil {
+		if ost.Revoked[oplog.EntityKey{Type: oplog.EntityNode, ID: string(nid)}] {
+			return errors.New("authority: peer authority is revoked")
+		}
+	}
+	if t.peer.NodeID != "" {
+		if dec, err := hex.DecodeString(t.peer.NodeID); err == nil {
+			if ost.Revoked[oplog.EntityKey{Type: oplog.EntityNode, ID: string(dec)}] {
+				return errors.New("authority: peer authority is revoked")
+			}
+		}
+	}
+	for ek, fields := range ost.Entities {
+		if ek.Type != oplog.EntityNode {
+			continue
+		}
+		rawSK, has := fields[oplog.NodeSignKey]
+		if !has {
+			continue
+		}
+		var pk []byte
+		if cbor.Unmarshal(rawSK, &pk) == nil && bytes.Equal(pk, edPub) && ost.Revoked[ek] {
+			return errors.New("authority: peer authority is revoked")
+		}
+	}
+	return nil
 }
 
 func (t *httpPeerTransport) verifyPeerNodeEntity(edPub ed25519.PublicKey) error {
@@ -320,11 +361,19 @@ func (t *httpPeerTransport) verifyPeerNodeEntity(edPub ed25519.PublicKey) error 
 	if err != nil || ost == nil {
 		return errors.New("authority: no state to verify peer cert")
 	}
+	if nid, err := creds.NodeID(edPub); err == nil {
+		if ost.Revoked[oplog.EntityKey{Type: oplog.EntityNode, ID: string(nid)}] {
+			return errors.New("authority: peer authority is revoked")
+		}
+	}
+	if len(wantNodeID) > 0 && ost.Revoked[oplog.EntityKey{Type: oplog.EntityNode, ID: string(wantNodeID)}] {
+		return errors.New("authority: peer authority is revoked")
+	}
+	// Scan every EntityNode matching edPub before accepting so a revoked
+	// duplicate entry is never bypassed due to map iteration order.
+	authorized := false
 	for ek, fields := range ost.Entities {
 		if ek.Type != oplog.EntityNode {
-			continue
-		}
-		if len(wantNodeID) > 0 && !bytes.Equal([]byte(ek.ID), wantNodeID) {
 			continue
 		}
 		rawSK, has := fields[oplog.NodeSignKey]
@@ -332,21 +381,29 @@ func (t *httpPeerTransport) verifyPeerNodeEntity(edPub ed25519.PublicKey) error 
 			continue
 		}
 		var pk []byte
-		if cbor.Unmarshal(rawSK, &pk) == nil && bytes.Equal(pk, edPub) {
-			if ost.Revoked[ek] {
-				return errors.New("authority: peer authority is revoked")
-			}
-			if rawR, hasR := fields[oplog.NodeRoles]; hasR {
-				var roles []string
-				if cbor.Unmarshal(rawR, &roles) == nil {
-					for _, rn := range roles {
-						if rn == config.RoleAuthority {
-							return nil
-						}
+		if cbor.Unmarshal(rawSK, &pk) != nil || !bytes.Equal(pk, edPub) {
+			continue
+		}
+		if ost.Revoked[ek] {
+			return errors.New("authority: peer authority is revoked")
+		}
+		if len(wantNodeID) > 0 && !bytes.Equal([]byte(ek.ID), wantNodeID) {
+			continue
+		}
+		if rawR, hasR := fields[oplog.NodeRoles]; hasR {
+			var roles []string
+			if cbor.Unmarshal(rawR, &roles) == nil {
+				for _, rn := range roles {
+					if rn == config.RoleAuthority {
+						authorized = true
+						break
 					}
 				}
 			}
 		}
+	}
+	if authorized {
+		return nil
 	}
 	return errors.New("authority: peer cert is not an authorized authority")
 }
