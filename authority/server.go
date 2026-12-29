@@ -67,12 +67,17 @@ type ServerConfig struct {
 	Store               sync.Store
 	Clock               env.Clock
 	Rand                env.Rand
-	RateLimiter         *sync.RateLimiter
-	PreAuthRateLimits   *sync.RateLimits
-	NegCache            *sync.NegativeCache
-	Compiler            Compiler
-	Secrets             SecretsSnapshot
-	Logger              *slog.Logger
+	// RateLimiter enforces authenticated endpoint limits and per-token
+	// subscription limits; nil uses sync.DefaultRateLimits().
+	RateLimiter *sync.RateLimiter
+	// PreAuthRateLimits configures the isolated pre-auth and failed-auth
+	// limiter; nil uses sync.DefaultRateLimits(). It does not inherit custom
+	// rules from RateLimiter.
+	PreAuthRateLimits *sync.RateLimits
+	NegCache          *sync.NegativeCache
+	Compiler          Compiler
+	Secrets           SecretsSnapshot
+	Logger            *slog.Logger
 	// LeaseInterval is the period of the AWG lease allocator (issue #17);
 	// 0 means DefaultLeaseInterval, a negative value disables the loop
 	// (AllocateLeasesOnce still works).

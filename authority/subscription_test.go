@@ -90,6 +90,7 @@ func newSubTestServer(t *testing.T, updateIntervalHours int) (*testNet, *fixedCl
 		LeaseInterval:                   -1,
 		SubscriptionUpdateIntervalHours: updateIntervalHours,
 		RateLimiter:                     sync.NewRateLimiter(clk, limits),
+		PreAuthRateLimits:               &limits,
 	})
 	if err != nil {
 		t.Fatal(err)
