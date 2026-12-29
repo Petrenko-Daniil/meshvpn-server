@@ -67,9 +67,9 @@ type ServerConfig struct {
 	Store               sync.Store
 	Clock               env.Clock
 	Rand                env.Rand
-	RateLimiter       *sync.RateLimiter
-	PreAuthRateLimits *sync.RateLimits
-	NegCache          *sync.NegativeCache
+	RateLimiter         *sync.RateLimiter
+	PreAuthRateLimits   *sync.RateLimits
+	NegCache            *sync.NegativeCache
 	Compiler            Compiler
 	Secrets             SecretsSnapshot
 	Logger              *slog.Logger
@@ -139,9 +139,9 @@ type Server struct {
 	compileQueueWait  time.Duration
 	inFlightSem       chan struct{}
 	log               *slog.Logger
-	apiPaths []string
-	subPaths []string
-	site     http.Handler
+	apiPaths          []string
+	subPaths          []string
+	site              http.Handler
 
 	mu               gosync.Mutex
 	secrets          SecretsSnapshot

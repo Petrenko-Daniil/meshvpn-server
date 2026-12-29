@@ -158,10 +158,10 @@ func openSeqStore(
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var (
-			audKey        string
-			fSeq          int64
-			fIssuedAt     int64
-			lSeq          int64
+			audKey    string
+			fSeq      int64
+			fIssuedAt int64
+			lSeq      int64
 		)
 		if err := rows.Scan(&audKey, &fSeq, &fIssuedAt, &lSeq); err != nil {
 			log.Warn("authority: scan audience_seq row failed", "err", err)
@@ -408,26 +408,6 @@ func isAudiencePermanentlyGone(ost *oplog.State, audKey string) bool {
 // loadFirstSeqCount is a helper for tests to inspect rows stored in SQLite.
 func (s *seqStore) loadFirstSeqMap() (map[string]uint64, error) {
 	rows, err := s.db.Query(`SELECT aud_key, first_seq FROM audience_seq WHERE first_seq > 0`)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	out := make(map[string]uint64)
-	for rows.Next() {
-		var k string
-		var v int64
-		if err := rows.Scan(&k, &v); err != nil {
-			return nil, err
-		}
-		if v > 0 {
-			out[k] = uint64(v)
-		}
-	}
-	return out, rows.Err()
-}
-
-func (s *seqStore) loadLastSeqMap() (map[string]uint64, error) {
-	rows, err := s.db.Query(`SELECT aud_key, last_seq FROM audience_seq WHERE last_seq > 0`)
 	if err != nil {
 		return nil, err
 	}

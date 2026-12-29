@@ -66,7 +66,7 @@ func TestSeatProjectionCachedAcrossSecondsUntilNotAfterBoundary(t *testing.T) {
 		oplog.SeatResource:    resID,
 		oplog.SeatIdx:         uint64(0),
 		oplog.SeatEpoch:       uint64(0),
-		oplog.SeatHolderKind:  uint64(oplog.HolderNode),
+		oplog.SeatHolderKind:  oplog.HolderNode,
 		oplog.SeatHolderID:    fx.tn.nodeID[:],
 		oplog.SeatState:       uint64(oplog.SeatActive),
 		oplog.SeatBeneficiary: fx.tn.userID,

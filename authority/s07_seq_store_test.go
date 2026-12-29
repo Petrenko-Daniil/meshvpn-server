@@ -60,7 +60,7 @@ func TestAudienceSeqPrunedOnRevocation(t *testing.T) {
 			Seq:          seqNum,
 			PrevByAuthor: prev,
 			TrustHead:    tn.head[:],
-			Time:         hlc.New(nowMs+int64(seqNum), 0).Uint64(),
+			Time:         hlc.New(nowMs+int64(seqNum), 0).Uint64(), //nolint:gosec // small test seq
 			Body: oplog.OpBody{
 				Entity: oplog.EntityRef{Type: oplog.EntityDevice, ID: id},
 				Action: oplog.ActionPut,
@@ -135,7 +135,7 @@ func TestAudienceSeqPrunedOnRevocation(t *testing.T) {
 			Seq:          seqNum,
 			PrevByAuthor: prev,
 			TrustHead:    tn.head[:],
-			Time:         hlc.New(nowMs+int64(seqNum)+100, 0).Uint64(),
+			Time:         hlc.New(nowMs+int64(seqNum)+100, 0).Uint64(), //nolint:gosec // small test seq
 			Body: oplog.OpBody{
 				Entity: oplog.EntityRef{Type: oplog.EntityDevice, ID: devID},
 				Action: oplog.ActionRevoke,

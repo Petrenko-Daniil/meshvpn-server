@@ -117,7 +117,7 @@ func MkdirAll(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	return os.Chmod(dir, 0o700)
+	return os.Chmod(dir, 0o700) //nolint:gosec // G302: private directory requires owner execute bit 0700
 }
 
 // SyncDir fsyncs dir so preceding renames and creates are durable on POSIX
