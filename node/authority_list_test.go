@@ -485,3 +485,185 @@ func TestAuthorityListAcceptanceFallbackAndRevocationFilter(t *testing.T) {
 		t.Fatal("expected full-mode signer revocation to drop version floor and accept older-timestamp recovery list")
 	}
 }
+
+func TestAuthorityListClearedWhenAuthorRevokedFullWithoutReplacement(t *testing.T) {
+	t.Parallel()
+	seed := func(b byte) crypto.PrivateKey {
+		k, err := crypto.NewKeyFromSeed(bytes.Repeat([]byte{b}, crypto.SeedSize))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	mkDef := func(k crypto.PrivateKey, role uint8, weight uint16, label string, scopes ...string) *chain.KeyDef {
+		pub := k.Public()
+		return &chain.KeyDef{Type: chain.KeyTypeEd25519, Public: pub[:], Role: role, Weight: weight, Label: label, Scopes: scopes}
+	}
+
+	root := seed(0x41)
+	admin1 := seed(0x42)
+	admin2 := seed(0x43)
+	auth1Sign := seed(0x44)
+	auth2Sign := seed(0x45)
+	iss1 := seed(0x46)
+	iss2 := seed(0x47)
+	a1Pub := auth1Sign.Public()
+	a2Pub := auth2Sign.Public()
+	a1IDBytes, _ := creds.NodeID(a1Pub[:])
+	a2IDBytes, _ := creds.NodeID(a2Pub[:])
+
+	gen := &chain.AUM{
+		Version: 1, Kind: chain.KindGenesis,
+		Key:     mkDef(root, chain.RoleRoot, 100, "", chain.ScopeChain),
+		Params:  &chain.Params{NetworkName: "revoke-full-test", ChainThreshold: 100},
+		Created: 1000,
+	}
+	_ = gen.Sign(root)
+	genRaw, _ := gen.Encode()
+	netID, _ := gen.Hash()
+
+	addAdm1 := &chain.AUM{
+		Version: 1, Kind: chain.KindAddKey, Prev: netID[:],
+		Key:     mkDef(admin1, chain.RoleAdmin, 10, "", "network:write"),
+		Created: 1001,
+	}
+	_ = addAdm1.Sign(root)
+	addAdm1Raw, _ := addAdm1.Encode()
+	h1, _ := addAdm1.Hash()
+
+	addAdm2 := &chain.AUM{
+		Version: 1, Kind: chain.KindAddKey, Prev: h1[:],
+		Key:     mkDef(admin2, chain.RoleAdmin, 10, "", "network:write"),
+		Created: 1002,
+	}
+	_ = addAdm2.Sign(root)
+	addAdm2Raw, _ := addAdm2.Encode()
+	h2, _ := addAdm2.Hash()
+
+	addIss1 := &chain.AUM{
+		Version: 1, Kind: chain.KindAddKey, Prev: h2[:],
+		Key:     mkDef(iss1, chain.RoleService, 0, "authority "+hex.EncodeToString(a1IDBytes), "bundle:issue"),
+		Created: 1003,
+	}
+	_ = addIss1.Sign(root)
+	addIss1Raw, _ := addIss1.Encode()
+	h3, _ := addIss1.Hash()
+
+	addIss2 := &chain.AUM{
+		Version: 1, Kind: chain.KindAddKey, Prev: h3[:],
+		Key:     mkDef(iss2, chain.RoleService, 0, "authority "+hex.EncodeToString(a2IDBytes), "bundle:issue"),
+		Created: 1004,
+	}
+	_ = addIss2.Sign(root)
+	addIss2Raw, _ := addIss2.Encode()
+	head, _ := addIss2.Hash()
+
+	adm1Pub := admin1.Public()
+	adm1KID := chain.KeyIDOf(chain.KeyTypeEd25519, adm1Pub[:])
+	revAdm1 := &chain.AUM{
+		Version: 1, Kind: chain.KindRemoveKey, Prev: head[:],
+		KeyID:   adm1KID[:],
+		Revoke:  &chain.RevokeSpec{Mode: chain.RevokeFull},
+		Created: 1005,
+	}
+	_ = revAdm1.Sign(root)
+	revAdm1Raw, _ := revAdm1.Encode()
+
+	baseChain := [][]byte{genRaw, addAdm1Raw, addAdm2Raw, addIss1Raw, addIss2Raw}
+	revChain := append(append([][]byte(nil), baseChain...), revAdm1Raw)
+
+	nowMs := int64(1_700_000_000_000)
+	staticURL := "https://192.0.2.1:8443/static-cfg"
+	fbURL := "https://192.0.2.10:8443/good-admin2-fb"
+	badURL := "https://198.51.100.99:8443/revoked-admin1"
+
+	listGood := makeListOpForTest(t, netID, head, admin2, 1, nil, nowMs, []oplog.AuthorityEntry{
+		{NodeID: a1IDBytes, SignKey: a1Pub[:], URLs: []oplog.AuthorityURL{{URL: fbURL}}},
+	})
+	listRevoked := makeListOpForTest(t, netID, head, admin1, 1, nil, nowMs+1000, []oplog.AuthorityEntry{
+		{NodeID: a2IDBytes, SignKey: a2Pub[:], URLs: []oplog.AuthorityURL{{URL: badURL}}},
+	})
+
+	mkVer := func(chainRaws [][]byte, listRaw []byte) *bundle.Verified {
+		return &bundle.Verified{
+			Bundle: &bundle.NetworkBundle{
+				Chain:         chainRaws,
+				AuthorityList: listRaw,
+			},
+		}
+	}
+
+	cfgPeer := config.AuthorityPeer{URL: staticURL, SignKey: hex.EncodeToString(a1Pub[:])}
+	fbCand := &authorityCandidate{peer: config.AuthorityPeer{URL: fbURL, NodeID: hex.EncodeToString(a1IDBytes), SignKey: hex.EncodeToString(a1Pub[:])}}
+
+	// Subcase A: no non-revoked fallback -> active list is cleared and node falls
+	// back to static cfg.Authorities, persisted across restarts.
+	stateDirA := t.TempDir()
+	dA := &Daemon{
+		cfg: Config{
+			NetworkID:   netID,
+			StateDir:    stateDirA,
+			Authorities: []config.AuthorityPeer{cfgPeer},
+			Rand:        &seqRand{n: 13},
+		},
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	dA.applyBundleAuthorityList(mkVer(baseChain, listRevoked), nil, nowMs+1100)
+	if !bytes.Equal(dA.authList.activeOp, listRevoked) {
+		t.Fatal("setup: expected listRevoked active")
+	}
+	// Bundle carries RevokeFull for admin1 and NO replacement list.
+	dA.applyBundleAuthorityList(mkVer(revChain, nil), nil, nowMs+1200)
+	if dA.authList.activeOp != nil || dA.authList.activeList != nil {
+		t.Fatal("expected activeOp/activeList to be cleared when author is RevokeFull")
+	}
+	for _, c := range dA.orderedAuthorities(nowMs + 1300) {
+		if c.peer.URL == badURL {
+			t.Fatalf("revoked author's URL %s still returned by orderedAuthorities", badURL)
+		}
+	}
+	dARestored := &Daemon{
+		cfg: Config{
+			NetworkID:   netID,
+			StateDir:    stateDirA,
+			Authorities: []config.AuthorityPeer{cfgPeer},
+			Rand:        &seqRand{n: 14},
+		},
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	dARestored.restoreAuthorityList()
+	if dARestored.authList.activeOp != nil {
+		t.Fatal("revoked activeOp reappeared after restoreAuthorityList")
+	}
+
+	// Subcase B: confirmed fallback from non-revoked admin2 is promoted when
+	// active list's author (admin1) is RevokeFull.
+	dB := &Daemon{
+		cfg: Config{
+			NetworkID:   netID,
+			StateDir:    t.TempDir(),
+			Authorities: []config.AuthorityPeer{cfgPeer},
+			Rand:        &seqRand{n: 15},
+		},
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	dB.applyBundleAuthorityList(mkVer(baseChain, listGood), fbCand, nowMs+100)
+	dB.applyBundleAuthorityList(mkVer(baseChain, listRevoked), nil, nowMs+1100)
+	if !bytes.Equal(dB.authList.activeOp, listRevoked) || !bytes.Equal(dB.authList.fallbackOp, listGood) {
+		t.Fatal("setup: expected listRevoked active and listGood fallback")
+	}
+	dB.applyBundleAuthorityList(mkVer(revChain, nil), nil, nowMs+1200)
+	if !bytes.Equal(dB.authList.activeOp, listGood) || dB.authList.fallbackOp != nil {
+		t.Fatal("expected non-revoked confirmed fallback listGood to be promoted when active author is RevokeFull")
+	}
+	var urlsB []string
+	for _, c := range dB.orderedAuthorities(nowMs + 1300) {
+		urlsB = append(urlsB, c.peer.URL)
+	}
+	if slices.Contains(urlsB, badURL) {
+		t.Fatalf("revoked author's URL %s still returned in Subcase B: %v", badURL, urlsB)
+	}
+	if !slices.Contains(urlsB, fbURL) {
+		t.Fatalf("promoted fallback URL %s missing in Subcase B: %v", fbURL, urlsB)
+	}
+}
