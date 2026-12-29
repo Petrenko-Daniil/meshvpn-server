@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"meshvpn.local/core/node"
+	"meshvpn.local/server/extsub/fetch"
 )
 
 // Node-local destinations (issue #20).
@@ -61,28 +62,16 @@ import (
 // listen address or AWG pool outside the blocked ranges. udpGuard gets the
 // same ranges; a change to them changes the rules and rebuilds the box.
 
-// alwaysBlocked are destinations no client reaches.
-var alwaysBlocked = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),      // "this network": 0.0.0.0 dials the host
-	netip.MustParsePrefix("127.0.0.0/8"),    // loopback
-	netip.MustParsePrefix("169.254.0.0/16"), // link-local, cloud metadata
-	netip.MustParsePrefix("224.0.0.0/4"),    // multicast
-	netip.MustParsePrefix("240.0.0.0/4"),    // reserved, limited broadcast
-	netip.MustParsePrefix("::/128"),         // unspecified
-	netip.MustParsePrefix("::1/128"),        // loopback
-	netip.MustParsePrefix("::ffff:0:0/96"),  // IPv4-mapped: no way around the IPv4 ranges
-	netip.MustParsePrefix("fe80::/10"),      // link-local
-	netip.MustParsePrefix("ff00::/8"),       // multicast
-}
+// alwaysBlocked are destinations no client (or provider outbound) reaches,
+// sourced from the canonical list in server/extsub/fetch plus IPv4-mapped IPv6
+// because sing-box ip_cidr rules do not unmap ::ffff:0:0/96 before matching.
+var alwaysBlocked = append(
+	fetch.SpecialPurposePrefixes(),
+	netip.MustParsePrefix("::ffff:0:0/96"),
+)
 
 // privateBlocked are rejected unless Options.AllowPrivateEgress.
-var privateBlocked = []netip.Prefix{
-	netip.MustParsePrefix("10.0.0.0/8"),
-	netip.MustParsePrefix("100.64.0.0/10"), // RFC 6598 shared address space
-	netip.MustParsePrefix("172.16.0.0/12"),
-	netip.MustParsePrefix("192.168.0.0/16"),
-	netip.MustParsePrefix("fc00::/7"), // ULA
-}
+var privateBlocked = fetch.PrivatePrefixes()
 
 // blockedDestinations returns the sorted, deduplicated destination ranges
 // clients of desired never reach. ovNets are the overlay networks.
@@ -148,11 +137,14 @@ func blockedExtDestinations(desired node.DesiredNode, opts Options, ovNets []str
 }
 
 // egressGuardRules returns the resolve and reject guard rules (see above)
-// for the blocked ranges.
+// for the blocked ranges. The trailing inverted catch-all rejects zoned IPv6
+// literals and empty DNS answers (which would otherwise fall through to an
+// unguarded second lookup inside sing-box's direct dialer).
 func egressGuardRules(blocked []string) []map[string]any {
 	return []map[string]any{
 		{"action": "resolve"},
 		{"ip_cidr": blocked, "action": "reject"},
+		{"ip_cidr": []string{"0.0.0.0/0", "::/0"}, "invert": true, "action": "reject"},
 	}
 }
 

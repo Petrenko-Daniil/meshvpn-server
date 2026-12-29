@@ -17,6 +17,7 @@ import (
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/oplog"
 	"meshvpn.local/server/config"
+	"meshvpn.local/server/internal/privfile"
 )
 
 const (
@@ -234,7 +235,7 @@ func (d *Daemon) saveAuthorityListSnapshot(snap persistedAuthorityList) {
 	}
 	d.stateMu.Lock()
 	defer d.stateMu.Unlock()
-	if err := os.MkdirAll(d.cfg.StateDir, 0o700); err != nil {
+	if err := privfile.MkdirAll(d.cfg.StateDir); err != nil {
 		d.log.Warn("node: mkdir state dir for authority list failed", "err", err)
 		return
 	}
@@ -265,8 +266,27 @@ func (d *Daemon) applyBundleAuthorityList(ver *bundle.Verified, cand *authorityC
 	d.mu.Lock()
 	if ch != nil {
 		d.authList.lastChain = ch
+		if storedAuthorRevokedFull(ch, d.authList.fallbackOp) {
+			d.log.Warn("node: fallback authority list author is revoked in full mode; clearing fallback")
+			d.authList.fallbackOp = nil
+			d.authList.fallbackList = nil
+			changed = true
+		}
 		if storedAuthorRevokedFull(ch, d.authList.activeOp) {
-			d.log.Warn("node: stored authority list author is revoked in full mode; dropping version floor until replaced")
+			if d.authList.fallbackList != nil {
+				d.log.Warn("node: stored authority list author is revoked in full mode; reverting to non-revoked fallback list")
+				d.authList.activeOp = d.authList.fallbackOp
+				d.authList.activeList = d.authList.fallbackList
+				d.authList.activeConfirmed = true
+				d.authList.fallbackOp = nil
+				d.authList.fallbackList = nil
+			} else {
+				d.log.Warn("node: stored authority list author is revoked in full mode; clearing stored list")
+				d.authList.activeOp = nil
+				d.authList.activeList = nil
+				d.authList.activeConfirmed = false
+			}
+			changed = true
 		}
 	}
 	if len(raw) > 0 && ch != nil {

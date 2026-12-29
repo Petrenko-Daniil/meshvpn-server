@@ -774,6 +774,8 @@ type wallTimeClock struct{}
 
 func (wallTimeClock) Now() time.Time { return time.Now() }
 
+var extsubNotifyDebounce = 200 * time.Millisecond
+
 func runExtsubFetchLoop(
 	ctx context.Context,
 	fetcher *authfetch.Fetcher,
@@ -792,14 +794,22 @@ func runExtsubFetchLoop(
 	lastHealth := make(map[string]uint8)
 
 	tick := func() {
-		ost, err := store.OplogState(hlc.New(clk.Now(), 0))
+		ost, err := store.OplogStateSnapshot(hlc.New(clk.Now(), 0))
 		if err != nil || ost == nil {
 			return
 		}
 		fetcher.SetOverlay(authfetch.OverlayPrefixesFromState(ost))
 		resources := authfetch.ResourcesFromState(ost)
-		if len(resources) == 0 {
-			return
+		activeIDs := make(map[string]struct{}, len(resources))
+		for _, res := range resources {
+			if res.Status == 0 || res.Status == authfetch.StatusActive {
+				activeIDs[string(res.ID)] = struct{}{}
+			}
+		}
+		for k := range lastHealth {
+			if _, ok := activeIDs[k]; !ok {
+				delete(lastHealth, k)
+			}
 		}
 		results := fetcher.Tick(ctx, resources, live)
 		invalidate := false
@@ -814,7 +824,7 @@ func runExtsubFetchLoop(
 			}
 			lastHealth[key] = r.Health
 		}
-		if invalidate {
+		if invalidate && authSrv != nil {
 			authSrv.InvalidateBundles()
 		}
 	}
@@ -825,13 +835,45 @@ func runExtsubFetchLoop(
 	}
 	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
+
+	var (
+		debounceTimer *time.Timer
+		debounceCh    <-chan time.Time
+	)
+	stopDebounce := func() {
+		if debounceTimer != nil {
+			if !debounceTimer.Stop() {
+				select {
+				case <-debounceTimer.C:
+				default:
+				}
+			}
+			debounceTimer = nil
+			debounceCh = nil
+		}
+	}
+	defer stopDebounce()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-notify:
+			if debounceTimer == nil {
+				d := extsubNotifyDebounce
+				if d <= 0 {
+					tick()
+					continue
+				}
+				debounceTimer = time.NewTimer(d)
+				debounceCh = debounceTimer.C
+			}
+		case <-debounceCh:
+			debounceTimer = nil
+			debounceCh = nil
 			tick()
 		case <-ticker.C:
+			stopDebounce()
 			tick()
 		}
 	}

@@ -565,3 +565,61 @@ func TestFetcherSanitizesJoinedErrorsInLogsAndResult(t *testing.T) {
 		t.Fatalf("Fetcher logger leaked secret token: %q", logBuf.String())
 	}
 }
+
+func TestTickBoundedWorkersAndPruning(t *testing.T) {
+	e := &env{clk: &clock{t: t0}}
+	e.store = &store{clk: e.clk, m: map[string]rec{}}
+	self := bytes.Repeat([]byte{1}, 32)
+	f := e.fetcher(t, self, e.store)
+	started := make(chan struct{}, 8)
+	release := make(chan struct{})
+	f.cfg.HTTP = func(ctx context.Context, _ string, _ fetch.Options) (fetch.RawResponse, error) {
+		started <- struct{}{}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return fetch.RawResponse{}, errors.New("offline")
+	}
+	var resources []Resource
+	for i := range 8 {
+		id := bytes.Repeat([]byte{byte(i + 1)}, 16)
+		sealed, err := extsub.SealItem(rand.NewChaCha8([32]byte{9}), extsub.ItemContext{Secret: secret, NetworkID: netID, ResourceID: id, Gen: 1, Kind: extsub.KindSource}, &extsub.ExternalSourcePayload{Version: 1, URL: "https://source.example/sub"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resources = append(resources, Resource{ID: id, SourceKind: SourceHTTPURL, SourceSealed: sealed, SecretGen: 1})
+	}
+	done := make(chan []Result, 1)
+	go func() { done <- f.Tick(t.Context(), resources, [][]byte{self}) }()
+	for range 4 {
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			close(release)
+			t.Fatal("workers did not run concurrently")
+		}
+	}
+	if len(started) > 0 {
+		t.Error("too many workers")
+	}
+	close(release)
+	out := <-done
+	if len(out) != len(resources) {
+		t.Fatalf("got %d results", len(out))
+	}
+	for i, r := range out {
+		if r.Snapshot == nil || !bytes.Equal(r.Snapshot.ResourceID, resources[i].ID) {
+			t.Fatalf("order %d", i)
+		}
+	}
+	resources[0].Status = StatusPaused
+	f.Tick(t.Context(), resources[:2], [][]byte{self})
+	if len(f.st) != 1 || f.NextDue(resources[1].ID).IsZero() {
+		t.Fatal("stale schedule")
+	}
+	f.Tick(t.Context(), nil, nil)
+	if len(f.st) != 0 {
+		t.Fatal("stale schedules after final removal")
+	}
+}

@@ -8,6 +8,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"meshvpn.local/server/internal/privfile"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,6 +38,9 @@ var _ env.Storage = (*SQLite)(nil)
 // Open opens or creates the database at path. The file is kept at mode 0600
 // and its parent directory is created with mode 0700 if missing.
 func Open(path string) (*SQLite, error) {
+	if strings.Contains(path, "?") || strings.HasPrefix(path, "file:") {
+		return nil, errors.New("storage: ambiguous sqlite database path")
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
@@ -232,7 +237,17 @@ func (s *SQLite) Keys(prefix string) []string {
 // operation is applied or none is. Once a sticky read/write error has been
 // recorded, Apply refuses to write so state is never overwritten after an I/O
 // failure.
-func (s *SQLite) Apply(b *env.Batch) error {
+func (s *SQLite) Apply(b *env.Batch) (err error) {
+	defer func() {
+		// Constraint failures roll back the batch but leave the connection
+		// usable. Do not retry after an I/O failure or a lost connection.
+		var coded interface{ Code() int }
+		const sqliteConstraint = 19
+		if errors.As(err, &coded) && coded.Code()&0xff == sqliteConstraint {
+			return
+		}
+		s.recordErr(err)
+	}()
 	if b == nil || b.Len() == 0 {
 		return nil
 	}
@@ -270,7 +285,7 @@ func (s *SQLite) Apply(b *env.Batch) error {
 	return nil
 }
 
-// Err reports the first Get, Keys, Put, or Delete failure since the store was
+// Err reports the first read, write or batch I/O failure since the store was
 // opened. The error is sticky.
 func (s *SQLite) Err() error {
 	s.mu.Lock()
@@ -278,7 +293,7 @@ func (s *SQLite) Err() error {
 	return s.writeErr
 }
 
-// Sync reports the first Get, Keys, Put, or Delete failure since the store was
+// Sync reports the first read, write or batch I/O failure since the store was
 // opened. Committed writes are already durable (synchronous=FULL), so Sync
 // itself does not flush anything. The error is sticky: once a read or write
 // failed, the caller must not keep treating the store as healthy.
@@ -327,11 +342,44 @@ func prefixUpperBound(prefix string) (string, bool) {
 // exist yet. It uses VACUUM INTO, which reads through the single connection
 // and so sees a transaction-consistent state even while the daemon runs.
 func (s *SQLite) Snapshot(path string) error {
-	if _, err := os.Stat(path); err == nil {
-		return fmt.Errorf("storage: snapshot target %s already exists", path)
+	if err := s.Err(); err != nil {
+		return err
+	}
+	f, err := privfile.CreateExclusive(path)
+	if err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return err
 	}
 	if _, err := s.db.Exec(`VACUUM INTO ?`, path); err != nil {
+		_ = os.Remove(path)
 		return fmt.Errorf("storage: snapshot to %s: %w", path, err)
 	}
 	return nil
+}
+
+// SnapshotFile opens an existing SQLite database read-only, including
+// committed WAL frames. Never create a missing source or change its mode.
+func SnapshotFile(src, dst string) error {
+	abs, err := filepath.Abs(src)
+	if err != nil {
+		return err
+	}
+	p := filepath.ToSlash(abs)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	u := url.URL{Scheme: "file", Path: p, RawQuery: "mode=ro&_pragma=busy_timeout(5000)"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+	if err := checkIntegrity(db, src); err != nil {
+		return err
+	}
+	return (&SQLite{db: db}).Snapshot(dst)
 }

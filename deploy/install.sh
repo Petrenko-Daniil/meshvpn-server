@@ -24,6 +24,8 @@ ROLES_CSV="authority,node"
 NETWORK_ID=""
 NETWORK_ID_FILE_REL=""
 SECRETS_FILE_REL=""
+SECRETS_STDIN=0
+SECRETS_STDIN_CONTENT=""
 AUTHORITY_LISTEN=""
 PUBLIC_SUB_LISTEN=""
 TLS_CERT_PATH=""
@@ -68,6 +70,7 @@ Options:
   --network-id HEX             64 lowercase hex network_id (optional; uses --network-id-file for one-pass install if omitted)
   --network-id-file PATH       Path inside MESHD_ROOT for network_id file (default: <config-dir>/network_id when --network-id is omitted)
   --secrets-file PATH          Path inside MESHD_ROOT for 0600 authority secrets JSON (default: <config-dir>/authority-secrets.json in pending mode)
+  --secrets-stdin              Read authority secrets JSON from stdin and write it as a 0600 secrets file (never pass secrets in CLI args)
   --authority-listen HOST:PORT Authority HTTPS listen address (default: 127.0.0.1:<random high port> on entry node, else 0.0.0.0:<random high port>; persisted across reinstalls)
   --public-sub-listen ADDR     Optional public subscription listener (forbidden on entry nodes; non-loopback requires --tls-cert-path and --tls-key-path)
   --tls-cert-path PATH         TLS certificate path for public subscription listener (must be paired with --tls-key-path)
@@ -82,9 +85,6 @@ Options:
   --probe-sink-listen ADDR     Optional loopback/overlay probe-sink listen address
   --port PORT/PROTO            Public port to open in firewall, e.g. 443/tcp or 8443/udp (repeatable)
   --firewall MODE              Firewall backend: auto, nft, ufw, none (default: auto)
-  --cred-secret-hex HEX        Optional 64-hex cred_secret for authority.secrets
-  --pseudo-secret-hex HEX      Optional 64-hex pseudo_secret for authority.secrets
-  --sub-secret-hex HEX         Optional 64-hex sub_secret for authority.secrets
   --log-level LEVEL            Log level: debug, info, warn, error (default: info)
   --no-start                   Install and configure without starting meshd.service
   --dry-run                    Print every action without executing
@@ -127,8 +127,9 @@ json_escape() {
 }
 
 json_get_str() {
-  local json="$1" key="$2"
-  printf '%s\n' "$json" | sed -n -E "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\"([^\"]*)\".*/\1/p" | head -n1
+  # Use the same structural parser as config merging. The public fields
+  # are hex or base paths, so escaped quotes cannot be part of a field.
+  config_json "public:$2" <<<"$1"
 }
 
 validate_tls_path() {
@@ -246,30 +247,30 @@ parse_peer_spec() {
   local IFS='|'
   read -r -a parts <<<"$raw"
   url="${parts[0]}"
-  [[ "$url" == https://* ]] || die "invalid authority URL '$url': must start with https://"
+  [[ "$url" == https://* ]] || die "invalid authority URL: must start with https://"
   local i kv k v
   for (( i = 1; i < ${#parts[@]}; i++ )); do
     kv="${parts[$i]}"
-    [[ "$kv" == *=* ]] || die "invalid authority attribute '$kv' in '$raw'"
+    [[ "$kv" == *=* ]] || die "invalid authority attribute"
     k="${kv%%=*}"
     v="${kv#*=}"
     k="${k,,}"
     v="${v,,}"
     case "$k" in
       signkey|sign-key|sign_key)
-        is_hex64 "$v" || die "invalid sign_key in '$raw' (expected 64 lowercase hex)"
+        is_hex64 "$v" || die "invalid sign_key (expected 64 lowercase hex)"
         sign_key="$v"
         ;;
       nodeid|node-id|node_id)
-        is_hex64 "$v" || die "invalid node_id in '$raw' (expected 64 lowercase hex)"
+        is_hex64 "$v" || die "invalid node_id (expected 64 lowercase hex)"
         node_id="$v"
         ;;
       *)
-        die "unknown authority attribute '$k' in '$raw'"
+        die "unknown authority attribute"
         ;;
     esac
   done
-  printf '%s\t%s\t%s\n' "$url" "$sign_key" "$node_id"
+  printf '%s|%s|%s\n' "$url" "$sign_key" "$node_id"
 }
 
 parse_args() {
@@ -411,20 +412,12 @@ parse_args() {
         FIREWALL_MODE="$2"
         shift 2
         ;;
-      --cred-secret-hex)
-        [[ $# -ge 2 ]] || die "--cred-secret-hex requires a value"
-        OPT_CRED_HEX="$2"
-        shift 2
+      --secrets-stdin)
+        SECRETS_STDIN=1
+        shift
         ;;
-      --pseudo-secret-hex)
-        [[ $# -ge 2 ]] || die "--pseudo-secret-hex requires a value"
-        OPT_PSEUDO_HEX="$2"
-        shift 2
-        ;;
-      --sub-secret-hex)
-        [[ $# -ge 2 ]] || die "--sub-secret-hex requires a value"
-        OPT_SUB_HEX="$2"
-        shift 2
+      --cred-secret-hex|--pseudo-secret-hex|--sub-secret-hex|--*-secret-hex=*)
+        die "${1%%=*} is not accepted on the command line (secrets in argv are visible in process lists and shell history); use --secrets-file PATH or --secrets-stdin"
         ;;
       --log-level)
         [[ $# -ge 2 ]] || die "--log-level requires a value"
@@ -478,6 +471,28 @@ check_trusted_path() {
     [[ "$(stat -c '%u' "$path")" == "$owner" ]] && (( (8#$mode & 022) == 0 )) ||
       die "unsafe ownership or permissions at $path; restore reviewed, root-owned files before upgrading"
   done
+}
+
+# Validate a managed file path (e.g. --secrets-file): require a clean absolute
+# file path (no '.', '..', trailing slash, or control characters), verify its
+# parent directory chain with check_trusted_path, and refuse symlink/directory targets.
+validate_managed_file_path() {
+  local rel="$1" flag="$2" part
+  local -a parts
+  [[ "$rel" == /* && "$rel" != *//* && "$rel" != */ && "$rel" != *[[:cntrl:]]* ]] ||
+    die "${flag} must be a clean absolute file path"
+  IFS=/ read -ra parts <<<"$rel"
+  for part in "${parts[@]}"; do
+    [[ "$part" != .. && "$part" != . ]] ||
+      die "${flag} contains unsafe path component"
+  done
+  check_trusted_path "$(dirname "$rel")"
+  local full="${MESHD_ROOT}${rel}"
+  [[ ! -L "$full" ]] || die "refusing symlink at $full"
+  [[ ! -e "$full" || -f "$full" ]] || die "${flag} path must be a regular file"
+  [[ "$rel" != "$CONFIG_DIR_REL/config.json" && "$rel" != "$CONFIG_DIR_REL/.install-manifest" &&
+     "$rel" != "$UNIT_PATH_REL" && "$rel" != "$BIN_DEST_REL" && "$rel" != "$NETWORK_ID_FILE_REL" ]] ||
+    die "${flag} conflicts with another installation file"
 }
 
 check_install_paths() {
@@ -559,11 +574,17 @@ manifest_set() {
 # Keep raw values (including nested objects and arrays) for all other settings.
 config_json() {
   local field="$1" cfg="$CONFIG_DIR/config.json"
-  [[ -f "$cfg" ]] || return 0
-  local -a inputs=("$cfg")
-  [[ "$field" != merge ]] || inputs+=(-)
-  awk -v field="$field" -v flags="$CONFIG_FLAGS" '
-    function bad() { print "invalid existing or generated config.json" > "/dev/stderr"; exit 2 }
+  local -a inputs=()
+  case "$field" in
+    public:*|validate-secrets) inputs=(-) ;;
+    *)
+      [[ -f "$cfg" ]] || return 0
+      inputs=("$cfg")
+      [[ "$field" != merge ]] || inputs+=(-)
+      ;;
+  esac
+  awk -v netid="$NETWORK_ID" -v field="$field" -v flags="$CONFIG_FLAGS" '
+    function bad() { print "invalid existing or generated config.json or input JSON" > "/dev/stderr"; exit 2 }
     function ws() { while (substr(src,pos,1) ~ /[[:space:]]/) pos++ }
     function take(c) {
       ws()
@@ -645,6 +666,35 @@ config_json() {
     FILENAME!="-" { existing=existing $0 "\n"; next }
     { generated=generated $0 "\n" }
     END {
+      if (field ~ /^public:/) {
+        parse(generated,"old")
+        v=get(substr(field,8))
+        gsub(/\\\//,"/",v)
+        if (v ~ /[^a-zA-Z0-9._~\/-]/) bad()
+        print v
+        exit
+      }
+      if (field=="validate-secrets") {
+        parse(generated,"old")
+        for (i=1;i<=count["old"];i++) {
+          k=names["old",i]
+          v=get(k)
+          if (k=="network_id" || k ~ /^(cred|pseudo|sub|extsub|prev_cred|prev_sub|prev_extsub)_secret_hex$/) {
+            if (v=="" && raw["old." k]=="\"\"") continue
+            if (length(v)!=64 || v ~ /[^0-9a-f]/ || substr(raw["old." k],1,1)!="\"") bad()
+            if (k=="network_id" && netid!="" && ("x" v)!=("x" netid)) bad()
+            if (k ~ /^(cred|pseudo|sub|extsub)_secret_hex$/) hasSecret=1
+          } else if (k=="version") {
+            if (raw["old." k] !~ /^[01]$/) bad()
+          } else if (k ~ /^(secret_gen|g_rotated_at_unix|g_grace_sec)$/) {
+            if (raw["old." k] !~ /^(0|[1-9][0-9]*)$/) bad()
+            lim=(k=="secret_gen" ? "9223372036854775807" : "18446744073709551615")
+            if (length(v)>length(lim) || (length(v)==length(lim) && ("x" v)>("x" lim))) bad()
+          } else bad()
+        }
+        if (!hasSecret) bad()
+        exit
+      }
       parse(existing,"old")
       if (field!="merge") {
         if (substr(get(field),1,1)=="[") {
@@ -671,9 +721,8 @@ config_json() {
       override("authority-peer","authority.peers")
       override("secrets-file","authority.secrets_file")
       override("secrets-file","authority.secrets")
-      override("cred-secret-hex","authority.secrets.cred_secret_hex")
-      override("pseudo-secret-hex","authority.secrets.pseudo_secret_hex")
-      override("sub-secret-hex","authority.secrets.sub_secret_hex")
+      override("secrets-stdin","authority.secrets_file")
+      override("secrets-stdin","authority.secrets")
       if (raw["new.authority.secrets"]) change[".authority.secrets_file"]=1
       override("entry","node.is_entry")
       override("no-entry","node.is_entry")
@@ -1049,39 +1098,66 @@ install_binary() {
   return 0
 }
 
+# write_atomic_file PATH MODE CONTENT [OWNER_POLICY]
+# OWNER_POLICY controls ownership/group permissions on real hosts (MESHD_ROOT == ""):
+#   root (or 0, default): root-owned with exact MODE (e.g. systemd unit).
+#   service-group (or 1): root:${SERVICE_USER} with exact MODE (e.g. config.json,
+#     which install.sh validates as root-owned on every upgrade and uninstall).
+#   service-user (or 2):  ${SERVICE_USER}:${SERVICE_USER} with exact MODE and
+#     never chmod g+r (e.g. strict 0600 authority secrets_file).
 write_atomic_file() {
-  local path="$1" mode="$2" content="$3" service_config="${4:-0}"
-  if [[ -f "$path" ]]; then
-    local cur
-    cur="$(cat "$path")"
-    if [[ "$cur" == "$content" ]]; then
-      return 1
-    fi
+  local path="$1" mode="$2" content="$3" owner_policy="${4:-root}"
+  local expected="" tmp
+  if [[ -z "$MESHD_ROOT" ]]; then
+    case "$owner_policy" in
+      service-user|2) expected="${SERVICE_USER}:${SERVICE_USER}" ;;
+      service-group|1) expected="root:${SERVICE_USER}" ;;
+      root|0) expected="root:root" ;;
+      *) die "unknown ownership policy" ;;
+    esac
+  fi
+  if [[ -f "$path" && "$(stat -c '%a' "$path")" == "${mode#0}" &&
+        ( -z "$expected" || "$(stat -c '%U:%G' "$path")" == "$expected" ) ]] &&
+      printf '%s\n' "$content" | cmp -s - "$path"; then
+    return 1
   fi
   if [[ "$DRY_RUN" -eq 1 ]]; then
     log "[dry-run] write $path (mode $mode)"
     return 0
   fi
-  mkdir -p "$(dirname "$path")"
-  local tmp
-  tmp="$(mktemp "${path}.XXXXXX")"
-  printf '%s\n' "$content" >"$tmp"
-  chmod "$mode" "$tmp"
-  if [[ "$service_config" -eq 1 && -z "$MESHD_ROOT" ]]; then
-    # Grant read access through the private service group. Root retains
-    # ownership so the daemon cannot replace settings read on upgrade.
-    chown "root:${SERVICE_USER}" "$tmp"
-    chmod g+r "$tmp"
+  # Callers use this function in an if, where bash disables errexit.
+  # Never publish a partial file or claim success after a failed chown.
+  mkdir -p "$(dirname "$path")" || die "cannot create directory for $path"
+  tmp="$(mktemp "${path}.XXXXXX")" || die "cannot stage $path"
+  if ! printf '%s\n' "$content" >"$tmp" || ! chmod "$mode" "$tmp" ||
+      { [[ -n "$expected" ]] && ! chown "$expected" "$tmp"; } ||
+      ! mv -fT "$tmp" "$path"; then
+    rm -f "$tmp"
+    die "cannot publish $path"
   fi
-  mv -f "$tmp" "$path"
   return 0
+}
+
+# Write config.json as root:${SERVICE_USER} 0640 even when preserving legacy
+# inline authority.secrets, so check_trusted_path never blocks future upgrades
+# or uninstall while meshd can still read the file.
+write_config_file() {
+  local path="$1" content="$2"
+  write_atomic_file "$path" "0640" "$content" "service-group"
+}
+
+# Write the separate authority secrets_file as strictly owner-only 0600 owned
+# by ${SERVICE_USER}:${SERVICE_USER} (never chmod g+r).
+write_secrets_file() {
+  local path="$1" content="$2"
+  write_atomic_file "$path" "0600" "$content" "service-user"
 }
 
 render_peers_json() {
   local -a specs=("$@")
   local out="" first=1 spec url sk nid item
   for spec in "${specs[@]}"; do
-    IFS=$'\t' read -r url sk nid <<<"$(parse_peer_spec "$spec")"
+    IFS='|' read -r url sk nid <<<"$(parse_peer_spec "$spec")"
     item="{\"url\": \"$(json_escape "$url")\""
     if [[ -n "$nid" ]]; then
       item+=", \"node_id\": \"${nid}\""
@@ -1293,22 +1369,26 @@ do_install() {
   elif [[ -z "$NETWORK_ID_FILE_REL" ]]; then
     NETWORK_ID_FILE_REL="${CONFIG_DIR_REL}/network_id"
   fi
-  if [[ -n "$OPT_CRED_HEX" ]]; then
-    is_hex64 "$OPT_CRED_HEX" || die "--cred-secret-hex must be 64 lowercase hex characters"
-  fi
-  if [[ -n "$OPT_PSEUDO_HEX" ]]; then
-    is_hex64 "$OPT_PSEUDO_HEX" || die "--pseudo-secret-hex must be 64 lowercase hex characters"
-  fi
-  if [[ -n "$OPT_SUB_HEX" ]]; then
-    is_hex64 "$OPT_SUB_HEX" || die "--sub-secret-hex must be 64 lowercase hex characters"
+  if [[ "$SECRETS_STDIN" -eq 1 ]]; then
+    [[ "$has_auth" -eq 1 ]] || die "--secrets-stdin requires authority role"
+    if [[ -z "$SECRETS_FILE_REL" ]]; then
+      SECRETS_FILE_REL="${CONFIG_DIR_REL}/authority-secrets.json"
+    fi
   fi
   if [[ -n "$SECRETS_FILE_REL" ]]; then
     [[ "$has_auth" -eq 1 ]] || die "--secrets-file requires authority role"
-    if [[ -n "$OPT_CRED_HEX" || -n "$OPT_PSEUDO_HEX" || -n "$OPT_SUB_HEX" ]]; then
-      die "--secrets-file cannot be combined with inline --cred-secret-hex/--pseudo-secret-hex/--sub-secret-hex"
-    fi
-  elif [[ "$has_auth" -eq 1 && -z "$NETWORK_ID" && -z "$OPT_CRED_HEX" && -z "$OPT_PSEUDO_HEX" && -z "$OPT_SUB_HEX" ]]; then
+    validate_managed_file_path "$SECRETS_FILE_REL" "--secrets-file"
+  elif [[ "$has_auth" -eq 1 && -z "$NETWORK_ID" ]]; then
     SECRETS_FILE_REL="${CONFIG_DIR_REL}/authority-secrets.json"
+    validate_managed_file_path "$SECRETS_FILE_REL" "--secrets-file"
+  fi
+  if [[ "$SECRETS_STDIN" -eq 1 ]]; then
+    if [[ -e "${MESHD_ROOT}${SECRETS_FILE_REL}" ]] && ! manifest_has secrets_file "$SECRETS_FILE_REL"; then
+      die "refusing to overwrite unmanaged secrets file"
+    fi
+    SECRETS_STDIN_CONTENT="$(head -c 1048577)"
+    (( ${#SECRETS_STDIN_CONTENT} <= 1048576 )) || die "secrets JSON too large"
+    config_json validate-secrets <<<"$SECRETS_STDIN_CONTENT" || die "invalid --secrets-stdin document"
   fi
 
   case "${LOG_LEVEL,,}" in
@@ -1637,11 +1717,15 @@ do_install() {
   if [[ -f "$cfg_path" ]]; then
     cfg_json="$(config_json merge <<<"$cfg_json")"
   fi
-  local cfg_mode="0640"
-  if [[ "$cfg_json" == *\"secrets\"* ]]; then
-    cfg_mode="0600"
+  if [[ "$SECRETS_STDIN" -eq 1 ]]; then
+    validate_managed_file_path "$SECRETS_FILE_REL" "--secrets-file"
+    local sec_dest="${MESHD_ROOT}${SECRETS_FILE_REL}"
+    if write_secrets_file "$sec_dest" "$SECRETS_STDIN_CONTENT"; then
+      cfg_changed=1
+    fi
+    manifest_add "secrets_file" "$SECRETS_FILE_REL"
   fi
-  if write_atomic_file "$cfg_path" "$cfg_mode" "$cfg_json" 1; then
+  if write_config_file "$cfg_path" "$cfg_json"; then
     cfg_changed=1
   fi
   manifest_add "config_file" "${CONFIG_DIR_REL}/config.json"
@@ -1656,7 +1740,7 @@ do_install() {
   # 5. Install hardened systemd unit.
   local unit_content unit_changed=0
   unit_content="$(build_unit_content)"
-  if write_atomic_file "$UNIT_PATH" "0644" "$unit_content" 0; then
+  if write_atomic_file "$UNIT_PATH" "0644" "$unit_content" "root"; then
     unit_changed=1
   fi
   manifest_add "unit_path" "$UNIT_PATH_REL"
@@ -1717,6 +1801,9 @@ do_install() {
       fi
       log "authority_sub_path=${SUB_PATHS[0]}"
       log "sub_url=https://${sub_base_hp}${SUB_PATHS[0]}/v1/sub"
+    fi
+    if [[ "$HAS_API_PATHS" -eq 1 || "$HAS_SUB_PATHS" -eq 1 ]]; then
+      warn "the authority and subscription paths above are secrets; do not keep this output in shared logs"
     fi
     if [[ "$LEGACY_NO_PATHS" -eq 1 ]]; then
       warn "existing config.json has no api_paths/sub_paths; keeping root serving for compatibility (does not meet ADR-0043)"

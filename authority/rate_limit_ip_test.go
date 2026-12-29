@@ -193,17 +193,18 @@ func TestKnownClientsExemptFromFailedAuthIPAndSubnetLimits(t *testing.T) {
 	rl := sync.NewRateLimiter(clk, limits)
 
 	srv, err := NewServer(ServerConfig{
-		NetworkID:     tn.netID,
-		AuthorityID:   tn.auth1ID,
-		SignKey:       tn.auth1Sign,
-		IssuerKey:     tn.issuer1,
-		ListenAddr:    "127.0.0.1:0",
-		Store:         st,
-		Clock:         clk,
-		Rand:          realRand{},
-		RateLimiter:   rl,
-		Secrets:       tn.secrets,
-		LeaseInterval: -1,
+		NetworkID:         tn.netID,
+		AuthorityID:       tn.auth1ID,
+		SignKey:           tn.auth1Sign,
+		IssuerKey:         tn.issuer1,
+		ListenAddr:        "127.0.0.1:0",
+		Store:             st,
+		Clock:             clk,
+		Rand:              realRand{},
+		RateLimiter:       rl,
+		PreAuthRateLimits: &limits,
+		Secrets:           tn.secrets,
+		LeaseInterval:     -1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -631,17 +632,18 @@ func TestUnknownBundleCredentialsDoNotGrowRateLimiterOrPopStore(t *testing.T) {
 	rl := sync.NewRateLimiter(clk, limits)
 
 	srv, err := NewServer(ServerConfig{
-		NetworkID:     tn.netID,
-		AuthorityID:   tn.auth1ID,
-		SignKey:       tn.auth1Sign,
-		IssuerKey:     tn.issuer1,
-		ListenAddr:    "127.0.0.1:0",
-		Store:         cs,
-		Clock:         clk,
-		Rand:          realRand{},
-		RateLimiter:   rl,
-		Secrets:       tn.secrets,
-		LeaseInterval: -1,
+		NetworkID:         tn.netID,
+		AuthorityID:       tn.auth1ID,
+		SignKey:           tn.auth1Sign,
+		IssuerKey:         tn.issuer1,
+		ListenAddr:        "127.0.0.1:0",
+		Store:             cs,
+		Clock:             clk,
+		Rand:              realRand{},
+		RateLimiter:       rl,
+		PreAuthRateLimits: &limits,
+		Secrets:           tn.secrets,
+		LeaseInterval:     -1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -881,6 +883,137 @@ func TestExhaustedFailedAuthDoesNotAffectSecretPathProbing(t *testing.T) {
 	h.ServeHTTP(wb, rb)
 	if wb.Code != http.StatusOK {
 		t.Fatalf("authenticated mTLS node GetBundle inside secret path = %d, want 200", wb.Code)
+	}
+}
+
+func TestPreAuthFloodIsolatedFromAuthenticatedRateLimiter(t *testing.T) {
+	t.Parallel()
+	tn := newTestNet(t)
+	clk := newFixedClock(time.Now().UnixMilli())
+	st := loadStore(t, tn, true)
+	rl := sync.NewRateLimiter(clk, sync.DefaultRateLimits())
+
+	srv, err := NewServer(ServerConfig{
+		NetworkID:     tn.netID,
+		AuthorityID:   tn.auth1ID,
+		SignKey:       tn.auth1Sign,
+		IssuerKey:     tn.issuer1,
+		ListenAddr:    "127.0.0.1:0",
+		Store:         st,
+		Clock:         clk,
+		Rand:          realRand{},
+		RateLimiter:   rl,
+		Secrets:       tn.secrets,
+		LeaseInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bucketCount := func() int {
+		v := reflect.ValueOf(rl).Elem().FieldByName("buckets")
+		if !v.IsValid() || v.Kind() != reflect.Map {
+			t.Fatal("expected RateLimiter.buckets map")
+		}
+		return v.Len()
+	}
+
+	bogusTok := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0xbb}, 24))
+	chBody, _ := (&sync.GetBundleChallengeRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: tn.netID[:],
+		DeviceID:  tn.deviceID,
+	}).Encode()
+	gbBody, _ := (&sync.GetBundleRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: tn.netID[:],
+		Audience:  sync.Audience{Kind: sync.AudienceNode, ID: tn.nodeID[:]},
+	}).Encode()
+	subOpBody, _ := (&sync.SubmitOpRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: tn.netID[:],
+		Op:        tn.initialOps[0],
+	}).Encode()
+
+	// Flood 100 distinct IPs across all unauthenticated / failed-auth paths.
+	for i := range 100 {
+		remote := fmt.Sprintf("198.51.%d.%d:4000", (i/200)+1, (i%200)+1)
+
+		r1 := httptest.NewRequest(http.MethodPost, "https://authority"+sync.PathGetBundleChallenge, bytes.NewReader(chBody))
+		r1.RemoteAddr = remote
+		r1.Header.Set("Content-Type", "application/cbor")
+		r1.Header.Set("Authorization", "Bearer "+bogusTok)
+		srv.handleGetBundleChallenge(httptest.NewRecorder(), r1)
+
+		r2 := httptest.NewRequest(http.MethodPost, "https://authority"+sync.PathGetBundle, bytes.NewReader(gbBody))
+		r2.RemoteAddr = remote
+		r2.Header.Set("Content-Type", "application/cbor")
+		r2.Header.Set("Authorization", "Bearer "+bogusTok)
+		srv.handleGetBundle(httptest.NewRecorder(), r2)
+
+		r3 := httptest.NewRequest(http.MethodPost, "https://authority"+sync.PathSubmitOp, bytes.NewReader(subOpBody))
+		r3.RemoteAddr = remote
+		r3.Header.Set("Content-Type", "application/cbor")
+		srv.handleSubmitOp(httptest.NewRecorder(), r3)
+
+		r4 := httptest.NewRequest(http.MethodGet, "https://authority"+sync.PathGetSubscription+"/"+bogusTok, nil)
+		r4.RemoteAddr = remote
+		srv.handleGetSubscription(httptest.NewRecorder(), r4)
+
+		r5 := httptest.NewRequest(http.MethodGet, "https://authority"+sync.PathHealth, nil)
+		r5.RemoteAddr = remote
+		srv.handleHealth(httptest.NewRecorder(), r5)
+	}
+
+	// Authenticated RateLimiter must not have been polluted by any pre-auth or
+	// anonymous buckets.
+	if got := bucketCount(); got != 0 {
+		t.Fatalf("unauthenticated flood polluted authenticated RateLimiter with %d buckets, want 0", got)
+	}
+
+	// Authenticated callers still succeed cleanly.
+	nodeLeaf := mustParseLeafCert(t, tn.nodeSign, clk.Now())
+	rb := httptest.NewRequest(http.MethodPost, "https://authority"+sync.PathGetBundle, bytes.NewReader(gbBody))
+	rb.RemoteAddr = "192.0.2.99:5555"
+	rb.Header.Set("Content-Type", "application/cbor")
+	rb.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{nodeLeaf}}
+	wb := httptest.NewRecorder()
+	srv.handleGetBundle(wb, rb)
+	if wb.Code != http.StatusOK {
+		t.Fatalf("authenticated node GetBundle after pre-auth flood = %d, want 200", wb.Code)
+	}
+
+	// Verify bounded capacity with eviction of least-penalized buckets:
+	// an actively hammering IP stays rate-limited even after 64 other IPs
+	// churn through a 16-bucket preAuthLimiter, and new IPs are not globally locked out.
+	lim := sync.DefaultRateLimits()
+	lim.GetBundleChallengePreAuth = sync.RateLimitRule{RatePerMin: 1, Burst: 2}
+	pal := newPreAuthLimiter(clk, lim, 16)
+	for range 2 {
+		if ok, _ := pal.Allow(sync.EndpointGetBundle, "bundle-ip:192.0.2.1"); !ok {
+			t.Fatal("initial hammer call unexpectedly rejected")
+		}
+	}
+	if ok, _ := pal.Allow(sync.EndpointGetBundle, "bundle-ip:192.0.2.1"); ok {
+		t.Fatal("exhausted hammer IP unexpectedly allowed")
+	}
+	for i := range 64 {
+		key := fmt.Sprintf("bundle-ip:198.51.100.%d", i+1)
+		if ok, _ := pal.Allow(sync.EndpointGetBundle, key); !ok {
+			t.Fatalf("new IP %s globally denied when preAuthLimiter full", key)
+		}
+	}
+	if got := pal.bucketCount(); got > 16 {
+		t.Fatalf("preAuthLimiter bucket count = %d, want <= 16", got)
+	}
+	if ok, _ := pal.Allow(sync.EndpointGetBundle, "bundle-ip:192.0.2.1"); ok {
+		t.Fatal("actively depleted attacker IP was evicted by 1-shot IPs")
+	}
+
+	// Separate endpoint buckets: exhausting GetBundle failed-auth on an IP/subnet
+	// does not exhaust SubmitOp failed-auth on the same IP/subnet.
+	if ok, _ := pal.Allow(sync.EndpointSubmitOp, "admin-ip:192.0.2.1"); !ok {
+		t.Fatal("SubmitOp failed-auth bucket was affected by GetBundle bucket exhaustion")
 	}
 }
 

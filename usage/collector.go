@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"sync"
 	"time"
@@ -87,9 +88,24 @@ func Open(cfg Config) (*Collector, error) {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	c := &Collector{cfg: cfg, log: log, acc: NewAccumulator(), held: map[string]Seat{}}
-	raw, _, ok := cfg.Store.Get(stateKey)
-	if !ok {
-		return c, nil
+	var raw []byte
+	if checked, ok := cfg.Store.(interface {
+		ReadRecord(string) ([]byte, time.Time, error)
+	}); ok {
+		var err error
+		raw, _, err = checked.ReadRecord(stateKey)
+		if errors.Is(err, fs.ErrNotExist) {
+			return c, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("usage: read state: %w", err)
+		}
+	} else {
+		var found bool
+		raw, _, found = cfg.Store.Get(stateKey)
+		if !found {
+			return c, nil
+		}
 	}
 	var st persistedState
 	if err := json.Unmarshal(raw, &st); err != nil {
@@ -138,6 +154,7 @@ func (c *Collector) SetSeats(ctx context.Context, now time.Time, seats []Seat) e
 		}
 	}
 	c.held = want
+	c.pruneReleased(now)
 	c.publishPendingLocked(ctx)
 	return c.persistLocked()
 }
@@ -148,6 +165,7 @@ func (c *Collector) SetSeats(ctx context.Context, now time.Time, seats []Seat) e
 func (c *Collector) Tick(ctx context.Context, now time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.pruneReleased(now)
 	counters := c.cfg.Source.SeatCounters()
 	for _, s := range c.held {
 		if err := c.observeLocked(now, s, counters[s.Tag]); err != nil {
@@ -233,8 +251,24 @@ func (c *Collector) closeLocked(closed []Totals) error {
 	return nil
 }
 
+// Released seats already have a durable record. Keep the accumulator
+// until the period advances so a re-held seat continues the same total.
+func (c *Collector) pruneReleased(now time.Time) {
+	for tag, s := range c.acc.seats {
+		if _, held := c.held[tag]; held {
+			continue
+		}
+		if p, err := c.cfg.PeriodStart(s.Resource, now); err == nil && p > s.Period {
+			delete(c.acc.seats, tag)
+		}
+	}
+}
+
 // queueLocked adds r to the pending records, replacing one with the same key.
 func (c *Collector) queueLocked(r pendingRecord) {
+	if c.cfg.Publisher == nil {
+		return
+	} // the local record is already durable
 	c.dropPendingLocked(r.Key)
 	c.pending = append(c.pending, r)
 }
@@ -246,6 +280,7 @@ func (c *Collector) dropPendingLocked(key string) {
 			left = append(left, p)
 		}
 	}
+	clear(c.pending[len(left):])
 	c.pending = left
 }
 

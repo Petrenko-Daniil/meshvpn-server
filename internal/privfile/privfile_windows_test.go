@@ -244,3 +244,30 @@ func TestSyncDirNoop(t *testing.T) {
 		t.Fatalf("SyncDir: %v", err)
 	}
 }
+
+func TestMkdirAllProtectedDACLWindows(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := MkdirAll(dir); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	sd, err := windows.GetNamedSecurityInfo(
+		dir,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
+	)
+	if err != nil {
+		t.Fatalf("GetNamedSecurityInfo: %v", err)
+	}
+	defer runtime.KeepAlive(sd)
+	ctrl, _, err := sd.Control()
+	if err != nil {
+		t.Fatalf("Control: %v", err)
+	}
+	if ctrl&windows.SE_DACL_PROTECTED == 0 {
+		t.Fatalf("dir DACL is not protected (control=%#x)", ctrl)
+	}
+	if err := checkSecurityDescriptor(dir, sd); err != nil {
+		t.Fatalf("checkSecurityDescriptor: %v", err)
+	}
+}

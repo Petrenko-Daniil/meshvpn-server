@@ -18,7 +18,10 @@ import (
 	"testing"
 	"time"
 
+	"meshvpn.local/core/cbor"
 	"meshvpn.local/core/creds"
+	"meshvpn.local/core/hlc"
+	"meshvpn.local/core/oplog"
 	"meshvpn.local/core/sync"
 	"meshvpn.local/server/config"
 	"meshvpn.local/server/keys"
@@ -348,7 +351,7 @@ func TestVerifyPeerServerPinnedSignKey(t *testing.T) {
 	}
 	state := peerCertState(tls.VersionTLS13, pub)
 
-	ok := &httpPeerTransport{peer: config.AuthorityPeer{SignKey: hex.EncodeToString(pub)}}
+	ok := &httpPeerTransport{server: &Server{cfg: ServerConfig{Store: sync.NewMemStore()}}, peer: config.AuthorityPeer{SignKey: hex.EncodeToString(pub)}}
 	if err := ok.verifyPeerServer(state); err != nil {
 		t.Fatalf("matching pinned sign_key rejected: %v", err)
 	}
@@ -373,7 +376,7 @@ func TestVerifyPeerServerPinnedNodeID(t *testing.T) {
 	}
 	state := peerCertState(tls.VersionTLS13, pub)
 
-	ok := &httpPeerTransport{peer: config.AuthorityPeer{NodeID: hex.EncodeToString(nid)}}
+	ok := &httpPeerTransport{server: &Server{cfg: ServerConfig{Store: sync.NewMemStore()}}, peer: config.AuthorityPeer{NodeID: hex.EncodeToString(nid)}}
 	if err := ok.verifyPeerServer(state); err != nil {
 		t.Fatalf("matching pinned node_id rejected: %v", err)
 	}
@@ -386,4 +389,129 @@ func TestVerifyPeerServerPinnedNodeID(t *testing.T) {
 func ed25519Key(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey, error) {
 	t.Helper()
 	return ed25519.GenerateKey(rand.Reader)
+}
+
+func TestVerifyPeerServerRejectsRevokedStaticPeer(t *testing.T) {
+	t.Parallel()
+	tn := newTestNet(t)
+	clk := newFixedClock(time.Now().UnixMilli())
+	st := loadStore(t, tn, true)
+
+	srv, err := NewServer(ServerConfig{
+		NetworkID:     tn.netID,
+		AuthorityID:   tn.auth1ID,
+		SignKey:       tn.auth1Sign,
+		IssuerKey:     tn.issuer1,
+		ListenAddr:    "127.0.0.1:0",
+		Store:         st,
+		Clock:         clk,
+		Rand:          realRand{},
+		Secrets:       tn.secrets,
+		LeaseInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a2Pub := tn.auth2Sign.Public()
+	state := peerCertState(tls.VersionTLS13, ed25519.PublicKey(a2Pub[:]))
+
+	trByKey := &httpPeerTransport{
+		server:        srv,
+		requireEntity: false,
+		peer:          config.AuthorityPeer{SignKey: hex.EncodeToString(a2Pub[:])},
+	}
+	trByID := &httpPeerTransport{
+		server:        srv,
+		requireEntity: false,
+		peer:          config.AuthorityPeer{NodeID: hex.EncodeToString(tn.auth2ID[:])},
+	}
+
+	// Active static peer is accepted before revocation.
+	if err := trByKey.verifyPeerServer(state); err != nil {
+		t.Fatalf("active static peer (SignKey) rejected: %v", err)
+	}
+	if err := trByID.verifyPeerServer(state); err != nil {
+		t.Fatalf("active static peer (NodeID) rejected: %v", err)
+	}
+
+	trByKey.lastTLS = &state
+	trByKey.ctx = context.Background()
+	trByKey.client = &http.Client{}
+	trByKey.peer.URL = "https://peer.example"
+	srv.cfg.Store = &staleRevokedStore{Store: st}
+	if err := trByKey.verifyPeerServer(state); err == nil {
+		t.Fatal("accepted peer without a readable revocation snapshot")
+	}
+	srv.cfg.Store = st
+	trByKey.peer.NodeID = strings.Repeat("00", 32)
+	if err := trByKey.verifyPeerServer(state); err == nil {
+		t.Fatal("matching sign key shadowed mismatched node ID")
+	}
+	trByKey.peer.NodeID = ""
+	// Revoke peer authority's EntityNode in the oplog.
+	ob := newOpBuilder(tn, uint64(len(tn.initialOps)), lastOpHash(t, tn))
+	ob.ingest(t, st, oplog.EntityNode, tn.auth2ID[:], oplog.ActionRevoke, clk.Now()+1000, nil)
+
+	if _, _, err := trByKey.postCBOR(sync.PathSyncOps, nil, 1, time.Second); err == nil || !strings.Contains(err.Error(), "revoked") {
+		t.Fatalf("pooled connection after revocation: %v", err)
+	}
+	// Static peers MUST now be rejected fail-closed once revoked in oplog.
+	if err := trByKey.verifyPeerServer(state); err == nil {
+		t.Fatal("revoked static peer (SignKey) was accepted")
+	}
+	if err := trByID.verifyPeerServer(state); err == nil {
+		t.Fatal("revoked static peer (NodeID) was accepted")
+	}
+}
+
+func TestVerifyPeerNodeEntityRejectsDuplicateSignKeyIfAnyRevoked(t *testing.T) {
+	t.Parallel()
+	tn := newTestNet(t)
+	clk := newFixedClock(time.Now().UnixMilli())
+	ms := loadStore(t, tn, true)
+	ost, err := ms.OplogState(hlc.New(clk.Now(), 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sharedKey := makeKey(t, 0x6b)
+	sharedPub := sharedKey.Public()
+	skRaw, _ := cbor.Marshal(sharedPub[:])
+	rolesRaw, _ := cbor.Marshal([]string{config.RoleAuthority})
+
+	ekRevoked := oplog.EntityKey{Type: oplog.EntityNode, ID: string(bytes.Repeat([]byte{0x11}, 32))}
+	ekActive := oplog.EntityKey{Type: oplog.EntityNode, ID: string(bytes.Repeat([]byte{0x22}, 32))}
+	ost.Entities[ekRevoked] = map[uint64]cbor.RawMessage{
+		oplog.NodeSignKey: skRaw,
+		oplog.NodeRoles:   rolesRaw,
+	}
+	ost.Revoked[ekRevoked] = true
+	ost.Entities[ekActive] = map[uint64]cbor.RawMessage{
+		oplog.NodeSignKey: skRaw,
+		oplog.NodeRoles:   rolesRaw,
+	}
+
+	srv, err := NewServer(ServerConfig{
+		NetworkID:     tn.netID,
+		AuthorityID:   tn.auth1ID,
+		SignKey:       tn.auth1Sign,
+		IssuerKey:     tn.issuer1,
+		ListenAddr:    "127.0.0.1:0",
+		Store:         &staleRevokedStore{Store: ms, ost: ost},
+		Clock:         clk,
+		Rand:          realRand{},
+		Secrets:       tn.secrets,
+		LeaseInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tr := &httpPeerTransport{server: srv, requireEntity: true}
+	for i := range 20 {
+		if err := tr.verifyPeerNodeEntity(ed25519.PublicKey(sharedPub[:])); err == nil {
+			t.Fatalf("iteration %d: verifyPeerNodeEntity accepted sign_key with a revoked duplicate EntityNode", i)
+		}
+	}
 }

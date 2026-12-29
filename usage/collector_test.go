@@ -463,3 +463,33 @@ func TestReheldSeatInSamePeriodKeepsTotals(t *testing.T) {
 		t.Fatalf("re-held seat totals %d/%d, want 130/110", u.Up, u.Down)
 	}
 }
+
+func TestLocalUsageReleasesExpiredSeats(t *testing.T) {
+	st := &memStore{}
+	src := &fakeSource{}
+	c := openWith(t, st, src, nil)
+	if err := c.SetSeats(t.Context(), at(int64(periodA)), []Seat{seatA()}); err != nil {
+		t.Fatal(err)
+	}
+	src.set(seatA().Tag, 42, 18)
+	if err := c.SetSeats(t.Context(), at(int64(periodA)+60), nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.pending) != 0 || len(c.acc.seats) != 1 {
+		t.Fatal("unexpected pending queue or prematurely pruned seat")
+	}
+	if err := c.Tick(t.Context(), at(int64(periodB))); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.acc.seats) != 0 {
+		t.Fatal("expired seat retained")
+	}
+	k, _, err := Record(Totals{Seat: seatA(), Period: periodA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _, ok := st.Get(k)
+	if !ok || decodeUsage(t, b).Up != 42 {
+		t.Fatal("local record lost")
+	}
+}

@@ -76,18 +76,19 @@ func TestSubscriptionTokenLifecycleNoLeakAndExactExpiry(t *testing.T) {
 	limits.GetBundleChallenge = sync.RateLimitRule{RatePerMin: 60_000, Burst: 1000}
 	limits.GetBundleChallengePreAuth = sync.RateLimitRule{RatePerMin: 60_000, Burst: 1000}
 	srv, err := NewServer(ServerConfig{
-		NetworkID:     tn.netID,
-		AuthorityID:   tn.auth1ID,
-		SignKey:       tn.auth1Sign,
-		IssuerKey:     tn.issuer1,
-		ListenAddr:    "127.0.0.1:0",
-		Store:         st,
-		Clock:         clk,
-		Rand:          realRand{},
-		RateLimiter:   sync.NewRateLimiter(clk, limits),
-		Secrets:       tn.secrets,
-		Logger:        logger,
-		LeaseInterval: -1,
+		NetworkID:         tn.netID,
+		AuthorityID:       tn.auth1ID,
+		SignKey:           tn.auth1Sign,
+		IssuerKey:         tn.issuer1,
+		ListenAddr:        "127.0.0.1:0",
+		Store:             st,
+		Clock:             clk,
+		Rand:              realRand{},
+		RateLimiter:       sync.NewRateLimiter(clk, limits),
+		PreAuthRateLimits: &limits,
+		Secrets:           tn.secrets,
+		Logger:            logger,
+		LeaseInterval:     -1,
 	})
 	if err != nil {
 		t.Fatal(err)

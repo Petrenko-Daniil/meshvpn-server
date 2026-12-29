@@ -5,8 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -212,7 +210,7 @@ func newScaledFixture(tb testing.TB, numDevices int) *scaledFixture {
 
 	cs := &countingStore{Store: ms}
 	highRule := sync.RateLimitRule{RatePerMin: 1_000_000, Burst: 10_000}
-	rl := sync.NewRateLimiter(clk, sync.RateLimits{
+	highLimits := sync.RateLimits{
 		SubmitOpAdmin:             highRule,
 		SubmitOpPeer:              highRule,
 		SyncDigest:                highRule,
@@ -222,19 +220,21 @@ func newScaledFixture(tb testing.TB, numDevices int) *scaledFixture {
 		GetBundleChallengePreAuth: highRule,
 		GetSubscription:           highRule,
 		Health:                    highRule,
-	})
+	}
+	rl := sync.NewRateLimiter(clk, highLimits)
 	srv, err := NewServer(ServerConfig{
-		NetworkID:     tn.netID,
-		AuthorityID:   tn.auth1ID,
-		SignKey:       tn.auth1Sign,
-		IssuerKey:     tn.issuer1,
-		ListenAddr:    "127.0.0.1:0",
-		Store:         cs,
-		Clock:         clk,
-		Rand:          realRand{},
-		RateLimiter:   rl,
-		Secrets:       tn.secrets,
-		LeaseInterval: -1,
+		NetworkID:         tn.netID,
+		AuthorityID:       tn.auth1ID,
+		SignKey:           tn.auth1Sign,
+		IssuerKey:         tn.issuer1,
+		ListenAddr:        "127.0.0.1:0",
+		Store:             cs,
+		Clock:             clk,
+		Rand:              realRand{},
+		RateLimiter:       rl,
+		PreAuthRateLimits: &highLimits,
+		Secrets:           tn.secrets,
+		LeaseInterval:     -1,
 	})
 	if err != nil {
 		tb.Fatal(err)
@@ -630,6 +630,7 @@ func TestFirstSeqPersistenceAcrossRestarts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = s.Close() })
 		return s
 	}
 
@@ -648,21 +649,21 @@ func TestFirstSeqPersistenceAcrossRestarts(t *testing.T) {
 		return resp
 	}
 
-	// First issuance writes first_seq.json.
+	// First issuance writes first_seq.db.
 	sinkA := &bundle.ProbeSink{Address: []byte{192, 0, 2, 1}, Port: 18490}
 	s1 := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkA})
 	b1 := get(s1, nil)
 	if b1.Status != sync.BundleOK {
 		t.Fatalf("first GetBundle status = %d, want BundleOK", b1.Status)
 	}
-	metaPath := filepath.Join(dir, firstSeqFileName)
+	metaPath := filepath.Join(dir, seqDBFileName)
 	info, err := os.Stat(metaPath)
 	if err != nil {
-		t.Fatalf("stat first_seq.json: %v", err)
+		t.Fatalf("stat %s: %v", seqDBFileName, err)
 	}
 	if runtime.GOOS != "windows" {
 		if mode := info.Mode().Perm(); mode != 0o600 {
-			t.Fatalf("first_seq.json mode = %o, want 0600", mode)
+			t.Fatalf("%s mode = %o, want 0600", seqDBFileName, mode)
 		}
 	}
 
@@ -731,29 +732,55 @@ func TestFirstSeqPersistenceAcrossRestarts(t *testing.T) {
 		t.Fatalf("GetBundle after restart with b4 = %d, want BundleNotModified", got.Status)
 	}
 
-	// Corrupt file falls back gracefully to empty map.
+	// Close active servers before corrupting/replacing the SQLite file.
+	_ = s1.Close()
+	_ = s2.Close()
+	_ = s3.Close()
+	_ = s3a.Close()
+	_ = s3aRestart.Close()
+	_ = s3b.Close()
+	_ = s3c.Close()
+	_ = s4.Close()
+	_ = s5.Close()
+	removeSeqDB := func() {
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			_ = os.Remove(metaPath + suffix)
+		}
+	}
+
+	// A corrupt durable sequence floor must never silently reset to zero.
+	removeSeqDB()
 	if err := os.WriteFile(metaPath, []byte("{corrupt"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s6 := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB, Overlay: ovC})
-	if got := get(s6, b4); got.Status != sync.BundleOK {
-		t.Fatalf("GetBundle after corrupt file = %d, want BundleOK", got.Status)
+	if s6, err := NewServer(s5.cfg); err == nil {
+		_ = s6.Close()
+		t.Fatal("accepted a corrupt sequence database")
 	}
 
 	// Mismatched NetworkID is ignored.
-	badNet, err := json.Marshal(persistedFirstSeq{
-		Version:      firstSeqFileVersion,
-		NetworkID:    hex.EncodeToString(bytes.Repeat([]byte{0xee}, 32)),
-		ConfigDigest: compileConfigDigest(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB, Overlay: ovC}),
-		FirstSeq:     map[string]uint64{fmt.Sprintf("%d:%x", aud.Kind, aud.ID): 1},
-	})
-	if err != nil {
+	removeSeqDB()
+	var badNetID chain.Hash
+	copy(badNetID[:], bytes.Repeat([]byte{0xee}, 32))
+	comp := &DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB, Overlay: ovC}
+	otherStore, _, _, _ := openSeqStore(dir, badNetID, compileConfigDigest(comp), secretsConfigDigest(tn.secrets), s5.cfg.BundleTTL.Milliseconds(), s5.log)
+	if otherStore == nil {
+		t.Fatal("openSeqStore for mismatched network_id returned nil")
+	}
+	audKey := fmt.Sprintf("%d:%x", aud.Kind, aud.ID)
+	if err := otherStore.ApplyBatch(seqBatch{
+		secDigest: secretsConfigDigest(tn.secrets),
+		upserts: map[string]seqRowUpdate{
+			audKey: {firstSeq: 1, firstIssuedAt: clk.Now(), hasFirst: true, lastSeq: 1, hasLast: true},
+		},
+	}); err != nil {
+		_ = otherStore.Close()
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(metaPath, badNet, 0o600); err != nil {
+	if err := otherStore.Close(); err != nil {
 		t.Fatal(err)
 	}
-	s7 := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB, Overlay: ovC})
+	s7 := newSrv(comp)
 	if got := get(s7, b4); got.Status != sync.BundleOK {
 		t.Fatalf("GetBundle after mismatched network_id = %d, want BundleOK", got.Status)
 	}

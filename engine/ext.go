@@ -20,6 +20,7 @@ import (
 
 	"meshvpn.local/core/node"
 	"meshvpn.local/engine/meshbox"
+	"meshvpn.local/server/extsub/fetch"
 )
 
 // Gateway seats (ADR-0032 §6, spec/bundle §4.2.3).
@@ -382,14 +383,28 @@ func extPlan(p *boxPlan, desired node.DesiredNode, opts Options, blockedExt []ne
 			for i, p := range blockedExt {
 				cidrs[i] = p.String()
 			}
-			guardRules = append(guardRules, map[string]any{
-				"inbound": []string{extGuardInboundTag}, "ip_cidr": cidrs, "action": "reject",
-			})
+			// Route only explicitly resolved unzoned IPv4/IPv6 addresses after
+			// rejecting blocked ranges, then fail closed for extGuardInboundTag.
+			// Never combine "inbound" with "invert": true because sing-box
+			// inverts the entire rule and would reject every non-extGuard inbound.
+			guardRules = append(guardRules,
+				map[string]any{
+					"inbound": []string{extGuardInboundTag}, "ip_cidr": cidrs, "action": "reject",
+				},
+				map[string]any{
+					"inbound": []string{extGuardInboundTag}, "ip_cidr": []string{"0.0.0.0/0", "::/0"},
+					"action": "route", "outbound": extDirectOutboundTag,
+				},
+				map[string]any{
+					"inbound": []string{extGuardInboundTag}, "action": "reject",
+				},
+			)
 			p.ExtUDPGuard = blockedExt
+		} else {
+			guardRules = append(guardRules, map[string]any{
+				"inbound": []string{extGuardInboundTag}, "action": "route", "outbound": extDirectOutboundTag,
+			})
 		}
-		guardRules = append(guardRules, map[string]any{
-			"inbound": []string{extGuardInboundTag}, "action": "route", "outbound": extDirectOutboundTag,
-		})
 		p.extGuardRules = guardRules
 		rules = append(rules, guardRules...)
 	}
@@ -603,14 +618,13 @@ func isBlockedAddr(a netip.Addr, blocked []netip.Prefix) bool {
 }
 
 // publicAddr reports whether a provider endpoint address may be dialled
-// (spec/extsub §5.3: no private, loopback, link-local, shared or
-// multicast addresses).
+// (spec/extsub §5.3: no private, loopback, link-local, shared, multicast, or
+// special-purpose/IPv4-embedding addresses).
 func publicAddr(a netip.Addr) bool {
-	a = a.Unmap()
-	if !a.IsGlobalUnicast() || a.IsPrivate() {
+	if !a.IsValid() || a.Zone() != "" || a.Is4In6() {
 		return false
 	}
-	return !netip.MustParsePrefix("100.64.0.0/10").Contains(a)
+	return fetch.CheckAddr(a, false, nil) == nil
 }
 
 // SeatCounters are the trusted byte counters of one gateway seat since the

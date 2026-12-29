@@ -67,9 +67,14 @@ type nodeSlotsFlight struct {
 	err   error
 }
 
+type cachedNodeSlotEntry struct {
+	awgNowSec int64
+	slots     *bundle.NodeSlots
+}
+
 type nodeSlotsCache struct {
 	key     nodeSlotsBaseKey
-	slots   map[nodeSlotsEntryKey]*bundle.NodeSlots
+	slots   map[string]cachedNodeSlotEntry
 	flights map[nodeSlotsEntryKey]*nodeSlotsFlight
 }
 
@@ -140,20 +145,21 @@ func (c *DefaultCompiler) compiledNodeSlots(st *compile.State, sec SecretsSnapsh
 	if nodeHasAWG(st, nodeID) {
 		awgNow = nowUnixSec
 	}
-	ek := nodeSlotsEntryKey{nodeID: string(nodeID), awgNowSec: awgNow}
+	nodeKey := string(nodeID)
+	ek := nodeSlotsEntryKey{nodeID: nodeKey, awgNowSec: awgNow}
 
 	c.nodeSlotsMu.Lock()
 	cache := c.nodeSlotsCache
 	if cache == nil || cache.key != baseKey {
 		cache = &nodeSlotsCache{
 			key:   baseKey,
-			slots: make(map[nodeSlotsEntryKey]*bundle.NodeSlots),
+			slots: make(map[string]cachedNodeSlotEntry),
 		}
 		c.nodeSlotsCache = cache
 	}
-	if cached, ok := cache.slots[ek]; ok {
+	if cached, ok := cache.slots[nodeKey]; ok && cached.awgNowSec == awgNow {
 		c.nodeSlotsMu.Unlock()
-		return cloneNodeSlots(cached), nil
+		return cloneNodeSlots(cached.slots), nil
 	}
 	if f, ok := cache.flights[ek]; ok {
 		c.nodeSlotsMu.Unlock()
@@ -177,7 +183,9 @@ func (c *DefaultCompiler) compiledNodeSlots(st *compile.State, sec SecretsSnapsh
 	f.err = err
 	delete(cache.flights, ek)
 	if err == nil && slots != nil {
-		cache.slots[ek] = slots
+		if cur, ok := cache.slots[nodeKey]; !ok || awgNow >= cur.awgNowSec {
+			cache.slots[nodeKey] = cachedNodeSlotEntry{awgNowSec: awgNow, slots: slots}
+		}
 	}
 	close(f.done)
 	c.nodeSlotsMu.Unlock()
@@ -221,7 +229,10 @@ type compileFlight struct {
 	err  error
 }
 
+type subValidatorKey struct{ userID, deviceID, format string }
+
 type cachedBundleCompiler struct {
+	validators   gosync.Map // subValidatorKey -> strong ETag, bounded by active devices and formats
 	key          bundleCompilerKey
 	chains       []compile.Chain // cloned snapshot of Overlay.Chains (only field read by compile.ChainPaths)
 	probeSink    *bundle.ProbeSink
@@ -624,14 +635,13 @@ func hasTimerPlan(st *compile.State) bool {
 	return false
 }
 
-func (c *DefaultCompiler) bundleCompiler(st *compile.State, sec SecretsSnapshot, nowMs, nowUnixSec int64) (*cachedBundleCompiler, error) {
+func compilerKey(st *compile.State, sec SecretsSnapshot, nowMs int64) bundleCompilerKey {
 	prevCredActive := sec.HasCredSecret && isPrevCredSecretActive(sec, nowMs)
 	var prevCred [32]byte
 	if prevCredActive {
 		prevCred = *sec.PrevCredSecret
-		sec.PrevCredSecret = &prevCred
 	}
-	key := bundleCompilerKey{
+	return bundleCompilerKey{
 		state:           st,
 		secretGen:       sec.SecretGen,
 		gRotatedAtUnix:  sec.GRotatedAtUnix,
@@ -642,6 +652,13 @@ func (c *DefaultCompiler) bundleCompiler(st *compile.State, sec SecretsSnapshot,
 		prevCredSecret:  prevCred,
 		hasPseudoSecret: sec.HasPseudoSecret,
 		pseudoSecret:    sec.PseudoSecret,
+	}
+}
+
+func (c *DefaultCompiler) bundleCompiler(st *compile.State, sec SecretsSnapshot, nowMs, nowUnixSec int64) (*cachedBundleCompiler, error) {
+	key := compilerKey(st, sec, nowMs)
+	if key.prevCredActive {
+		sec.PrevCredSecret = &key.prevCredSecret
 	}
 	if entry := c.cachedBC.Load(); entry.matches(key, c.Overlay, c.ProbeSink, nowUnixSec) {
 		return entry, nil

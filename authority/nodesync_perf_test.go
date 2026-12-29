@@ -429,15 +429,24 @@ func TestNodeSlotsCacheRespectsAWGSecondChange(t *testing.T) {
 	if _, err := dc.compiledNodeSlots(snap.compiledState, fx.tn.secrets, nowMs, fx.tn.nodeID[:], nowMs/1000); err != nil {
 		t.Fatal(err)
 	}
-	// A different Unix second creates a separate entry for AWG nodes.
+	dc.nodeSlotsMu.Lock()
+	firstEntry := dc.nodeSlotsCache.slots[string(fx.tn.nodeID[:])]
+	dc.nodeSlotsMu.Unlock()
+	// A different Unix second refreshes the cached entry for AWG nodes without
+	// accumulating stale per-second entries.
 	if _, err := dc.compiledNodeSlots(snap.compiledState, fx.tn.secrets, nowMs+1000, fx.tn.nodeID[:], nowMs/1000+1); err != nil {
 		t.Fatal(err)
 	}
 	dc.nodeSlotsMu.Lock()
-	got := len(dc.nodeSlotsCache.slots)
+	gotLen := len(dc.nodeSlotsCache.slots)
+	secondEntry := dc.nodeSlotsCache.slots[string(fx.tn.nodeID[:])]
 	dc.nodeSlotsMu.Unlock()
-	if got != 2 {
-		t.Fatalf("AWG nodeSlots cache entries = %d, want 2 (per-second key)", got)
+	if gotLen != 1 {
+		t.Fatalf("AWG nodeSlots cache entries = %d, want 1 (latest per node)", gotLen)
+	}
+	if secondEntry.awgNowSec != nowMs/1000+1 || secondEntry.slots == firstEntry.slots {
+		t.Fatalf("AWG second change did not refresh cached entry: first=%d second=%d samePtr=%v",
+			firstEntry.awgNowSec, secondEntry.awgNowSec, secondEntry.slots == firstEntry.slots)
 	}
 }
 

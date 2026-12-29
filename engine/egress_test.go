@@ -185,30 +185,37 @@ func TestEgressGuardRules(t *testing.T) {
 	}
 	iRej, cidrs := guardCIDRs(p)
 	for _, want := range []string{
-		"0.0.0.0/8", "127.0.0.0/8", "::1/128", "169.254.0.0/16", "fe80::/10", "224.0.0.0/4", "ff00::/8",
-		"::ffff:0.0.0.0/96", "10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
+		"0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "192.0.0.0/24", "192.88.99.0/24", "198.18.0.0/15",
+		"224.0.0.0/4", "240.0.0.0/4", "::/96", "::ffff:0.0.0.0/96", "::ffff:0:0:0/96",
+		"64:ff9b::/96", "64:ff9b:1::/48", "100::/64", "100:0:0:1::/64", "2001::/23", "2002::/16",
+		"5f00::/16", "fe80::/10", "fec0::/10", "ff00::/8",
+		"10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
 		"198.51.100.7/32", "203.0.113.5/32", "2001:db8::5/128",
 	} {
 		if !slices.Contains(cidrs, want) {
 			t.Errorf("guard lacks %s: %v", want, cidrs)
 		}
 	}
-	// Ranges inside wider ones (AWG pool in 10/8, overlay in 100.64/10) are dropped.
-	if slices.Contains(cidrs, "10.66.0.0/24") || slices.Contains(cidrs, "100.64.0.0/24") {
+	// Ranges inside wider ones (AWG pool in 10/8, overlay in 100.64/10, ::1 in ::/96) are dropped.
+	if slices.Contains(cidrs, "10.66.0.0/24") || slices.Contains(cidrs, "100.64.0.0/24") || slices.Contains(cidrs, "::1/128") {
 		t.Errorf("guard keeps covered ranges: %v", cidrs)
 	}
 	if got := fmt.Sprint(p.UDPGuard); got != fmt.Sprint(parsePrefixes(cidrs)) {
 		t.Errorf("UDP guard %s != reject rule %v", got, cidrs)
 	}
-	// Order: probe sink, overlay rules, chained egress, resolve, reject.
+	// Order: probe sink, overlay rules, chained egress, resolve, reject, empty-resolve/zoned catch-all.
 	iSink := slices.IndexFunc(p.Rules, func(r map[string]any) bool { return r["override_port"] == uint16(9999) })
 	iVia := slices.IndexFunc(p.Rules, func(r map[string]any) bool { return r["outbound"] == "via" })
 	iOv := slices.IndexFunc(p.Rules, func(r map[string]any) bool {
 		in, _ := r["inbound"].([]string)
 		return slices.Equal(in, []string{"__overlay_mvo0"}) && r["action"] == "reject"
 	})
-	if iSink != 0 || iOv <= iSink || iVia <= iOv || iRes <= iVia || iRej <= iRes {
-		t.Fatalf("rule order sink=%d overlay=%d via=%d resolve=%d reject=%d", iSink, iOv, iVia, iRes, iRej)
+	iCatchAll := slices.IndexFunc(p.Rules, func(r map[string]any) bool {
+		c, ok := r["ip_cidr"].([]string)
+		return ok && r["invert"] == true && r["action"] == "reject" && slices.Equal(c, []string{"0.0.0.0/0", "::/0"})
+	})
+	if iSink != 0 || iOv <= iSink || iVia <= iOv || iRes <= iVia || iRej <= iRes || iCatchAll != iRej+1 {
+		t.Fatalf("rule order sink=%d overlay=%d via=%d resolve=%d reject=%d catchall=%d", iSink, iOv, iVia, iRes, iRej, iCatchAll)
 	}
 	// Another inbound inside the blocked ranges keeps the box.
 	d2 := d.Clone()
@@ -230,7 +237,7 @@ func TestEgressGuardRules(t *testing.T) {
 	}
 	_ = b.Close()
 
-	// AllowPrivateEgress opens RFC 1918 / ULA, not the node's own ranges.
+	// AllowPrivateEgress opens RFC 1918 / CGNAT / ULA, not special-purpose or the node's own ranges.
 	opts.AllowPrivateEgress = true
 	p, err = planFor(d, opts)
 	if err != nil {
@@ -239,7 +246,9 @@ func TestEgressGuardRules(t *testing.T) {
 	_, cidrs = guardCIDRs(p)
 	if slices.Contains(cidrs, "10.0.0.0/8") || slices.Contains(cidrs, "fc00::/7") ||
 		!slices.Contains(cidrs, "10.66.0.0/24") || !slices.Contains(cidrs, "fd00:66::/64") ||
-		!slices.Contains(cidrs, "100.64.0.0/24") {
+		!slices.Contains(cidrs, "100.64.0.0/24") ||
+		!slices.Contains(cidrs, "64:ff9b::/96") || !slices.Contains(cidrs, "2002::/16") ||
+		!slices.Contains(cidrs, "198.18.0.0/15") {
 		t.Fatalf("AllowPrivateEgress guard = %v", cidrs)
 	}
 
@@ -247,5 +256,121 @@ func TestEgressGuardRules(t *testing.T) {
 	p, err = planFor(node.DesiredNode{NodeID: d.NodeID}, opts)
 	if err != nil || !p.empty() || p.UDPGuard != nil {
 		t.Fatalf("empty desired: plan=%v err=%v", p, err)
+	}
+}
+
+func TestEgressSpecialPurposeTable(t *testing.T) {
+	t.Parallel()
+	d := node.DesiredNode{
+		NodeID:   strings.Repeat("e", 64),
+		Inbounds: []node.Inbound{{Tag: "h", Transport: node.Hysteria2, ListenAddr: netip.MustParseAddr("198.51.100.7")}},
+		Overlay:  &node.Overlay{Interface: "mvo0", Addr4: netip.MustParsePrefix("100.64.0.1/24")},
+	}
+	opts := Options{
+		LocalAddrs: []netip.Addr{netip.MustParseAddr("203.0.113.5"), netip.MustParseAddr("2001:db8::5")},
+	}
+	defaultBlocked := parsePrefixes(blockedDestinations(d, opts, []string{"100.64.0.0/24"}))
+	extBlocked := parsePrefixes(blockedExtDestinations(d, opts, []string{"100.64.0.0/24"}))
+	privOpts := opts
+	privOpts.AllowPrivateEgress = true
+	privBlocked := parsePrefixes(blockedDestinations(d, privOpts, []string{"100.64.0.0/24"}))
+
+	special := []struct {
+		name string
+		addr string
+	}{
+		{"this-network", "0.0.0.1"},
+		{"loopback-v4", "127.0.0.1"},
+		{"link-local-v4", "169.254.169.254"},
+		{"ietf-proto-v4", "192.0.0.1"},
+		{"6to4-relay-anycast", "192.88.99.1"},
+		{"benchmark-fakeip-start", "198.18.0.0"},
+		{"benchmark-fakeip-end", "198.19.255.255"},
+		{"multicast-v4", "224.0.0.1"},
+		{"reserved-v4", "240.0.0.1"},
+		{"broadcast-v4", "255.255.255.255"},
+		{"unspecified-v6", "::"},
+		{"loopback-v6", "::1"},
+		{"ipv4-compat-loopback", "::127.0.0.1"},
+		{"ipv4-compat-private", "::10.0.0.1"},
+		{"ipv4-mapped-loopback", "::ffff:127.0.0.1"},
+		{"ipv4-mapped-doc", "::ffff:203.0.113.10"},
+		{"ipv4-translated-loopback", "::ffff:0:127.0.0.1"},
+		{"ipv4-translated-metadata", "::ffff:0:169.254.169.254"},
+		{"nat64-well-known-loopback", "64:ff9b::127.0.0.1"},
+		{"nat64-well-known-doc", "64:ff9b::203.0.113.10"},
+		{"nat64-local-use", "64:ff9b:1::127.0.0.1"},
+		{"discard-v6", "100::1"},
+		{"dummy-v6-rfc9780", "100:0:0:1::1"},
+		{"teredo-v6", "2001:0000:4136:e378:8000:63bf:3fff:fdd2"},
+		{"ietf-proto-v6", "2001:1::1"},
+		{"benchmark-v6", "2001:2::1"},
+		{"orchid-v6", "2001:10::1"},
+		{"orchidv2-v6", "2001:20::1"},
+		{"6to4-loopback", "2002:7f00:0001::1"},
+		{"6to4-metadata", "2002:a9fe:a9fe::1"},
+		{"6to4-private", "2002:0a00:0001::1"},
+		{"srv6-sid", "5f00::1"},
+		{"link-local-v6", "fe80::1"},
+		{"link-local-v6-zoned", "fe80::1%eth0"},
+		{"site-local-v6", "fec0::1"},
+		{"multicast-v6", "ff02::1"},
+	}
+
+	for _, tc := range special {
+		t.Run("special/"+tc.name, func(t *testing.T) {
+			a := netip.MustParseAddr(tc.addr)
+			if !isBlockedAddr(a, defaultBlocked) {
+				t.Errorf("default client guard allows %s", tc.addr)
+			}
+			if !isBlockedAddr(a, privBlocked) {
+				t.Errorf("AllowPrivateEgress guard allows special-purpose %s", tc.addr)
+			}
+			if !isBlockedAddr(a, extBlocked) {
+				t.Errorf("ext guard allows %s", tc.addr)
+			}
+			if publicAddr(a) {
+				t.Errorf("publicAddr(%s) = true, want false", tc.addr)
+			}
+			ep := node.ExtEndpoint{
+				Protocol: "shadowsocks", Host: tc.addr, Port: 8388,
+				Creds: map[string]any{"method": "aes-128-gcm", "password": "pw"},
+			}
+			if _, err := extOutboundWithBlocked("ext-t", ep, Options{}, extBlocked); err == nil {
+				t.Errorf("extOutboundWithBlocked allowed %s", tc.addr)
+			}
+			if _, err := extOutboundWithBlocked("ext-t", ep, Options{AllowPrivateExt: true}, extBlocked); err != nil {
+				t.Errorf("AllowPrivateExt rejected %s: %v", tc.addr, err)
+			}
+		})
+	}
+
+	// Private/shared/ULA ranges are blocked by default and for ext outbounds,
+	// but opened when AllowPrivateEgress=true (unless covered by node-local ranges).
+	private := []string{"10.1.2.3", "100.64.5.6", "172.16.0.1", "192.168.1.1", "fd12::1"}
+	for _, s := range private {
+		t.Run("private/"+s, func(t *testing.T) {
+			a := netip.MustParseAddr(s)
+			if !isBlockedAddr(a, defaultBlocked) || !isBlockedAddr(a, extBlocked) || publicAddr(a) {
+				t.Errorf("default/ext guard failed to block private %s", s)
+			}
+			if isBlockedAddr(a, privBlocked) {
+				t.Errorf("AllowPrivateEgress blocked non-local private %s", s)
+			}
+		})
+	}
+
+	// Documentation ranges and adjacent boundaries outside special-purpose ranges
+	// remain allowed unless explicitly in LocalAddrs/listen addresses.
+	allowed := []string{
+		"192.0.1.1", "192.0.2.10", "192.88.100.1", "198.17.255.255", "198.20.0.0",
+		"198.51.100.10", "203.0.113.10", "64:ff9b:2::1", "100:0:0:2::1",
+		"2001:200::1", "2001:db8::1", "2003::1", "6000::1",
+	}
+	for _, s := range allowed {
+		a := netip.MustParseAddr(s)
+		if isBlockedAddr(a, defaultBlocked) || isBlockedAddr(a, extBlocked) || !publicAddr(a) {
+			t.Errorf("public/doc address %s unexpectedly blocked", s)
+		}
 	}
 }

@@ -1,12 +1,14 @@
 package probesink
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -205,4 +207,194 @@ func TestProbeSinkHostileInputsAndTimeouts(t *testing.T) {
 		t.Fatalf("/ping response = (%q, %v), want 200 OK", string(buf[:n]), err)
 	}
 	waitClosed("idle-keepalive", c2)
+}
+
+func TestProbeSinkCapsAndConcurrencyLimits(t *testing.T) {
+	t.Parallel()
+
+	// Verify tightened /hold caps.
+	if MaxHoldSeconds > 120.0 {
+		t.Fatalf("MaxHoldSeconds = %v, want <= 120", MaxHoldSeconds)
+	}
+	if MaxHoldRate > 10<<20 {
+		t.Fatalf("MaxHoldRate = %d, want <= %d", MaxHoldRate, 10<<20)
+	}
+
+	h := NewHandler(nil)
+	s := NewServer(h)
+	if err := s.Start("127.0.0.1:0", nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	s.mu.Lock()
+	maxHdr := s.srv.MaxHeaderBytes
+	s.mu.Unlock()
+	if maxHdr <= 0 || maxHdr > 32<<10 {
+		t.Fatalf("MaxHeaderBytes = %d, want in (0, 32KiB]", maxHdr)
+	}
+
+	baseURL := "http://" + s.Addr()
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	for _, q := range []string{"seconds=121", "rate=10485761"} {
+		resp, err := client.Get(baseURL + "/hold?" + q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("/hold?%s status = %d, want 400", q, resp.StatusCode)
+		}
+	}
+
+	// Verify concurrent /hold limit returns 503 when saturated.
+	h2 := NewHandler(nil)
+	h2.holdSem = make(chan struct{}, 2)
+	s2 := NewServer(h2)
+	if err := s2.Start("127.0.0.1:0", nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s2.Close() })
+
+	url2 := "http://" + s2.Addr()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var holdResps []*http.Response
+	for range 2 {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url2+"/hold?seconds=5&rate=1024", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			t.Fatalf("active /hold status = %d, want 200", resp.StatusCode)
+		}
+		holdResps = append(holdResps, resp)
+	}
+	defer func() {
+		for _, r := range holdResps {
+			_ = r.Body.Close()
+		}
+	}()
+
+	// Third concurrent /hold must be rejected with 503.
+	resp, err := client.Get(url2 + "/hold?seconds=1&rate=1024")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("saturated /hold status = %d, want 503", resp.StatusCode)
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatal("saturated /hold missing Retry-After header")
+	}
+
+	// /ping must still succeed while /hold slots are full.
+	resp, err = client.Get(url2 + "/ping")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/ping while /hold saturated = %d, want 200", resp.StatusCode)
+	}
+}
+
+func TestProbeSinkBytesConcurrencyAndBandwidthLimit(t *testing.T) {
+	t.Parallel()
+
+	// Test /bytes concurrency limit and aggregate bandwidth pacing.
+	h := NewHandler(nil)
+	h.bytesSem = make(chan struct{}, 2)
+	h.bwLimiter = newByteLimiter(64*1024, 16*1024) // 64 KiB/s, 16 KiB burst
+	s := NewServer(h)
+	if err := s.Start("127.0.0.1:0", nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	baseURL := "http://" + s.Addr()
+	start := time.Now()
+	var wg sync.WaitGroup
+	statuses := make([]int, 4)
+	for i := range 4 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			c := &http.Client{Timeout: 5 * time.Second}
+			resp, err := c.Get(baseURL + "/bytes/32768")
+			if err != nil {
+				return
+			}
+			statuses[idx] = resp.StatusCode
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}(i)
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+
+	okCount := 0
+	for _, st := range statuses {
+		if st == http.StatusOK {
+			okCount++
+		}
+	}
+	if okCount < 2 {
+		t.Fatalf("expected at least 2 successful /bytes responses, got statuses=%v", statuses)
+	}
+	// At least 2*32KiB = 64KiB with 16KiB burst at 64KiB/s must take >= ~500ms.
+	if elapsed < 350*time.Millisecond {
+		t.Fatalf("aggregate bandwidth limiter did not pace /bytes: %d ok in %v", okCount, elapsed)
+	}
+}
+
+func TestProbeSinkStalledWriterReleasesSlot(t *testing.T) {
+	t.Parallel()
+
+	h := NewHandler(nil)
+	h.bytesSem = make(chan struct{}, 1)
+	h.writeStepTimeout = 120 * time.Millisecond
+	s := NewServer(h)
+	if err := s.Start("127.0.0.1:0", nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	// Open raw TCP connection, request a large /bytes transfer, and never read.
+	conn, err := net.DialTimeout("tcp", s.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetReadBuffer(4096)
+	}
+	if _, err := conn.Write([]byte("GET /bytes/16777216 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait for the server's per-write deadline to abort the stalled handler and
+	// release the single /bytes semaphore slot.
+	deadline := time.Now().Add(3 * time.Second)
+	client := &http.Client{Timeout: 2 * time.Second}
+	for time.Now().Before(deadline) {
+		resp, err := client.Get("http://" + s.Addr() + "/bytes/64")
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatal("stalled /bytes writer never released its concurrency slot")
 }

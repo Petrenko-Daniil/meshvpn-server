@@ -17,6 +17,11 @@ RestartSec=5s
 StateDirectory=meshd
 StateDirectoryMode=0700
 ReadOnlyPaths=/etc/meshd
+UMask=0077
+
+# Resource budgets (1000+ concurrent users)
+LimitNOFILE=65536
+TasksMax=16384
 
 # Hardening
 NoNewPrivileges=yes

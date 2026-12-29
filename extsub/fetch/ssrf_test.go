@@ -81,6 +81,7 @@ func TestCheckAddrSpecialPurposeRanges(t *testing.T) {
 		{"ipv6 ipv4-translated loopback", "::ffff:0:127.0.0.1"},
 		{"ipv6 ipv4-translated metadata", "::ffff:0:169.254.169.254"},
 		{"ipv6 discard-only", "100::1"},
+		{"ipv6 dummy rfc9780", "100:0:0:1::1"},
 		{"ipv6 teredo", "2001:0000:4136:e378:8000:63bf:3fff:fdd2"},
 		{"ipv6 ietf proto 2001::/23", "2001:1::1"},
 		{"ipv6 benchmarking", "2001:2::1"},

@@ -1037,16 +1037,10 @@ func (a *Adapter) killRemovedSessionsLocked(builtIn []builtInbound, newOverlay *
 	}
 	for inboundTag, users := range a.activeCredKeys {
 		newUsers := newByInbound[inboundTag]
-		for _, credsMap := range users {
+		for userKey, credsMap := range users {
+			newCreds := newUsers[userKey]
 			for meshboxKey, oldCred := range credsMap {
-				stillAllowed := false
-				for _, newCreds := range newUsers {
-					if newCred, ok := newCreds[meshboxKey]; ok && oldCred.Equal(newCred) {
-						stillAllowed = true
-						break
-					}
-				}
-				if !stillAllowed {
+				if newCred, ok := newCreds[meshboxKey]; !ok || !oldCred.Equal(newCred) {
 					a.srv.KillSessions(meshboxKey)
 				}
 			}

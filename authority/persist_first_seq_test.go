@@ -61,8 +61,9 @@ func TestDeviceBundleSurvivesFirstSeqWriteFailure(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { _ = srv.Close() })
 			writeAttempts := 0
-			srv.writeFirstSeqFn = func(string, []byte) error {
+			srv.writeSeqBatchFn = func(seqBatch) error {
 				writeAttempts++
 				return errors.New("injected first_seq write failure")
 			}
@@ -248,12 +249,14 @@ func newPersistBenchServer(tb testing.TB, n int) *Server {
 	if err != nil {
 		tb.Fatal(err)
 	}
+	tb.Cleanup(func() { _ = srv.Close() })
 	now := fx.clk.Now()
 	srv.mu.Lock()
 	for i := range n {
 		k := fmt.Sprintf("2:%064x", i)
 		srv.firstSeq[k] = uint64(i + 1) //nolint:gosec // non-negative bench index
 		srv.firstIssuedAt[k] = now
+		srv.queueFirstSeqUpsertLocked(k, uint64(i+1), now) //nolint:gosec // non-negative bench index
 	}
 	srv.mu.Unlock()
 	return srv
@@ -270,23 +273,19 @@ func TestPersistFirstSeqCoalescesAndGuaranteesDurability(t *testing.T) {
 	var durMu gosync.Mutex
 	durable := make(map[string]uint64)
 
-	srv.writeFirstSeqFn = func(path string, data []byte) error {
+	srv.writeSeqBatchFn = func(batch seqBatch) error {
 		n := writes.Add(1)
 		if n == 1 {
 			close(firstStarted)
 			<-releaseFirst
 		}
-		var st persistedFirstSeq
-		if err := json.Unmarshal(data, &st); err != nil {
-			return err
-		}
-		if err := writeFileAtomic0600(path, data); err != nil {
+		if err := srv.seqStore.ApplyBatch(batch); err != nil {
 			return err
 		}
 		durMu.Lock()
-		for k, v := range st.FirstSeq {
-			if v > durable[k] {
-				durable[k] = v
+		for k, u := range batch.upserts {
+			if u.hasFirst && u.firstSeq > durable[k] {
+				durable[k] = u.firstSeq
 			}
 		}
 		durMu.Unlock()
@@ -295,7 +294,7 @@ func TestPersistFirstSeqCoalescesAndGuaranteesDurability(t *testing.T) {
 
 	const workers = 32
 	var wg gosync.WaitGroup
-	// Leader enters first and blocks in writeFirstSeqFn.
+	// Leader enters first and blocks in writeSeqBatchFn.
 	wg.Add(1)
 	k0 := fmt.Sprintf("2:%064x", 100)
 	go func() {
@@ -303,6 +302,7 @@ func TestPersistFirstSeqCoalescesAndGuaranteesDurability(t *testing.T) {
 		srv.mu.Lock()
 		srv.firstSeq[k0] = 1
 		srv.firstIssuedAt[k0] = now
+		srv.queueFirstSeqUpsertLocked(k0, 1, now)
 		srv.firstSeqVer++
 		ver := srv.firstSeqVer
 		srv.mu.Unlock()
@@ -328,6 +328,7 @@ func TestPersistFirstSeqCoalescesAndGuaranteesDurability(t *testing.T) {
 			srv.mu.Lock()
 			srv.firstSeq[k] = wantSeq
 			srv.firstIssuedAt[k] = now
+			srv.queueFirstSeqUpsertLocked(k, wantSeq, now)
 			srv.firstSeqVer++
 			ver := srv.firstSeqVer
 			srv.mu.Unlock()
@@ -357,20 +358,16 @@ func TestPersistFirstSeqCoalescesAndGuaranteesDurability(t *testing.T) {
 		t.Fatalf("expected write coalescing, got %d writes for %d callers", got, workers)
 	}
 
-	// Verify on-disk file has every single update.
-	raw, err := os.ReadFile(srv.cfg.DataDir + "/" + firstSeqFileName)
+	// Verify on-disk SQLite DB has every single update.
+	onDisk, err := srv.seqStore.loadFirstSeqMap()
 	if err != nil {
-		t.Fatal(err)
-	}
-	var st persistedFirstSeq
-	if err := json.Unmarshal(raw, &st); err != nil {
 		t.Fatal(err)
 	}
 	for i := range workers {
 		k := fmt.Sprintf("2:%064x", 100+i)
 		want := uint64(i + 1) //nolint:gosec // non-negative test index
-		if st.FirstSeq[k] != want {
-			t.Fatalf("on-disk first_seq[%s] = %d, want %d", k, st.FirstSeq[k], want)
+		if onDisk[k] != want {
+			t.Fatalf("on-disk first_seq[%s] = %d, want %d", k, onDisk[k], want)
 		}
 	}
 }
@@ -381,12 +378,12 @@ func TestPersistFirstSeqWriteErrorDoesNotSpin(t *testing.T) {
 	var fail atomic.Bool
 	fail.Store(true)
 	var writes atomic.Int64
-	srv.writeFirstSeqFn = func(path string, data []byte) error {
+	srv.writeSeqBatchFn = func(batch seqBatch) error {
 		writes.Add(1)
 		if fail.Load() {
 			return errors.New("disk full")
 		}
-		return writeFileAtomic0600(path, data)
+		return srv.seqStore.ApplyBatch(batch)
 	}
 
 	var wg gosync.WaitGroup
@@ -395,8 +392,10 @@ func TestPersistFirstSeqWriteErrorDoesNotSpin(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			srv.mu.Lock()
-			srv.firstSeq[fmt.Sprintf("2:%064x", 200+idx)] = uint64(idx + 1) //nolint:gosec // non-negative test index
-			srv.firstIssuedAt[fmt.Sprintf("2:%064x", 200+idx)] = srv.cfg.Clock.Now()
+			k := fmt.Sprintf("2:%064x", 200+idx)
+			srv.firstSeq[k] = uint64(idx + 1) //nolint:gosec // non-negative test index
+			srv.firstIssuedAt[k] = srv.cfg.Clock.Now()
+			srv.queueFirstSeqUpsertLocked(k, uint64(idx+1), srv.cfg.Clock.Now()) //nolint:gosec // non-negative test index
 			srv.firstSeqVer++
 			ver := srv.firstSeqVer
 			srv.mu.Unlock()
@@ -434,12 +433,12 @@ func TestPersistFirstSeqInvalidateWins(t *testing.T) {
 	firstStarted := make(chan struct{})
 	releaseFirst := make(chan struct{})
 	var writes atomic.Int64
-	srv.writeFirstSeqFn = func(path string, data []byte) error {
+	srv.writeSeqBatchFn = func(batch seqBatch) error {
 		if writes.Add(1) == 1 {
 			close(firstStarted)
 			<-releaseFirst
 		}
-		return writeFileAtomic0600(path, data)
+		return srv.seqStore.ApplyBatch(batch)
 	}
 
 	var wg gosync.WaitGroup
@@ -449,6 +448,7 @@ func TestPersistFirstSeqInvalidateWins(t *testing.T) {
 		srv.mu.Lock()
 		srv.firstSeq["2:stale"] = 99
 		srv.firstIssuedAt["2:stale"] = srv.cfg.Clock.Now()
+		srv.queueFirstSeqUpsertLocked("2:stale", 99, srv.cfg.Clock.Now())
 		srv.firstSeqVer++
 		ver := srv.firstSeqVer
 		srv.mu.Unlock()
@@ -465,16 +465,12 @@ func TestPersistFirstSeqInvalidateWins(t *testing.T) {
 	wg.Wait()
 	<-invDone
 
-	raw, err := os.ReadFile(srv.cfg.DataDir + "/" + firstSeqFileName)
+	onDisk, err := srv.seqStore.loadFirstSeqMap()
 	if err != nil {
 		t.Fatal(err)
 	}
-	var st persistedFirstSeq
-	if err := json.Unmarshal(raw, &st); err != nil {
-		t.Fatal(err)
-	}
-	if len(st.FirstSeq) != 0 {
-		t.Fatalf("expected empty first_seq after InvalidateBundles, got %d entries", len(st.FirstSeq))
+	if len(onDisk) != 0 {
+		t.Fatalf("expected empty first_seq after InvalidateBundles, got %d entries", len(onDisk))
 	}
 }
 
@@ -487,6 +483,7 @@ func BenchmarkPersistFirstSeqSequential(b *testing.B) {
 		srv.mu.Lock()
 		srv.firstSeq[k] = uint64(i + 1) //nolint:gosec // non-negative bench index
 		srv.firstIssuedAt[k] = now
+		srv.queueFirstSeqUpsertLocked(k, uint64(i+1), now) //nolint:gosec // non-negative bench index
 		srv.firstSeqVer++
 		ver := srv.firstSeqVer
 		srv.mu.Unlock()
@@ -498,9 +495,9 @@ func BenchmarkPersistFirstSeqParallel(b *testing.B) {
 	srv := newPersistBenchServer(b, 1000)
 	now := srv.cfg.Clock.Now()
 	var writes atomic.Int64
-	srv.writeFirstSeqFn = func(path string, data []byte) error {
+	srv.writeSeqBatchFn = func(batch seqBatch) error {
 		writes.Add(1)
-		return writeFileAtomic0600(path, data)
+		return srv.seqStore.ApplyBatch(batch)
 	}
 	var counter atomic.Uint64
 	b.SetParallelism(16)
@@ -512,6 +509,7 @@ func BenchmarkPersistFirstSeqParallel(b *testing.B) {
 			srv.mu.Lock()
 			srv.firstSeq[k] = i
 			srv.firstIssuedAt[k] = now
+			srv.queueFirstSeqUpsertLocked(k, i, now)
 			srv.firstSeqVer++
 			ver := srv.firstSeqVer
 			srv.mu.Unlock()
@@ -550,6 +548,7 @@ func TestFirstSeqResetsOnSecretsChangeAcrossRestarts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = s.Close() })
 		return s
 	}
 
@@ -762,6 +761,7 @@ func TestFirstSeqResetsOnSecretsChangeAcrossRestarts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	dir = t.TempDir() // actual legacy installation without SQLite metadata
 	metaPath := filepath.Join(dir, firstSeqFileName)
 	if err := os.WriteFile(metaPath, legacyJSON, 0o600); err != nil {
 		t.Fatal(err)
@@ -776,8 +776,8 @@ func TestFirstSeqResetsOnSecretsChangeAcrossRestarts(t *testing.T) {
 		t.Fatalf("device GetBundle after legacy upgrade restart = %d, want BundleNotModified", got.Status)
 	}
 
-	// Neither first_seq.json nor logs may contain raw/hex secret material.
-	diskBytes, err := os.ReadFile(metaPath) //nolint:gosec // G304: test TempDir path
+	// Neither first_seq.db nor logs may contain raw/hex secret material.
+	diskBytes, err := os.ReadFile(filepath.Join(dir, seqDBFileName)) //nolint:gosec // G304: test TempDir path
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -812,6 +812,7 @@ func TestFirstSeqResetsOnSecretsChangeAcrossRestarts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = s.Close() })
 		return s
 	}
 	su1 := newSrvDir(dirUpd, tn.secrets)

@@ -316,21 +316,22 @@ func TestGatewaySeatSSRFGuard(t *testing.T) {
 	provPort := startProvider(t)
 
 	var mu sync.Mutex
-	var resolvedIP netip.Addr
+	var resolvedIPs []netip.Addr
 	var lookups atomic.Int64
 	resolver := func(_ context.Context, _ string) ([]netip.Addr, error) {
 		lookups.Add(1)
 		mu.Lock()
-		ip := resolvedIP
+		ips := slices.Clone(resolvedIPs)
 		mu.Unlock()
-		if !ip.IsValid() {
-			return nil, fmt.Errorf("no answer")
-		}
-		return []netip.Addr{ip}, nil
+		return ips, nil
 	}
-	setResolved := func(s string) {
+	setResolved := func(ss ...string) {
+		ips := make([]netip.Addr, 0, len(ss))
+		for _, s := range ss {
+			ips = append(ips, netip.MustParseAddr(s))
+		}
 		mu.Lock()
-		resolvedIP = netip.MustParseAddr(s)
+		resolvedIPs = ips
 		mu.Unlock()
 	}
 
@@ -376,12 +377,33 @@ func TestGatewaySeatSSRFGuard(t *testing.T) {
 
 	client := startGatewayClient(t, hyPort, ssrfAuth, exitAddr, 1080)
 	// Give the client box a moment to establish Hysteria2 connection.
-	for _, blockedIP := range []string{"127.0.0.1", "169.254.169.254", "100.64.0.5", "198.51.100.9"} {
-		setResolved(blockedIP)
+	for _, blocked := range [][]string{
+		{"127.0.0.1"},
+		{"169.254.169.254"},
+		{"100.64.0.5"},
+		{"198.51.100.9"},
+		{"64:ff9b::127.0.0.1"},
+		{"64:ff9b:1::127.0.0.1"},
+		{"2002:7f00:0001::1"},
+		{"2001:2::1"},
+		{"2001:0000:4136:e378:8000:63bf:3fff:fdd2"},
+		{"198.18.0.1"},
+		{"192.0.0.1"},
+		{"192.88.99.1"},
+		{"::127.0.0.1"},
+		{"::ffff:0:127.0.0.1"},
+		{"100::1"},
+		{"100:0:0:1::1"},
+		{"fec0::1"},
+		{"5f00::1"},
+		{"203.0.113.10", "64:ff9b::127.0.0.1"},
+		{}, // empty DNS answer must fail closed instead of re-resolving unguarded
+	} {
+		setResolved(blocked...)
 		before := lookups.Load()
 		code, body, err := getBody(client, target.URL)
 		if err == nil && body == "ssrf-leaked" {
-			t.Fatalf("hostname resolving to %s was NOT refused (code=%d)", blockedIP, code)
+			t.Fatalf("hostname resolving to %v was NOT refused (code=%d)", blocked, code)
 		}
 		if lookups.Load() == before {
 			// Wait briefly for client Hysteria2 handshake if it was the first attempt.
@@ -397,7 +419,7 @@ func TestGatewaySeatSSRFGuard(t *testing.T) {
 			})
 		}
 		if got := capture.snapshot(); len(got) != 0 {
-			t.Fatalf("blocked IP %s reached %s: %v", blockedIP, extDirectOutboundTag, got)
+			t.Fatalf("blocked IP set %v reached %s: %v", blocked, extDirectOutboundTag, got)
 		}
 	}
 
@@ -818,4 +840,220 @@ func TestGatewaySeatAWGSourceFilter(t *testing.T) {
 	if code, body, err := getBody(otherClient, target.URL); err == nil && body == "via-awg-seat" {
 		t.Fatalf("non-holder AWG peer reached seat (code=%d)", code)
 	}
+}
+
+type outboundDialCapture struct {
+	mu    sync.Mutex
+	tag   string
+	addrs []netip.Addr
+}
+
+func (c *outboundDialCapture) RoutedConnection(_ context.Context, conn net.Conn, md adapter.InboundContext, _ adapter.Rule, out adapter.Outbound) net.Conn {
+	if out != nil && out.Tag() == c.tag {
+		c.mu.Lock()
+		if len(md.DestinationAddresses) > 0 {
+			c.addrs = append(c.addrs, md.DestinationAddresses...)
+		} else if md.Destination.IsIP() {
+			c.addrs = append(c.addrs, md.Destination.Addr)
+		}
+		c.mu.Unlock()
+	}
+	return conn
+}
+
+func (c *outboundDialCapture) RoutedPacketConnection(_ context.Context, conn N.PacketConn, _ adapter.InboundContext, _ adapter.Rule, _ adapter.Outbound) N.PacketConn {
+	return conn
+}
+
+func (c *outboundDialCapture) RoutedFlow(context.Context, adapter.InboundContext, adapter.Rule, adapter.Outbound) tun.FlowTracker {
+	return nil
+}
+
+func (c *outboundDialCapture) hasAddr(want netip.Addr) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Contains(c.addrs, want)
+}
+
+// TestGatewaySeatExtGuardAllowsNonSeatTraffic verifies that the production
+// gateway ext-guard rules (AllowPrivateExt=false, active seat present) only
+// govern provider dials on extGuardInboundTag and never reject non-seat VPN
+// traffic (probe sink, direct egress to public destinations, chained egress),
+// while still blocking private/special-purpose destinations on both direct
+// egress and provider dials.
+func TestGatewaySeatExtGuardAllowsNonSeatTraffic(t *testing.T) {
+	t.Parallel()
+	local := startLocalService(t)
+	probe := startProbeSink(t)
+	provPort := startProvider(t)
+
+	var mu sync.Mutex
+	var resolvedIPs []netip.Addr
+	resolver := func(_ context.Context, _ string) ([]netip.Addr, error) {
+		mu.Lock()
+		ips := slices.Clone(resolvedIPs)
+		mu.Unlock()
+		return ips, nil
+	}
+	setResolved := func(ss ...string) {
+		ips := make([]netip.Addr, 0, len(ss))
+		for _, s := range ss {
+			ips = append(ips, netip.MustParseAddr(s))
+		}
+		mu.Lock()
+		resolvedIPs = ips
+		mu.Unlock()
+	}
+
+	gw, gwPub := newChainAdapter(t, Options{
+		AllowPrivateExt: false,
+		ProbeSinkTarget: probe,
+		LocalAddrs:      []netip.Addr{netip.MustParseAddr("198.51.100.9")},
+		ExtResolver:     resolver,
+	})
+	entryNode := &chainNode{
+		id:      strings.Repeat("a", 64),
+		ov:      netip.MustParsePrefix("100.64.10.1/24"),
+		wgPort:  freeUDPPort(t),
+		pub:     gwPub,
+		adapter: gw,
+	}
+	_, peerPub := generateWGKeyPair(t)
+	exitNode := &chainNode{
+		id:     strings.Repeat("b", 64),
+		ov:     netip.MustParsePrefix("100.64.10.2/24"),
+		wgPort: freeUDPPort(t),
+		pub:    peerPub,
+	}
+
+	hyDirectPort := freeUDPPort(t)
+	hyChainPort := freeUDPPort(t)
+	const directPass = "non-seat-direct-pass"
+	const chainPass = "non-seat-chain-pass"
+	seatExitAddr := netip.MustParseAddr("fd12:3456:789a:bcde:f012:3456:789a:0030")
+	userKey := strings.Repeat("c", 32) + ":0"
+
+	desired := node.DesiredNode{
+		NodeID:     entryNode.id,
+		Generation: 1,
+		Overlay:    chainOverlay(entryNode, false, exitNode),
+		Outbounds:  []node.Outbound{{Tag: "via-exit", Kind: node.OutboundOverlay, Peer: exitNode.id}},
+		ProbeSink:  node.ProbeSink{Enabled: true, Port: chainSinkPort, Addrs: []netip.Addr{netip.MustParseAddr("127.0.0.1")}},
+		Inbounds: []node.Inbound{
+			{
+				Tag: "hy2-direct", Transport: node.Hysteria2, ListenAddr: netip.MustParseAddr("127.0.0.1"), ListenPort: hyDirectPort,
+				Params: node.TransportParams{Hysteria2: &node.Hysteria2Params{Cert: "hy2/tls"}},
+				Users:  []node.User{{Key: userKey, Creds: []node.Credential{{Password: directPass}}}},
+			},
+			{
+				Tag: "hy2-chain", Transport: node.Hysteria2, ListenAddr: netip.MustParseAddr("127.0.0.1"), ListenPort: hyChainPort,
+				Outbound: "via-exit",
+				Params:   node.TransportParams{Hysteria2: &node.Hysteria2Params{Cert: "hy2/tls"}},
+				Users:    []node.User{{Key: userKey, Creds: []node.Credential{{Password: chainPass}}}},
+			},
+		},
+		ExtOutbounds: []node.ExtOutbound{{
+			Tag: "ext-5566778899aabbccddeeff0011223344", Resource: strings.Repeat("7f", 16),
+			Seat: 0, ExitAddr: seatExitAddr, ExitPort: 1080,
+			AllowedUsers: []string{userKey},
+			Endpoints: []node.ExtEndpoint{{
+				Ref: strings.Repeat("01", 16), Protocol: "shadowsocks", Host: "provider.example.net", Port: provPort,
+				Creds: map[string]any{"method": providerMethod, "password": providerPassword},
+			}},
+		}},
+	}
+	if err := gw.Apply(context.Background(), desired); err != nil {
+		t.Fatalf("gateway Apply: %v", err)
+	}
+
+	directCapture := &outboundDialCapture{tag: directOutboundTag}
+	viaExitCapture := &outboundDialCapture{tag: "via-exit"}
+	extCapture := &extDialCapture{}
+	gw.Server().Box().Router().AppendTracker(directCapture)
+	gw.Server().Box().Router().AppendTracker(viaExitCapture)
+	gw.Server().Box().Router().AppendTracker(extCapture)
+
+	// 1. Non-seat client reaches the local probe sink on a gateway with an
+	// active seat and AllowPrivateExt=false.
+	directClient := startChainClient(t, hyDirectPort, directPass)
+	sinkURL := fmt.Sprintf("http://127.0.0.1:%d/generate_204", chainSinkPort)
+	eventually(t, 10*time.Second, func() error {
+		code, _, err := getBody(directClient, sinkURL)
+		if err != nil || code != http.StatusNoContent {
+			return fmt.Errorf("non-seat probe sink: code=%d err=%w", code, err)
+		}
+		return nil
+	})
+
+	// 2. Non-seat chained client passes extGuardRules and routes to via-exit.
+	chainClient := startChainClient(t, hyChainPort, chainPass)
+	chainTarget := netip.MustParseAddr("198.51.100.42")
+	chainCtx, chainCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer chainCancel()
+	chainReq, _ := http.NewRequestWithContext(chainCtx, http.MethodGet, "http://198.51.100.42:80/", nil)
+	go func() {
+		resp, err := chainClient.Do(chainReq)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	eventually(t, 5*time.Second, func() error {
+		if !viaExitCapture.hasAddr(chainTarget) {
+			return fmt.Errorf("non-seat chained target %s did not reach via-exit outbound", chainTarget)
+		}
+		return nil
+	})
+
+	// 3. Non-seat direct egress to a public IP passes both extGuardRules and
+	// egressGuardRules and reaches the direct outbound.
+	pubTarget := netip.MustParseAddr("203.0.113.20")
+	reqCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://203.0.113.20:80/", nil)
+	go func() {
+		resp, err := directClient.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	eventually(t, 5*time.Second, func() error {
+		if !directCapture.hasAddr(pubTarget) {
+			return fmt.Errorf("non-seat public target %s did not reach direct outbound", pubTarget)
+		}
+		return nil
+	})
+
+	// 4. Non-seat direct egress still rejects node-local and special-purpose targets.
+	assertUnreachable(t, directClient, local, "loopback service")
+	blockedSpecial := netip.MustParseAddr("198.18.0.1")
+	_, _, _ = getBody(directClient, "http://198.18.0.1:80/")
+	if directCapture.hasAddr(blockedSpecial) {
+		t.Fatalf("blocked special-purpose target %s reached direct outbound", blockedSpecial)
+	}
+
+	// 5. Seat SSRF guard still blocks empty DNS / loopback and allows public IP.
+	seatClient := startGatewayClient(t, hyDirectPort, directPass, seatExitAddr, 1080)
+	for _, blocked := range [][]string{{"127.0.0.1"}, {}} {
+		setResolved(blocked...)
+		_, _, _ = getBody(seatClient, local)
+		if got := extCapture.snapshot(); len(got) != 0 {
+			t.Fatalf("blocked provider resolution %v reached %s: %v", blocked, extDirectOutboundTag, got)
+		}
+	}
+	setResolved("203.0.113.10")
+	seatReqCtx, seatCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer seatCancel()
+	seatReq, _ := http.NewRequestWithContext(seatReqCtx, http.MethodGet, local, nil)
+	go func() {
+		resp, err := seatClient.Do(seatReq)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	eventually(t, 5*time.Second, func() error {
+		if !slices.Contains(extCapture.snapshot(), netip.MustParseAddr("203.0.113.10")) {
+			return fmt.Errorf("allowed provider address 203.0.113.10 not yet routed to %s", extDirectOutboundTag)
+		}
+		return nil
+	})
 }

@@ -758,3 +758,69 @@ func TestCachedBundleCompilerSingleFlightDeepCopy(t *testing.T) {
 		t.Fatal("cached compiler state was mutated by caller edits to DeviceCreds")
 	}
 }
+
+func TestNodeSlotsCacheBoundedPerNodeAWG(t *testing.T) {
+	t.Parallel()
+	fx := newScaledFixture(t, 4)
+	now := fx.clk.Now()
+	fx.builder.ingest(t, fx.store, oplog.EntityTransportProfile, []byte("p-awg"), oplog.ActionPut, now+2000, map[uint64]any{
+		oplog.ProfileProtocol: "awg",
+	})
+	fx.builder.ingest(t, fx.store, oplog.EntityNode, fx.tn.nodeID[:], oplog.ActionPut, now+2001, map[uint64]any{
+		oplog.NodeRoles:   []string{"entry", "exit"},
+		oplog.NodeOverlay: netip.MustParseAddr("10.99.0.1").AsSlice(),
+		oplog.NodeEndpoints: []any{map[uint64]any{
+			1: []byte("e-awg"),
+			2: netip.MustParseAddr("192.0.2.10").AsSlice(),
+			3: uint64(51820),
+			4: []byte("p-awg"),
+			5: []byte("default"),
+		}},
+		oplog.NodeAWG: map[uint64]any{
+			1: bytes.Repeat([]byte{0x33}, 32),
+			2: "10.77.0.0/16",
+			3: "fd6d:6573:6876::/64",
+		},
+	})
+	fx.clk.Set(now + 5000)
+	if _, err := fx.srv.AllocateLeasesOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := fx.srv.snapshot(fx.clk.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiler := &DefaultCompiler{Rand: realRand{}}
+	baseMs := fx.clk.Now()
+	baseSec := baseMs / 1000
+
+	for i := range int64(25) {
+		sec := baseSec + i
+		if _, err := compiler.compiledNodeSlots(snap.compiledState, fx.tn.secrets, sec*1000, fx.tn.nodeID[:], sec); err != nil {
+			t.Fatalf("compiledNodeSlots(sec+%d): %v", i, err)
+		}
+	}
+
+	compiler.nodeSlotsMu.Lock()
+	cacheLen := len(compiler.nodeSlotsCache.slots)
+	cachedSec := compiler.nodeSlotsCache.slots[string(fx.tn.nodeID[:])].awgNowSec
+	compiler.nodeSlotsMu.Unlock()
+	if cacheLen != 1 {
+		t.Fatalf("nodeSlotsCache.slots grew to %d entries for 1 AWG node across 25 seconds, want 1", cacheLen)
+	}
+	if cachedSec != baseSec+24 {
+		t.Fatalf("cached awgNowSec = %d, want %d", cachedSec, baseSec+24)
+	}
+
+	// An older timestamp must not evict a newer cached entry.
+	if _, err := compiler.compiledNodeSlots(snap.compiledState, fx.tn.secrets, baseSec*1000, fx.tn.nodeID[:], baseSec); err != nil {
+		t.Fatalf("compiledNodeSlots(stale): %v", err)
+	}
+	compiler.nodeSlotsMu.Lock()
+	cachedSecAfter := compiler.nodeSlotsCache.slots[string(fx.tn.nodeID[:])].awgNowSec
+	cacheLenAfter := len(compiler.nodeSlotsCache.slots)
+	compiler.nodeSlotsMu.Unlock()
+	if cacheLenAfter != 1 || cachedSecAfter != baseSec+24 {
+		t.Fatalf("stale call mutated cache: len=%d sec=%d, want len=1 sec=%d", cacheLenAfter, cachedSecAfter, baseSec+24)
+	}
+}

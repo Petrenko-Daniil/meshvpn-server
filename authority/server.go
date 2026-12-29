@@ -18,13 +18,14 @@ import (
 	"io"
 	"log"
 	"log/slog"
-	"maps"
+	"math"
 	"mime"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -44,7 +45,6 @@ import (
 	"meshvpn.local/core/pop"
 	"meshvpn.local/core/sync"
 	"meshvpn.local/server/config"
-	"meshvpn.local/server/internal/privfile"
 )
 
 // ServerConfig configures the authority HTTPS server and peer sync loop.
@@ -67,11 +67,17 @@ type ServerConfig struct {
 	Store               sync.Store
 	Clock               env.Clock
 	Rand                env.Rand
-	RateLimiter         *sync.RateLimiter
-	NegCache            *sync.NegativeCache
-	Compiler            Compiler
-	Secrets             SecretsSnapshot
-	Logger              *slog.Logger
+	// RateLimiter enforces authenticated endpoint limits and per-token
+	// subscription limits; nil uses sync.DefaultRateLimits().
+	RateLimiter *sync.RateLimiter
+	// PreAuthRateLimits configures the isolated pre-auth and failed-auth
+	// limiter; nil uses sync.DefaultRateLimits(). It does not inherit custom
+	// rules from RateLimiter.
+	PreAuthRateLimits *sync.RateLimits
+	NegCache          *sync.NegativeCache
+	Compiler          Compiler
+	Secrets           SecretsSnapshot
+	Logger            *slog.Logger
 	// LeaseInterval is the period of the AWG lease allocator (issue #17);
 	// 0 means DefaultLeaseInterval, a negative value disables the loop
 	// (AllocateLeasesOnce still works).
@@ -86,7 +92,7 @@ type ServerConfig struct {
 	// external subscription fetcher.
 	OnOpAccepted func()
 	// DataDir optionally persists authority-local metadata (per-audience
-	// firstSeq thresholds) in an atomic file so restarts with unchanged
+	// firstSeq thresholds) in SQLite so restarts with unchanged
 	// compile inputs do not force every device to recompile its bundle.
 	// When empty, firstSeq is kept in memory only.
 	DataDir string
@@ -105,6 +111,12 @@ type ServerConfig struct {
 	// SiteDir is an optional absolute path to a static site served for
 	// requests outside API and subscription paths. Empty serves a plain 404.
 	SiteDir string
+	// MaxConcurrentCompiles caps simultaneous bundle/subscription compilations
+	// to bound peak memory during reconnect storms; <= 0 uses a sensible default.
+	MaxConcurrentCompiles int
+	// MaxCompileQueue caps requests waiting for a compile slot before returning
+	// 503 Service Unavailable with Retry-After; <= 0 uses a sensible default.
+	MaxCompileQueue int
 }
 
 const (
@@ -113,19 +125,32 @@ const (
 	defaultReadTimeout            = 15 * time.Second
 	defaultWriteTimeout           = 45 * time.Second
 	defaultIdleTimeout            = 60 * time.Second
+	defaultMaxHeaderBytes         = 32 << 10
+	defaultMaxCompileQueue        = 256
+	defaultCompileQueueWait       = 2 * time.Second
+	defaultMaxInFlightRequests    = 1024
+	// maxConnections bounds live connections per listener, including TLS
+	// handshakes and idle keep-alive clients. It stays well above the polling
+	// population (1000+ users) and below the unit's LimitNOFILE.
+	maxConnections = 8192
 )
 
 // Server serves the six v1 authority endpoints over HTTPS/TLS 1.3 and runs
 // periodic and triggered anti-entropy sync against peer authorities.
 type Server struct {
-	cfg      ServerConfig
-	auth     *sync.Authority
-	hlcClock *hlc.Clock
-	popStore *pop.Store
-	log      *slog.Logger
-	apiPaths []string
-	subPaths []string
-	site     http.Handler
+	cfg               ServerConfig
+	auth              *sync.Authority
+	hlcClock          *hlc.Clock
+	popStore          *pop.Store
+	failedAuthLimiter *preAuthLimiter
+	compileSem        chan struct{}
+	compileQueueSem   chan struct{}
+	compileQueueWait  time.Duration
+	inFlightSem       chan struct{}
+	log               *slog.Logger
+	apiPaths          []string
+	subPaths          []string
+	site              http.Handler
 
 	mu               gosync.Mutex
 	secrets          SecretsSnapshot
@@ -139,30 +164,38 @@ type Server struct {
 	// firstIssuedAt records the earliest authority timestamp (Unix ms) at
 	// which a bundle with Seq >= firstSeq[audKey] was issued, so
 	// BundleNotModified stops once half of BundleTTL has elapsed.
-	firstSeq      map[string]uint64
-	firstIssuedAt map[string]int64
-	firstSeqVer   uint64
+	firstSeq          map[string]uint64
+	firstIssuedAt     map[string]int64
+	firstSeqVer       uint64
+	bundleEpoch       uint64
+	pendingClearFirst bool
+	pendingSeqUpserts map[string]seqRowUpdate
+	pendingSeqDeletes map[string]struct{}
+	lastPruneOpsDig   crypto.Hash
+	hasPrunedSeq      bool
 
-	// metaMu serializes firstSeq file write leadership and coordinates group
+	// metaMu serializes seqStore write leadership and coordinates group
 	// commit; never acquire mu while holding metaMu.
 	compileConfigDigest string
 	secretsDigest       string // guarded by mu
+	seqStore            *seqStore
 	metaMu              gosync.Mutex
 	metaCond            *gosync.Cond
 	persistedVer        uint64
 	persistActive       bool
 	persistTarget       uint64
 	persistDoneGen      uint64
-	writeFirstSeqFn     func(path string, data []byte) error // test hook; nil uses writeFileAtomic0600
+	writeSeqBatchFn     func(batch seqBatch) error // test hook; nil uses seqStore.ApplyBatch
 
 	// snap caches compiled compile.State and O(1) token indexes; never
 	// acquire mu while holding snapMu or snapFlightMu. Lock order:
 	// snapFlightMu -> snapMu.
-	indexKey     [32]byte
-	snapMu       gosync.RWMutex
-	snap         *authoritySnapshot
-	snapFlightMu gosync.Mutex
-	snapFlights  map[snapshotKey]*snapshotFlight
+	indexKey            [32]byte
+	snapMu              gosync.RWMutex
+	snap                *authoritySnapshot
+	snapFlightMu        gosync.Mutex
+	snapFlights         map[snapshotKey]*snapshotFlight
+	lastDepletedCheckMs atomic.Int64
 
 	// nodeOpCache caches op entity classification for DefaultCompiler node
 	// bundles so node sync does not re-decode user/device ops on every fetch;
@@ -299,23 +332,54 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	secDigest := secretsConfigDigest(cfg.Secrets)
 	firstSeq := make(map[string]uint64)
 	firstIssuedAt := make(map[string]int64)
+	lastSeq := make(map[string]uint64)
+	var ss *seqStore
 	if cfg.DataDir != "" {
-		firstSeq, firstIssuedAt = loadFirstSeqFile(filepath.Join(cfg.DataDir, firstSeqFileName), cfg.NetworkID, cfgDigest, secDigest, cfg.BundleTTL.Milliseconds(), cfg.Logger)
+		ss, firstSeq, firstIssuedAt, lastSeq = openSeqStore(cfg.DataDir, cfg.NetworkID, cfgDigest, secDigest, cfg.BundleTTL.Milliseconds(), cfg.Logger)
+		if ss == nil {
+			return nil, errors.New("authority: cannot load durable audience sequences")
+		}
+		for k, v := range firstSeq {
+			if lastSeq[k] < v {
+				lastSeq[k] = v
+			}
+		}
+	}
+
+	preAuthLimits := sync.DefaultRateLimits()
+	if cfg.PreAuthRateLimits != nil {
+		preAuthLimits = *cfg.PreAuthRateLimits
+	}
+	maxCompiles := cfg.MaxConcurrentCompiles
+	if maxCompiles <= 0 {
+		maxCompiles = min(max(runtime.GOMAXPROCS(0)*2, 16), 32)
+	}
+	maxCompileQueue := cfg.MaxCompileQueue
+	if maxCompileQueue <= 0 {
+		maxCompileQueue = defaultMaxCompileQueue
 	}
 
 	s := &Server{
 		cfg:                 cfg,
 		hlcClock:            hlc.NewClock(cfg.Clock.Now),
 		popStore:            popStore,
+		failedAuthLimiter:   newPreAuthLimiter(cfg.Clock, preAuthLimits, sync.DefaultMaxRateLimitBuckets),
+		compileSem:          make(chan struct{}, maxCompiles),
+		compileQueueSem:     make(chan struct{}, maxCompileQueue),
+		compileQueueWait:    defaultCompileQueueWait,
+		inFlightSem:         make(chan struct{}, defaultMaxInFlightRequests),
 		log:                 cfg.Logger,
 		apiPaths:            apiPaths,
 		subPaths:            subPaths,
 		site:                site,
 		secrets:             cfg.Secrets,
 		secretsDigest:       secDigest,
-		lastSeq:             make(map[string]uint64),
+		seqStore:            ss,
+		lastSeq:             lastSeq,
 		firstSeq:            firstSeq,
 		firstIssuedAt:       firstIssuedAt,
+		pendingSeqUpserts:   make(map[string]seqRowUpdate),
+		pendingSeqDeletes:   make(map[string]struct{}),
 		compileConfigDigest: cfgDigest,
 		indexKey:            indexKey,
 		syncCh:              make(chan struct{}, 1),
@@ -363,6 +427,7 @@ func (s *Server) UpdateSecrets(sec SecretsSnapshot) {
 	// fresh BundleOK carrying the new generation's credentials/tokens.
 	s.firstSeq = make(map[string]uint64)
 	s.firstIssuedAt = make(map[string]int64)
+	s.markClearFirstSeqLocked()
 	var ver uint64
 	if s.cfg.DataDir != "" {
 		s.firstSeqVer++
@@ -392,6 +457,104 @@ func (s *Server) InvalidateBundles() {
 	s.mu.Lock()
 	s.firstSeq = make(map[string]uint64)
 	s.firstIssuedAt = make(map[string]int64)
+	s.markClearFirstSeqLocked()
+	var ver uint64
+	if s.cfg.DataDir != "" {
+		s.firstSeqVer++
+		ver = s.firstSeqVer
+	}
+	s.mu.Unlock()
+	if s.cfg.DataDir != "" {
+		s.persistFirstSeq(ver)
+	}
+}
+
+func (s *Server) markClearFirstSeqLocked() {
+	s.bundleEpoch++
+	s.pendingClearFirst = true
+	for k, u := range s.pendingSeqUpserts {
+		if u.hasLast {
+			u.hasFirst = false
+			u.firstSeq = 0
+			u.firstIssuedAt = 0
+			s.pendingSeqUpserts[k] = u
+		} else {
+			delete(s.pendingSeqUpserts, k)
+		}
+	}
+}
+
+func (s *Server) queueFirstSeqUpsertLocked(audKey string, seq uint64, issuedAt int64) {
+	if s.pendingSeqUpserts == nil {
+		s.pendingSeqUpserts = make(map[string]seqRowUpdate)
+	}
+	u := s.pendingSeqUpserts[audKey]
+	u.firstSeq = seq
+	u.firstIssuedAt = issuedAt
+	u.hasFirst = true
+	s.pendingSeqUpserts[audKey] = u
+	delete(s.pendingSeqDeletes, audKey)
+}
+
+func (s *Server) queueLastSeqUpsertLocked(audKey string, seq uint64) {
+	if s.pendingSeqUpserts == nil {
+		s.pendingSeqUpserts = make(map[string]seqRowUpdate)
+	}
+	u := s.pendingSeqUpserts[audKey]
+	if !u.hasLast || seq > u.lastSeq {
+		u.lastSeq = seq
+		u.hasLast = true
+	}
+	s.pendingSeqUpserts[audKey] = u
+	delete(s.pendingSeqDeletes, audKey)
+}
+
+func (s *Server) pruneAudienceSeq(ost *oplog.State, opsDig crypto.Hash) {
+	if ost == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.hasPrunedSeq && s.lastPruneOpsDig == opsDig {
+		s.mu.Unlock()
+		return
+	}
+	s.lastPruneOpsDig = opsDig
+	s.hasPrunedSeq = true
+
+	var toDelete []string
+	seen := make(map[string]struct{})
+	check := func(k string) {
+		if _, done := seen[k]; done {
+			return
+		}
+		seen[k] = struct{}{}
+		if isAudiencePermanentlyGone(ost, k) {
+			toDelete = append(toDelete, k)
+		}
+	}
+	for k := range s.firstSeq {
+		check(k)
+	}
+	for k := range s.firstIssuedAt {
+		check(k)
+	}
+	for k := range s.lastSeq {
+		check(k)
+	}
+	if len(toDelete) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	if s.pendingSeqDeletes == nil {
+		s.pendingSeqDeletes = make(map[string]struct{}, len(toDelete))
+	}
+	for _, k := range toDelete {
+		delete(s.firstSeq, k)
+		delete(s.firstIssuedAt, k)
+		delete(s.lastSeq, k)
+		delete(s.pendingSeqUpserts, k)
+		s.pendingSeqDeletes[k] = struct{}{}
+	}
 	var ver uint64
 	if s.cfg.DataDir != "" {
 		s.firstSeqVer++
@@ -438,15 +601,231 @@ func (s *Server) newHTTPServer(handler http.Handler, tlsCfg *tls.Config) *http.S
 	if it <= 0 {
 		it = defaultIdleTimeout
 	}
+	// Bound live connections including TLS handshakes and idle clients.
+	// Keep the listener's concrete *tls.Conn for net/http HTTP/2 support.
+	var connMu gosync.Mutex
+	connections := make(map[net.Conn]struct{})
 	return &http.Server{
+		ConnState: func(c net.Conn, state http.ConnState) {
+			switch state {
+			case http.StateNew:
+				connMu.Lock()
+				if len(connections) >= maxConnections {
+					connMu.Unlock()
+					_ = c.Close()
+					return
+				}
+				connections[c] = struct{}{}
+				connMu.Unlock()
+			case http.StateClosed, http.StateHijacked:
+				connMu.Lock()
+				delete(connections, c)
+				connMu.Unlock()
+			}
+		},
 		Handler:           handler,
 		ErrorLog:          log.New(io.Discard, "", 0),
 		ReadHeaderTimeout: rht,
 		ReadTimeout:       rt,
 		WriteTimeout:      wt,
 		IdleTimeout:       it,
+		MaxHeaderBytes:    defaultMaxHeaderBytes,
 		TLSConfig:         tlsCfg,
 	}
+}
+
+func (s *Server) acquireCompileSlot(ctx context.Context) (func(), bool) {
+	if s.compileSem == nil {
+		return func() {}, true
+	}
+	select {
+	case s.compileSem <- struct{}{}:
+		return func() { <-s.compileSem }, true
+	default:
+	}
+	if s.compileQueueSem != nil {
+		select {
+		case s.compileQueueSem <- struct{}{}:
+		default:
+			return nil, false
+		}
+		defer func() { <-s.compileQueueSem }()
+	}
+	waitDur := s.compileQueueWait
+	if waitDur <= 0 {
+		waitDur = defaultCompileQueueWait
+	}
+	timer := time.NewTimer(waitDur)
+	defer timer.Stop()
+	select {
+	case s.compileSem <- struct{}{}:
+		return func() { <-s.compileSem }, true
+	case <-ctx.Done():
+		return nil, false
+	case <-timer.C:
+		return nil, false
+	}
+}
+
+func (s *Server) tryAcquireInFlight() bool {
+	if s.inFlightSem == nil {
+		return true
+	}
+	select {
+	case s.inFlightSem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) releaseInFlight() {
+	if s.inFlightSem == nil {
+		return
+	}
+	<-s.inFlightSem
+}
+
+const depletedSnapshotRefreshInterval = 5 * time.Second
+
+func (s *Server) cachedSnapshot() *authoritySnapshot {
+	s.snapMu.RLock()
+	snap := s.snap
+	s.snapMu.RUnlock()
+	return snap
+}
+
+// snapshotPossiblyStale reports whether cheap O(1) store/secret signals
+// indicate snap may no longer reflect the latest committed ops, chain head,
+// or secret generation, without invoking Store.OpsDigest or StateDigest.
+func (s *Server) snapshotPossiblyStale(snap *authoritySnapshot) bool {
+	if snap == nil {
+		return true
+	}
+	if s.secretsVerAtomic.Load() != snap.key.secretsVer {
+		return true
+	}
+	if s.cfg.Store != nil {
+		head, hasHead := s.cfg.Store.ChainHead()
+		if hasHead != snap.key.hasHead || head != snap.key.chainHead {
+			return true
+		}
+		if s.cfg.Store.OpCount() != snap.key.opCount {
+			return true
+		}
+	}
+	return false
+}
+
+// snapshotForDepletedAuth refreshes s.snap when a credential misses the cached
+// snapshot behind an exhausted IP/subnet bucket and either O(1) store signals
+// changed (OpCount, ChainHead, secretsVer) or a bounded refresh interval has
+// elapsed (catching future-dated op activations). Steady-state unknown floods
+// incur zero OpsDigest/StateDigest calls.
+func (s *Server) snapshotForDepletedAuth(snap *authoritySnapshot) *authoritySnapshot {
+	if snap == nil || s.cfg.Store == nil {
+		return snap
+	}
+	nowMs := s.cfg.Clock.Now()
+	if !s.snapshotPossiblyStale(snap) {
+		prev := s.lastDepletedCheckMs.Load()
+		last := max(snap.builtAtMs, prev)
+		if nowMs <= last || nowMs-last < depletedSnapshotRefreshInterval.Milliseconds() {
+			return snap
+		}
+		if !s.lastDepletedCheckMs.CompareAndSwap(prev, nowMs) {
+			return snap
+		}
+	}
+	fresh, err := s.snapshot(nowMs)
+	if err != nil {
+		return snap
+	}
+	return fresh
+}
+
+// cachedCredentialKnown checks whether the request presents a credential that
+// is known in the in-memory chain state or authoritySnapshot. When the cached
+// snapshot misses, it refreshes via singleflight only if cheap O(1) signals
+// indicate store mutations (new ops/AUMs/secrets) or the bounded periodic
+// interval elapsed, so new devices, unsuspended users, and newly registered
+// nodes behind an exhausted NAT/CDN IP are not stuck behind 429 while steady-
+// state unknown-credential floods never touch OpsDigest. Returns true when no
+// snapshot has been built yet so cold-start legitimate requests are never
+// dropped.
+func (s *Server) cachedCredentialKnown(r *http.Request, allowBearer, checkSubToken bool, rawSubToken string) bool {
+	if checkSubToken {
+		if len(rawSubToken) != subTokenEncodedLen {
+			return false
+		}
+		snap := s.cachedSnapshot()
+		if snap == nil {
+			return true
+		}
+		if _, _, ok := snap.matchSubToken(rawSubToken); ok {
+			return true
+		}
+		fresh := s.snapshotForDepletedAuth(snap)
+		if fresh == snap {
+			return false
+		}
+		_, _, ok := fresh.matchSubToken(rawSubToken)
+		return ok
+	}
+	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+		edPub, ok := r.TLS.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
+		if !ok || len(edPub) != ed25519.PublicKeySize {
+			return false
+		}
+		if s.cfg.Store != nil {
+			if head, hasHead := s.cfg.Store.ChainHead(); hasHead {
+				if cs, ok := s.cfg.Store.ChainState(head); ok {
+					kid := chain.KeyIDOf(chain.KeyTypeEd25519, edPub)
+					if _, rev := cs.Revoked(kid); !rev {
+						if kd, active := cs.Key(kid); active {
+							if kd.NotAfter == 0 || nowHLCFromMs(s.cfg.Clock.Now()) <= kd.NotAfter {
+								return true
+							}
+						}
+					}
+				}
+			}
+		}
+		snap := s.cachedSnapshot()
+		if snap == nil {
+			return true
+		}
+		if _, err := snap.matchNodeSignKey(edPub); err == nil {
+			return true
+		}
+		fresh := s.snapshotForDepletedAuth(snap)
+		if fresh == snap {
+			return false
+		}
+		_, err := fresh.matchNodeSignKey(edPub)
+		return err == nil
+	}
+	return allowBearer && s.cachedBearerKnown(r)
+}
+
+func (s *Server) cachedBearerKnown(r *http.Request) bool {
+	tok := parseBearerToken(r.Header.Get("Authorization"))
+	if len(tok) != bundleTokenEncodedLen {
+		return false
+	}
+	snap := s.cachedSnapshot()
+	if snap == nil {
+		return true
+	}
+	if _, ok := snap.matchBundleToken(tok); ok {
+		return true
+	}
+	fresh := s.snapshotForDepletedAuth(snap)
+	if fresh == snap {
+		return false
+	}
+	_, ok := fresh.matchBundleToken(tok)
+	return ok
 }
 
 // Start binds the TLS 1.3 HTTPS listener(s) and starts the peer sync loop.
@@ -595,6 +974,12 @@ func (s *Server) publicSubHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		class, endpoint := classifyRequestPath(nil, s.subPaths, listenerSub, rawRequestPath(r))
 		if class == routeClassSubscription {
+			if !s.tryAcquireInFlight() {
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			defer s.releaseInFlight()
 			s.handleGetSubscription(w, cloneRequestWithEndpoint(r, endpoint))
 			return
 		}
@@ -671,6 +1056,11 @@ func (s *Server) Close() error {
 		}
 		s.wg.Wait()
 		s.stopLeaseWake()
+		if s.seqStore != nil {
+			if cerr := s.seqStore.Close(); err == nil {
+				err = cerr
+			}
+		}
 	})
 	return err
 }
@@ -699,8 +1089,20 @@ func (s *Server) Handler() http.Handler {
 				s.handleNotFound(w, r)
 				return
 			}
+			if !s.tryAcquireInFlight() {
+				w.Header().Set("Retry-After", "1")
+				writeCBORError(w, sync.ErrUnavailable)
+				return
+			}
+			defer s.releaseInFlight()
 			mux.ServeHTTP(w, cloneRequestWithEndpoint(r, endpoint))
 		case routeClassSubscription:
+			if !s.tryAcquireInFlight() {
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			defer s.releaseInFlight()
 			s.handleGetSubscription(w, cloneRequestWithEndpoint(r, endpoint))
 		default:
 			s.site.ServeHTTP(w, r)
@@ -713,10 +1115,14 @@ func (s *Server) handleNotFound(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleSubmitOp(w http.ResponseWriter, r *http.Request) {
+	if depleted, retry := s.failedAuthDepleted(sync.EndpointSubmitOp, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); depleted && !s.cachedCredentialKnown(r, false, false, "") {
+		writeRateLimitedCBOR(w, retry)
+		return
+	}
 	caller, authErr := s.authenticateRequest(r, false)
 	if authErr != nil && !errors.Is(authErr, sync.ErrUnauthorized) {
 		if !errors.Is(authErr, sync.ErrUnavailable) {
-			if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
+			if ok, retry := s.allowFailedAuth(sync.EndpointSubmitOp, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
 				writeRateLimitedCBOR(w, retry)
 				return
 			}
@@ -731,7 +1137,7 @@ func (s *Server) handleSubmitOp(w http.ResponseWriter, r *http.Request) {
 		switch caller.Role {
 		case sync.CallerAdmin, sync.CallerPeerAuthority:
 		case sync.CallerAnonymous:
-			if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
+			if ok, retry := s.allowFailedAuth(sync.EndpointSubmitOp, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
 				writeRateLimitedCBOR(w, retry)
 				return
 			}
@@ -742,12 +1148,19 @@ func (s *Server) handleSubmitOp(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if _, hasHead := s.cfg.Store.ChainHead(); hasHead || r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
-		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
+		if ok, retry := s.allowFailedAuth(sync.EndpointSubmitOp, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
 			writeRateLimitedCBOR(w, retry)
 			return
 		}
 		writeCBORError(w, authErr)
 		return
+	} else {
+		// Bootstrap window (!hasHead with client cert): enforce pre-auth rate
+		// limiting BEFORE reading up to 256 KiB or verifying CBOR/Ed25519.
+		if ok, retry := s.allowFailedAuth(sync.EndpointSubmitOp, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
+			writeRateLimitedCBOR(w, retry)
+			return
+		}
 	}
 	if r.Method != http.MethodPost {
 		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed})
@@ -765,10 +1178,6 @@ func (s *Server) handleSubmitOp(w http.ResponseWriter, r *http.Request) {
 	if authErr != nil {
 		var ok bool
 		if caller, ok = s.authenticateBootstrapSubmitOp(r, body); !ok {
-			if allowed, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !allowed {
-				writeRateLimitedCBOR(w, retry)
-				return
-			}
 			writeCBORError(w, authErr)
 			return
 		}
@@ -850,17 +1259,52 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		writeCBORError(w, &sync.Error{Code: sync.CodeBadFormat, HTTPStatus: http.StatusMethodNotAllowed})
 		return
 	}
-	caller, _ := s.authenticateRequest(r, false)
+	host := remoteHost(r.RemoteAddr)
+	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+		if ok, retry := s.allowAnonymousHealth(host); !ok {
+			writeRateLimitedCBOR(w, retry)
+			return
+		}
+		b, err := s.auth.Health(sync.Caller{Role: sync.CallerAnonymous}).Encode()
+		if err != nil {
+			writeCBORError(w, err)
+			return
+		}
+		writeCBORRaw(w, sync.HTTPStatusOK, b)
+		return
+	}
+	if depleted, retry := s.failedAuthDepleted(sync.EndpointHealth, "health-ip", "health-subnet", host); depleted && !s.cachedCredentialKnown(r, false, false, "") {
+		writeRateLimitedCBOR(w, retry)
+		return
+	}
+	caller, authErr := s.authenticateRequest(r, false)
+	if authErr != nil || caller.Role == sync.CallerAnonymous {
+		if ok, retry := s.allowFailedAuth(sync.EndpointHealth, "health-ip", "health-subnet", host); !ok {
+			writeRateLimitedCBOR(w, retry)
+			return
+		}
+		b, err := s.auth.Health(sync.Caller{Role: sync.CallerAnonymous}).Encode()
+		if err != nil {
+			writeCBORError(w, err)
+			return
+		}
+		writeCBORRaw(w, sync.HTTPStatusOK, b)
+		return
+	}
 	res := s.auth.HandleHealthRawResult(caller)
 	setRetryAfter(w, res.Status, res.RetryAfter)
 	writeCBORRaw(w, res.Status, res.Body)
 }
 
 func (s *Server) handleCBORPost(w http.ResponseWriter, r *http.Request, maxBytes int, fn func(sync.Caller, []byte) sync.RawResult) {
+	if depleted, retry := s.failedAuthDepleted(sync.EndpointSubmitOp, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); depleted && !s.cachedCredentialKnown(r, false, false, "") {
+		writeRateLimitedCBOR(w, retry)
+		return
+	}
 	caller, authErr := s.authenticateRequest(r, false)
 	if authErr != nil {
 		if !errors.Is(authErr, sync.ErrUnavailable) {
-			if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
+			if ok, retry := s.allowFailedAuth(sync.EndpointSubmitOp, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
 				writeRateLimitedCBOR(w, retry)
 				return
 			}
@@ -871,7 +1315,7 @@ func (s *Server) handleCBORPost(w http.ResponseWriter, r *http.Request, maxBytes
 	switch caller.Role {
 	case sync.CallerAdmin, sync.CallerPeerAuthority:
 	case sync.CallerAnonymous:
-		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
+		if ok, retry := s.allowFailedAuth(sync.EndpointSubmitOp, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); !ok {
 			writeRateLimitedCBOR(w, retry)
 			return
 		}
@@ -911,6 +1355,11 @@ func (s *Server) handleGetBundleChallenge(w http.ResponseWriter, r *http.Request
 	// Authenticate first when a bearer token is present so known active
 	// devices are not blocked by unrelated strangers exhausting the IP or
 	// subnet failed-auth budget. Only missing or invalid tokens charge them.
+	host := remoteHost(r.RemoteAddr)
+	if depleted, retry := s.failedAuthDepleted(sync.EndpointGetBundleChallengePreAuth, "ip", "subnet", host); depleted && !s.cachedBearerKnown(r) {
+		writeRateLimitedCBOR(w, retry)
+		return
+	}
 	var (
 		dev     *deviceAuth
 		authErr error = sync.ErrUnauthorized
@@ -923,7 +1372,7 @@ func (s *Server) handleGetBundleChallenge(w http.ResponseWriter, r *http.Request
 		}
 	}
 	if authErr != nil {
-		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "ip", "subnet", remoteHost(r.RemoteAddr)); !ok {
+		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "ip", "subnet", host); !ok {
 			writeRateLimitedCBOR(w, retry)
 			return
 		}
@@ -1003,6 +1452,11 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 	// Authenticate first when credentials are presented so known active
 	// devices, nodes, peer authorities, and admins are not blocked by
 	// unrelated strangers exhausting the IP or subnet failed-auth budget.
+	host := remoteHost(r.RemoteAddr)
+	if depleted, retry := s.failedAuthDepleted(sync.EndpointGetBundle, "bundle-ip", "bundle-subnet", host); depleted && !s.cachedCredentialKnown(r, true, false, "") {
+		writeRateLimitedCBOR(w, retry)
+		return
+	}
 	var (
 		caller  sync.Caller
 		dev     *deviceAuth
@@ -1016,7 +1470,7 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if authErr != nil {
-		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "bundle-ip", "bundle-subnet", remoteHost(r.RemoteAddr)); !ok {
+		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundle, "bundle-ip", "bundle-subnet", host); !ok {
 			writeRateLimitedCBOR(w, retry)
 			return
 		}
@@ -1026,7 +1480,7 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 	switch caller.Role {
 	case sync.CallerNode, sync.CallerPeerAuthority, sync.CallerDevice, sync.CallerAdmin:
 	case sync.CallerAnonymous:
-		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundleChallengePreAuth, "bundle-ip", "bundle-subnet", remoteHost(r.RemoteAddr)); !ok {
+		if ok, retry := s.allowFailedAuth(sync.EndpointGetBundle, "bundle-ip", "bundle-subnet", host); !ok {
 			writeRateLimitedCBOR(w, retry)
 			return
 		}
@@ -1114,6 +1568,10 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := s.serveGetBundle(r.Context(), req)
 	if err != nil {
+		var se *sync.Error
+		if errors.As(err, &se) && se.RetryAfter > 0 {
+			w.Header().Set("Retry-After", fmt.Sprintf("%d", se.RetryAfter))
+		}
 		writeCBORError(w, err)
 		return
 	}
@@ -1217,7 +1675,7 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 	notAfterHLC := hlc.New(nowMs+s.cfg.BundleTTL.Milliseconds(), 0).Uint64()
 
 	ost, err := s.cfg.Store.OplogStateSnapshot(hlc.New(nowMs, 0))
-	if err != nil {
+	if err != nil || ost == nil {
 		return nil, sync.ErrUnavailable
 	}
 
@@ -1225,6 +1683,7 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 	if err := checkAudienceStatus(ost, req.Audience); err != nil {
 		return nil, err
 	}
+	s.pruneAudienceSeq(ost, opsDig)
 
 	// Look up the winning valid AuthorityList op (ADR-0042, spec §4.8). If a
 	// future-dated op crossed into now + MaxFutureMs without changing head or
@@ -1256,15 +1715,31 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 		}, nil
 	}
 
+	releaseCompile, ok := s.acquireCompileSlot(ctx)
+	if !ok {
+		return nil, &sync.Error{
+			Code:       sync.CodeUnavailable,
+			HTTPStatus: http.StatusServiceUnavailable,
+			RetryAfter: 1,
+		}
+	}
+	defer releaseCompile()
+
 	chainPath, err := s.cfg.Store.ChainPath(head)
 	if err != nil {
 		return nil, err
 	}
 	chainState, _ := s.cfg.Store.ChainState(head)
 
-	// §4.4 rule 3: monotonic Seq across authorities.
+	// §4.4 rule 3: monotonic Seq across authorities and restarts.
 	s.mu.Lock()
-	seq := max(s.lastSeq[audKey], req.KnownSeq) + 1
+	floor := max(s.lastSeq[audKey], s.firstSeq[audKey], req.KnownSeq)
+	if floor >= math.MaxInt64 {
+		s.mu.Unlock()
+		return nil, sync.ErrBadValue
+	}
+	seq := floor + 1
+	epoch := s.bundleEpoch
 	s.lastSeq[audKey] = seq
 	sec := s.secrets
 	secVer := s.secretsVer
@@ -1339,24 +1814,41 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 	if err != nil {
 		return nil, err
 	}
+	// A refresh or rotation during compilation must not repopulate
+	// invalidated freshness metadata or return stale secrets. A concurrent
+	// op is harmless: the response carries the old digest, so the next poll
+	// recompiles.
 	s.mu.Lock()
-	changed := false
-	if s.secretsVer == secVer {
-		curIssued, hasCur := s.firstIssuedAt[audKey]
-		if _, ok := s.firstSeq[audKey]; !ok || !hasCur || (curIssued == firstIssuedAt && !bundleFresh(nowMs, curIssued, halfTTLMs)) {
-			s.firstSeq[audKey] = seq
-			s.firstIssuedAt[audKey] = nowMs
-			changed = true
+	if s.secretsVer != secVer || s.bundleEpoch != epoch || s.lastSeq[audKey] < seq {
+		s.mu.Unlock()
+		return nil, sync.ErrUnavailable
+	}
+	if s.cfg.DataDir != "" {
+		s.queueLastSeqUpsertLocked(audKey, seq)
+	}
+
+	curIssued, hasCur := s.firstIssuedAt[audKey]
+	if _, ok := s.firstSeq[audKey]; !ok || !hasCur || (curIssued == firstIssuedAt && !bundleFresh(nowMs, curIssued, halfTTLMs)) {
+		s.firstSeq[audKey] = seq
+		s.firstIssuedAt[audKey] = nowMs
+		if s.cfg.DataDir != "" {
+			s.queueFirstSeqUpsertLocked(audKey, seq, nowMs)
 		}
 	}
 	var ver uint64
-	if changed && s.cfg.DataDir != "" {
+	if s.cfg.DataDir != "" {
 		s.firstSeqVer++
 		ver = s.firstSeqVer
 	}
 	s.mu.Unlock()
-	if changed && s.cfg.DataDir != "" {
+	if s.cfg.DataDir != "" {
 		s.persistFirstSeq(ver)
+		s.metaMu.Lock()
+		durable := s.persistedVer >= ver
+		s.metaMu.Unlock()
+		if !durable && s.seqStore.persistFloor(audKey, seq) != nil {
+			return nil, sync.ErrUnavailable
+		}
 	}
 	return &sync.GetBundleResponse{
 		Version:   sync.ProtocolVersion,
@@ -1445,6 +1937,11 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 		s.rejectSubscription(w, r, http.StatusNotFound, "not found")
 		return
 	}
+	if depleted, retry := s.failedAuthDepleted(sync.EndpointGetSubscription, "ip", "subnet", remoteHost(r.RemoteAddr)); depleted && !s.cachedCredentialKnown(r, false, true, token) {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
+		http.Error(w, "rate limited", http.StatusTooManyRequests)
+		return
+	}
 
 	nowMs := s.cfg.Clock.Now()
 	var (
@@ -1465,7 +1962,7 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 				s.rejectSubscription(w, r, http.StatusNotFound, "not found")
 				return
 			}
-			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			s.rejectSubscription(w, r, http.StatusServiceUnavailable, "service unavailable")
 			return
 		}
 		var matched bool
@@ -1515,6 +2012,39 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Only the default compiler has a cache identity that includes the
+	// compiled state, credential grace, timers and local compile inputs.
+	// Look up a validator only after authenticating and charging the token.
+	validatorKey := subValidatorKey{string(userID), string(devID), format}
+	currentCompiler := func() *cachedBundleCompiler {
+		dc, ok := s.cfg.Compiler.(*DefaultCompiler)
+		if !ok || compiled == nil {
+			return nil
+		}
+		entry := dc.cachedBC.Load()
+		if entry.matches(compilerKey(compiled, snap.secrets, nowMs), dc.Overlay, dc.ProbeSink, nowMs/1000) {
+			return entry
+		}
+		return nil
+	}
+	if inm := r.Header.Get("If-None-Match"); inm != "" {
+		if entry := currentCompiler(); entry != nil {
+			if tag, ok := entry.validators.Load(validatorKey); ok && ifNoneMatchMatches(inm, tag.(string)) {
+				s.setSubscriptionHeaders(w, tag.(string))
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+		}
+	}
+
+	releaseCompile, ok := s.acquireCompileSlot(r.Context())
+	if !ok {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	defer releaseCompile()
+
 	body, ct, err := s.cfg.Compiler.CompileSubscription(r.Context(), SubscriptionRequest{
 		NetworkID:     s.cfg.NetworkID,
 		UserID:        userID,
@@ -1543,10 +2073,10 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 	}
 
 	etag := subscriptionETag(body)
-	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", "private, no-store")
-	w.Header().Set("Vary", "Authorization")
-	w.Header().Set("Profile-Update-Interval", strconv.Itoa(s.cfg.SubscriptionUpdateIntervalHours))
+	if entry := currentCompiler(); entry != nil {
+		entry.validators.Store(validatorKey, etag)
+	}
+	s.setSubscriptionHeaders(w, etag)
 	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
@@ -1554,6 +2084,13 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", ct)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
+}
+
+func (s *Server) setSubscriptionHeaders(w http.ResponseWriter, etag string) {
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("Vary", "Authorization")
+	w.Header().Set("Profile-Update-Interval", strconv.Itoa(s.cfg.SubscriptionUpdateIntervalHours))
 }
 
 func subscriptionETag(body []byte) string {
@@ -1728,21 +2265,46 @@ type nodeOpCache struct {
 }
 
 type seatProjKey struct {
-	head       chain.Hash
-	opsDigest  crypto.Hash
-	opCount    uint64
-	stateDig   crypto.Hash
-	nowUnixSec int64
+	head      chain.Hash
+	opsDigest crypto.Hash
+	opCount   uint64
+	stateDig  crypto.Hash
 }
 
 type seatProjCache struct {
-	key  seatProjKey
-	proj *oplog.SeatProjection
+	key           seatProjKey
+	minSec        uint64
+	validUntilSec uint64 // earliest SeatNotAfter > minSec, or 0 if none
+	proj          *oplog.SeatProjection
 }
 
-// seatProjectionCached evaluates oplog.Evaluator.Seats() over the full store
-// and caches the result until chain head, ops digest, op count, state digest,
-// or the Unix second (for SeatNotAfter expiry) changes. External subscription
+func seatNextExpirySec(ost *oplog.State, nowSec uint64) uint64 {
+	if ost == nil {
+		return 0
+	}
+	var earliest uint64
+	for ek, fields := range ost.Entities {
+		if ek.Type != oplog.EntitySeatLease || ost.Revoked[ek] {
+			continue
+		}
+		raw, ok := fields[oplog.SeatNotAfter]
+		if !ok {
+			continue
+		}
+		var na uint64
+		if cbor.Unmarshal(raw, &na) != nil || na <= nowSec {
+			continue
+		}
+		if earliest == 0 || na < earliest {
+			earliest = na
+		}
+	}
+	return earliest
+}
+
+// seatProjectionCached evaluates oplog.Evaluator.Seats() over the store and
+// caches the result until chain head, ops digest, op count, state digest, or
+// the nearest SeatNotAfter expiry boundary changes. External subscription
 // snapshots are never cached here and are fetched live in gatewaySeats.
 func (s *Server) seatProjectionCached(head chain.Hash, opsDig crypto.Hash, opCount uint64, nowMs int64, chainPath [][]byte) (*oplog.SeatProjection, error) {
 	now := hlc.New(nowMs, 0)
@@ -1750,25 +2312,31 @@ func (s *Server) seatProjectionCached(head chain.Hash, opsDig crypto.Hash, opCou
 	if err != nil {
 		return nil, sync.ErrUnavailable
 	}
-	nowUnixSec := nowMs / 1000
-	if nowUnixSec < 0 {
-		nowUnixSec = 0
+	var nowSec uint64
+	if nowMs > 0 {
+		nowSec = uint64(nowMs / 1000)
 	}
 	key := seatProjKey{
-		head:       head,
-		opsDigest:  opsDig,
-		opCount:    opCount,
-		stateDig:   stateDig,
-		nowUnixSec: nowUnixSec,
+		head:      head,
+		opsDigest: opsDig,
+		opCount:   opCount,
+		stateDig:  stateDig,
 	}
 
 	s.seatProjMu.Lock()
-	if c := s.seatProjCache; c != nil && c.key == key {
+	if c := s.seatProjCache; c != nil && c.key == key &&
+		nowSec >= c.minSec && (c.validUntilSec == 0 || nowSec < c.validUntilSec) {
 		proj := c.proj
 		s.seatProjMu.Unlock()
 		return proj, nil
 	}
 	s.seatProjMu.Unlock()
+
+	ost, err := s.cfg.Store.OplogStateSnapshot(now)
+	if err != nil || ost == nil {
+		return nil, sync.ErrUnavailable
+	}
+	validUntilSec := seatNextExpirySec(ost, nowSec)
 
 	ch := chain.New()
 	for i, raw := range chainPath {
@@ -1789,7 +2357,12 @@ func (s *Server) seatProjectionCached(head chain.Hash, opsDig crypto.Hash, opCou
 	if hasHead && errOps == nil && errState == nil &&
 		headAfter == head && opsDigAfter == opsDig && opCountAfter == opCount && stateDigAfter == stateDig {
 		s.seatProjMu.Lock()
-		s.seatProjCache = &seatProjCache{key: key, proj: proj}
+		s.seatProjCache = &seatProjCache{
+			key:           key,
+			minSec:        nowSec,
+			validUntilSec: validUntilSec,
+			proj:          proj,
+		}
 		s.seatProjMu.Unlock()
 	}
 	return proj, nil
@@ -2272,7 +2845,7 @@ func writeCBORError(w http.ResponseWriter, err error) {
 const (
 	firstSeqFileName    = "first_seq.json"
 	firstSeqFileVersion = 1
-	maxFirstSeqFileSize = 16 << 20
+	maxFirstSeqFileSize = 128 << 20 // allow legacy files beyond the old 16 MiB read cap
 )
 
 type persistedFirstSeq struct {
@@ -2343,69 +2916,38 @@ func compileConfigDigest(c Compiler) string {
 	return "default:" + hex.EncodeToString(sum[:])
 }
 
-func loadFirstSeqFile(path string, netID chain.Hash, cfgDigest, secDigest string, bundleTTLMs int64, log *slog.Logger) (map[string]uint64, map[string]int64) {
-	emptySeq := make(map[string]uint64)
-	emptyIssued := make(map[string]int64)
-	f, err := os.Open(path) //nolint:gosec // G304: authority-configured DataDir path
+func loadFirstSeqFile(path string) (*persistedFirstSeq, error) {
+	f, err := os.Open(path) //nolint:gosec // configured authority directory
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			log.Warn("authority: open first_seq file failed", "path", path, "err", err)
-		}
-		return emptySeq, emptyIssued
+		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-
-	data, err := io.ReadAll(io.LimitReader(f, maxFirstSeqFileSize+1))
-	if err != nil {
-		log.Warn("authority: read first_seq file failed", "path", path, "err", err)
-		return emptySeq, emptyIssued
-	}
-	if len(data) > maxFirstSeqFileSize {
-		log.Warn("authority: first_seq file too large, ignoring", "path", path)
-		return emptySeq, emptyIssued
-	}
 	var st persistedFirstSeq
-	if err := json.Unmarshal(data, &st); err != nil {
-		log.Warn("authority: decode first_seq file failed, ignoring", "path", path, "err", err)
-		return emptySeq, emptyIssued
+	dec := json.NewDecoder(io.LimitReader(f, maxFirstSeqFileSize+1))
+	if err := dec.Decode(&st); err != nil {
+		return nil, err
 	}
-	if st.Version != firstSeqFileVersion {
-		log.Warn("authority: unexpected first_seq file version, ignoring", "path", path, "version", st.Version)
-		return emptySeq, emptyIssued
+	if st.Version != firstSeqFileVersion || dec.Decode(new(any)) != io.EOF {
+		return nil, errors.New("authority: invalid legacy sequence file")
 	}
-	if st.NetworkID != hex.EncodeToString(netID[:]) {
-		log.Warn("authority: first_seq network_id mismatch, ignoring", "path", path)
-		return emptySeq, emptyIssued
+	if info, err := f.Stat(); err != nil || info.Size() > maxFirstSeqFileSize {
+		return nil, errors.New("authority: invalid legacy sequence file size")
 	}
-	if st.ConfigDigest != cfgDigest {
-		log.Info("authority: compile config changed, resetting persisted first_seq", "path", path)
-		return emptySeq, emptyIssued
-	}
-	if st.SecretsDigest != secDigest {
-		log.Info("authority: secrets changed, resetting persisted first_seq", "path", path)
-		return emptySeq, emptyIssued
-	}
-	if st.BundleTTLMs != bundleTTLMs {
-		log.Info("authority: bundle_ttl changed, resetting persisted first_seq", "path", path)
-		return emptySeq, emptyIssued
-	}
-	if st.FirstSeq == nil {
-		return emptySeq, emptyIssued
-	}
-	if st.FirstIssuedAt == nil {
-		return maps.Clone(st.FirstSeq), emptyIssued
-	}
-	return maps.Clone(st.FirstSeq), maps.Clone(st.FirstIssuedAt)
+	return &st, nil
 }
 
-// persistFirstSeq ensures the on-disk first_seq file reflects at least ver
+// persistFirstSeq ensures the on-disk SQLite seqStore reflects at least ver
 // before returning. Concurrent callers coalesce via group commit: at most one
-// goroutine snapshots, marshals, and atomically writes+fsyncs the latest map
-// at a time, while callers whose ver is covered by that snapshot wait for it
-// to finish (preserving durability before the response is sent).
+// goroutine drains the dirty delta and commits a single SQLite transaction
+// (O(batch size)), while callers whose ver is covered by that batch wait for
+// it to finish (preserving durability before the response is sent).
 //
-// Write failures follow the existing best-effort contract: a warning is logged
-// and callers covered by the failed attempt return without spinning.
+// Write failures follow the existing best-effort contract: a warning is logged,
+// unpersisted deltas are re-queued so a later retry does not lose updates, and
+// callers covered by the failed attempt return without spinning.
 func (s *Server) persistFirstSeq(ver uint64) {
 	s.metaMu.Lock()
 	if s.metaCond == nil {
@@ -2426,15 +2968,22 @@ func (s *Server) persistFirstSeq(ver uint64) {
 		}
 		s.persistActive = true
 		s.persistTarget = ver
-		writeFn := s.writeFirstSeqFn
+		writeFn := s.writeSeqBatchFn
 		s.metaMu.Unlock()
 
-		// Snapshot outside metaMu so lock ordering stays independent of mu.
+		// Drain only the pending delta outside metaMu so lock ordering stays
+		// independent of mu and work is O(batch size) rather than O(total devices).
 		s.mu.Lock()
 		target := s.firstSeqVer
-		seqSnap := maps.Clone(s.firstSeq)
-		issuedSnap := maps.Clone(s.firstIssuedAt)
-		secDigest := s.secretsDigest
+		batch := seqBatch{
+			clearFirst: s.pendingClearFirst,
+			secDigest:  s.secretsDigest,
+			upserts:    s.pendingSeqUpserts,
+			deletes:    s.pendingSeqDeletes,
+		}
+		s.pendingClearFirst = false
+		s.pendingSeqUpserts = make(map[string]seqRowUpdate)
+		s.pendingSeqDeletes = make(map[string]struct{})
 		s.mu.Unlock()
 
 		s.metaMu.Lock()
@@ -2443,7 +2992,54 @@ func (s *Server) persistFirstSeq(ver uint64) {
 		}
 		s.metaMu.Unlock()
 
-		err := s.writeFirstSeqSnapshot(seqSnap, issuedSnap, secDigest, writeFn)
+		var err error
+		if !batch.empty() {
+			err = s.applySeqBatch(batch, writeFn)
+			if err != nil {
+				// Re-queue failed delta under newer changes so a future retry persists it.
+				s.mu.Lock()
+				newerClear := s.pendingClearFirst
+				s.pendingClearFirst = newerClear || batch.clearFirst
+				if s.pendingSeqUpserts == nil {
+					s.pendingSeqUpserts = make(map[string]seqRowUpdate)
+				}
+				if s.pendingSeqDeletes == nil {
+					s.pendingSeqDeletes = make(map[string]struct{})
+				}
+				for k, u := range batch.upserts {
+					if _, del := s.pendingSeqDeletes[k]; del {
+						continue
+					}
+					if cur, exists := s.pendingSeqUpserts[k]; exists {
+						if !cur.hasFirst && u.hasFirst && !newerClear {
+							cur.hasFirst = true
+							cur.firstSeq = u.firstSeq
+							cur.firstIssuedAt = u.firstIssuedAt
+						}
+						if u.hasLast && (!cur.hasLast || u.lastSeq > cur.lastSeq) {
+							cur.hasLast = true
+							cur.lastSeq = u.lastSeq
+						}
+						s.pendingSeqUpserts[k] = cur
+					} else {
+						if newerClear {
+							u.hasFirst = false
+							u.firstSeq = 0
+							u.firstIssuedAt = 0
+						}
+						if u.hasFirst || u.hasLast {
+							s.pendingSeqUpserts[k] = u
+						}
+					}
+				}
+				for k := range batch.deletes {
+					if _, up := s.pendingSeqUpserts[k]; !up {
+						s.pendingSeqDeletes[k] = struct{}{}
+					}
+				}
+				s.mu.Unlock()
+			}
+		}
 
 		s.metaMu.Lock()
 		if err == nil && target > s.persistedVer {
@@ -2459,65 +3055,20 @@ func (s *Server) persistFirstSeq(ver uint64) {
 	s.metaMu.Unlock()
 }
 
-func (s *Server) writeFirstSeqSnapshot(snap map[string]uint64, issuedSnap map[string]int64, secDigest string, writeFn func(path string, data []byte) error) error {
-	path := filepath.Join(s.cfg.DataDir, firstSeqFileName)
-	data, err := json.Marshal(persistedFirstSeq{
-		Version:       firstSeqFileVersion,
-		NetworkID:     hex.EncodeToString(s.cfg.NetworkID[:]),
-		ConfigDigest:  s.compileConfigDigest,
-		SecretsDigest: secDigest,
-		BundleTTLMs:   s.cfg.BundleTTL.Milliseconds(),
-		FirstSeq:      snap,
-		FirstIssuedAt: issuedSnap,
-	})
-	if err != nil {
-		s.log.Warn("authority: marshal first_seq failed", "err", err)
-		return err
+func (s *Server) applySeqBatch(batch seqBatch, writeFn func(batch seqBatch) error) error {
+	if writeFn != nil {
+		if err := writeFn(batch); err != nil {
+			s.log.Warn("authority: persist first_seq failed", "err", err)
+			return err
+		}
+		return nil
 	}
-	if writeFn == nil {
-		writeFn = writeFileAtomic0600
+	if s.seqStore == nil {
+		return nil
 	}
-	if err := writeFn(path, data); err != nil {
-		s.log.Warn("authority: persist first_seq failed", "path", path, "err", err)
+	if err := s.seqStore.ApplyBatch(batch); err != nil {
+		s.log.Warn("authority: persist first_seq failed", "path", s.seqStore.path, "err", err)
 		return err
 	}
 	return nil
-}
-
-func writeFileAtomic0600(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".first_seq-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return privfile.SyncDir(dir)
 }

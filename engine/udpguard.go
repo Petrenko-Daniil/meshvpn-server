@@ -78,14 +78,15 @@ func (g *udpGuard) RoutedPacketConnection(ctx context.Context, conn N.PacketConn
 }
 
 // isBlocked reports whether a is a destination clients never reach.
-// IPv4-mapped addresses are checked in both forms.
+// IPv4-mapped addresses are checked in both forms and zoned addresses are
+// rejected outright.
 func (g *udpGuard) isBlocked(a netip.Addr) bool {
-	if !a.IsValid() {
+	if !a.IsValid() || a.Zone() != "" {
 		return true
 	}
-	a = a.WithZone("") // a zoned address matches no prefix
+	unmapped := a.Unmap()
 	for _, p := range g.blocked {
-		if p.Contains(a) || p.Contains(a.Unmap()) {
+		if p.Contains(a) || p.Contains(unmapped) {
 			return true
 		}
 	}

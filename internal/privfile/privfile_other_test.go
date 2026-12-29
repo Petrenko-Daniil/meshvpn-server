@@ -96,3 +96,24 @@ func TestSyncDir(t *testing.T) {
 		t.Fatal("SyncDir(missing dir) returned nil, want error")
 	}
 }
+
+func TestMkdirAllRestrictsMode(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // test setup
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil { //nolint:gosec // test setup
+		t.Fatal(err)
+	}
+	if err := MkdirAll(dir); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	st, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o700 {
+		t.Fatalf("MkdirAll mode = %04o, want 0700", st.Mode().Perm())
+	}
+}

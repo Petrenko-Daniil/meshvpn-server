@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -385,6 +386,117 @@ func TestRebuildRetriesCollidingLoopbackPorts(t *testing.T) {
 				if attempts != 1 {
 					t.Fatalf("attempts = %d, want 1 (no retry for unrelated listener)", attempts)
 				}
+			}
+		})
+	}
+}
+
+func TestKillRemovedSessionsLocked(t *testing.T) {
+	t.Parallel()
+	fb := &faultBackend{}
+	a := &Adapter{srv: fb, hasApplied: true}
+
+	credKeep := node.Credential{Password: "keep"}
+	credDrop := node.Credential{Password: "drop"}
+	credOld := node.Credential{Password: "old"}
+	credNew := node.Credential{Password: "new"}
+	credMoved := node.Credential{Password: "moved"}
+	credRemovedInbound := node.Credential{Password: "gone"}
+
+	userKeep := strings.Repeat("a", 32) + ":0"
+	userDrop := strings.Repeat("b", 32) + ":0"
+	userChange := strings.Repeat("c", 32) + ":0"
+	userMoveFrom := strings.Repeat("d", 32) + ":0"
+	userMoveTo := strings.Repeat("e", 32) + ":0"
+
+	mkKeep := meshboxUserKey(userKeep, credKeep)
+	mkDrop := meshboxUserKey(userDrop, credDrop)
+	mkChange := meshboxUserKey(userChange, credOld)
+	mkMoved := meshboxUserKey(userMoveFrom, credMoved)
+	mkRemovedInbound := meshboxUserKey(userKeep, credRemovedInbound)
+
+	peerKeepID := strings.Repeat("1", 64)
+	peerDropID := strings.Repeat("2", 64)
+	peerChangeID := strings.Repeat("3", 64)
+
+	a.activeCredKeys = map[string]map[string]map[string]node.Credential{
+		"in1": {
+			userKeep:     {mkKeep: credKeep},
+			userDrop:     {mkDrop: credDrop},
+			userChange:   {mkChange: credOld},
+			userMoveFrom: {mkMoved: credMoved},
+		},
+		"in-removed": {
+			userKeep: {mkRemovedInbound: credRemovedInbound},
+		},
+	}
+	a.lastGood.Overlay = &node.Overlay{
+		Peers: []node.OverlayPeer{
+			{NodeID: peerKeepID, PublicKey: "pk-keep", AllowedAddrs: []netip.Prefix{netip.MustParsePrefix("100.64.0.2/32")}},
+			{NodeID: peerDropID, PublicKey: "pk-drop", AllowedAddrs: []netip.Prefix{netip.MustParsePrefix("100.64.0.3/32")}},
+			{NodeID: peerChangeID, PublicKey: "pk-old", AllowedAddrs: []netip.Prefix{netip.MustParsePrefix("100.64.0.4/32")}},
+		},
+	}
+
+	builtIn := []builtInbound{
+		{
+			desired: node.Inbound{Tag: "in1"},
+			credKeyMap: map[string]map[string]node.Credential{
+				userKeep:   {mkKeep: credKeep},
+				userChange: {mkChange: credNew},
+				userMoveTo: {mkMoved: credMoved},
+			},
+		},
+	}
+	newOverlay := &node.Overlay{
+		Peers: []node.OverlayPeer{
+			{NodeID: peerKeepID, PublicKey: "pk-keep", AllowedAddrs: []netip.Prefix{netip.MustParsePrefix("100.64.0.2/32")}},
+			{NodeID: peerChangeID, PublicKey: "pk-new", AllowedAddrs: []netip.Prefix{netip.MustParsePrefix("100.64.0.4/32")}},
+		},
+	}
+
+	a.killRemovedSessionsLocked(builtIn, newOverlay)
+
+	want := []string{
+		mkDrop,
+		mkChange,
+		mkMoved,
+		mkRemovedInbound,
+		overlayPeerKey(peerDropID),
+		overlayPeerKey(peerChangeID),
+	}
+	got := slices.Clone(fb.killed)
+	slices.Sort(want)
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("killed = %v, want %v", got, want)
+	}
+}
+
+func BenchmarkKillRemovedSessionsLocked(b *testing.B) {
+	for _, n := range []int{100, 1000, 2000, 5000} {
+		b.Run(fmt.Sprintf("users=%d", n), func(b *testing.B) {
+			oldUsers := make(map[string]map[string]node.Credential, n)
+			newUsers := make(map[string]map[string]node.Credential, n-1)
+			for i := range n {
+				uk := fmt.Sprintf("%032x:0", i)
+				c := node.Credential{Password: fmt.Sprintf("pw-%d", i)}
+				mk := meshboxUserKey(uk, c)
+				oldUsers[uk] = map[string]node.Credential{mk: c}
+				if i != n-1 {
+					newUsers[uk] = map[string]node.Credential{mk: c}
+				}
+			}
+			fb := &faultBackend{}
+			a := &Adapter{
+				srv:            fb,
+				activeCredKeys: map[string]map[string]map[string]node.Credential{"in1": oldUsers},
+			}
+			builtIn := []builtInbound{{desired: node.Inbound{Tag: "in1"}, credKeyMap: newUsers}}
+			b.ResetTimer()
+			for range b.N {
+				fb.killed = fb.killed[:0]
+				a.killRemovedSessionsLocked(builtIn, nil)
 			}
 		})
 	}

@@ -30,6 +30,7 @@ import (
 	"meshvpn.local/core/env"
 	"meshvpn.local/core/hlc"
 	corenode "meshvpn.local/core/node"
+	"meshvpn.local/core/oplog"
 	"meshvpn.local/core/sync"
 	"meshvpn.local/server/config"
 	"meshvpn.local/server/keys"
@@ -91,9 +92,13 @@ type Daemon struct {
 	authList        authorityListState
 	roundTimeout    time.Duration // defaults to authorityRoundTimeout; overridable in tests
 
-	rateLimitStreak  int
-	rateLimitBackoff time.Duration
-	rateLimitUntilMs int64
+	authBackoff map[string]*authorityRateLimit
+}
+
+type authorityRateLimit struct {
+	streak  int
+	backoff time.Duration
+	untilMs int64
 }
 
 const (
@@ -133,10 +138,11 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 		ps = probesink.NewServer(probesink.NewHandler(cfg.ProbeSink.Paths))
 	}
 	return &Daemon{
-		cfg:        cfg,
-		log:        cfg.Logger,
-		probeSrv:   ps,
-		activeKeys: make(map[uint64][bundle.NodeKeySize]byte),
+		cfg:         cfg,
+		log:         cfg.Logger,
+		probeSrv:    ps,
+		activeKeys:  make(map[uint64][bundle.NodeKeySize]byte),
+		authBackoff: make(map[string]*authorityRateLimit),
 	}, nil
 }
 
@@ -245,12 +251,21 @@ func (d *Daemon) nextWakeDelay() time.Duration {
 		}
 	}
 
+	nowMs := d.cfg.Clock.Now()
 	d.mu.Lock()
 	nextUnix := d.nextChangeUnix
 	skipNext := d.recomputeFailed || d.closed
-	retryUntilMs := d.rateLimitUntilMs
+	allBackedOffUntilMs := d.allAuthoritiesBackoffUntilLocked(nowMs)
 	d.mu.Unlock()
-	nowMs := d.cfg.Clock.Now()
+	if allBackedOffUntilMs > nowMs {
+		untilMs := allBackedOffUntilMs - nowMs
+		if rlDelay := time.Duration(untilMs) * time.Millisecond; rlDelay > delay {
+			delay = rlDelay
+		}
+	}
+	// Never let HTTP 429 backoff delay local K_N[g-1] expiration or user window
+	// recomputation: SyncOnce skips backed-off authorities while still running
+	// recomputeIfDue on time.
 	if !skipNext && nextUnix > 0 && nextUnix <= math.MaxInt64/1000 {
 		untilMs := nextUnix*1000 - nowMs
 		if untilMs < 10 {
@@ -260,49 +275,106 @@ func (d *Daemon) nextWakeDelay() time.Duration {
 			delay = time.Duration(untilMs) * time.Millisecond
 		}
 	}
-	if retryUntilMs > nowMs {
-		untilMs := retryUntilMs - nowMs
-		if rlDelay := time.Duration(untilMs) * time.Millisecond; rlDelay > delay {
-			delay = rlDelay
-		}
-	}
 	return delay
 }
 
-func (d *Daemon) recordSyncOutcome(err error) {
+func (d *Daemon) allAuthoritiesBackoffUntilLocked(nowMs int64) int64 {
+	if len(d.authBackoff) == 0 {
+		return 0
+	}
+	seen := make(map[string]struct{}, len(d.cfg.Authorities))
+	addKey := func(cand authorityCandidate) {
+		seen[authorityCandidateKey(cand)] = struct{}{}
+	}
+	for _, p := range d.cfg.Authorities {
+		addKey(authorityCandidate{peer: p})
+	}
+	addList := func(list *oplog.AuthorityList) {
+		if list == nil {
+			return
+		}
+		for _, c := range candidatesFromList(list, d.authList.lastChain, make(map[string]struct{})) {
+			addKey(c)
+		}
+	}
+	addList(d.authList.activeList)
+	addList(d.authList.fallbackList)
+
+	if len(seen) == 0 {
+		return 0
+	}
+	var earliest int64
+	for key := range seen {
+		st, ok := d.authBackoff[key]
+		if !ok || st.untilMs <= nowMs {
+			return 0
+		}
+		if earliest == 0 || st.untilMs < earliest {
+			earliest = st.untilMs
+		}
+	}
+	return earliest
+}
+
+func (d *Daemon) authorityRateLimitRemaining(key string, nowMs int64) (int, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if err == nil {
-		d.rateLimitStreak = 0
-		d.rateLimitBackoff = 0
-		d.rateLimitUntilMs = 0
-		return
+	st, ok := d.authBackoff[key]
+	if !ok || st.untilMs <= nowMs {
+		return 0, false
 	}
-	retryAfter, rateLimited := rateLimitRetryAfter(err)
-	if !rateLimited {
-		return
+	remMs := st.untilMs - nowMs
+	sec := int((remMs + 999) / 1000)
+	if sec < 1 {
+		sec = 1
+	}
+	return sec, true
+}
+
+func (d *Daemon) recordAuthorityRateLimit(key string, retryAfter int, nowMs int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.authBackoff == nil {
+		d.authBackoff = make(map[string]*authorityRateLimit)
+	}
+	st, ok := d.authBackoff[key]
+	if !ok {
+		st = &authorityRateLimit{}
+		d.authBackoff[key] = st
 	}
 	base := max(time.Duration(retryAfter)*time.Second, minRateLimitRetry)
 	pause := base
-	if d.rateLimitBackoff > 0 {
-		if d.rateLimitBackoff > maxRateLimitBackoff/2 {
+	if st.backoff > 0 {
+		if st.backoff > maxRateLimitBackoff/2 {
 			pause = maxRateLimitBackoff
-		} else if doubled := d.rateLimitBackoff * 2; doubled > pause {
+		} else if doubled := st.backoff * 2; doubled > pause {
 			pause = doubled
 		}
 	}
 	if pause > maxRateLimitBackoff {
 		pause = maxRateLimitBackoff
 	}
-	d.rateLimitStreak++
-	d.rateLimitBackoff = pause
-	nowMs := d.cfg.Clock.Now()
+	st.streak++
+	st.backoff = pause
 	pauseMs := pause.Milliseconds()
 	if nowMs > math.MaxInt64-pauseMs {
-		d.rateLimitUntilMs = math.MaxInt64
+		st.untilMs = math.MaxInt64
 	} else {
-		d.rateLimitUntilMs = nowMs + pauseMs
+		st.untilMs = nowMs + pauseMs
 	}
+	if len(d.authBackoff) > 64 {
+		for k, v := range d.authBackoff {
+			if k != key && v.untilMs <= nowMs {
+				delete(d.authBackoff, k)
+			}
+		}
+	}
+}
+
+func (d *Daemon) clearAuthorityRateLimit(key string) {
+	d.mu.Lock()
+	delete(d.authBackoff, key)
+	d.mu.Unlock()
 }
 
 func rateLimitRetryAfter(err error) (int, bool) {
@@ -394,7 +466,6 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 	ordered := d.orderedAuthorities(d.cfg.Clock.Now())
 	if len(ordered) == 0 {
 		err := errors.New("node: no authorities available")
-		d.recordSyncOutcome(err)
 		if rErr := d.recomputeIfDue(ctx); rErr != nil {
 			return rErr
 		}
@@ -406,12 +477,24 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 			d.recordTimedOutAuthorities(ordered, i)
 			return ctx.Err()
 		}
+		candKey := authorityCandidateKey(cand)
+		if retrySec, backedOff := d.authorityRateLimitRemaining(candKey, d.cfg.Clock.Now()); backedOff {
+			errs = append(errs, &sync.Error{
+				Code:       sync.CodeRateLimited,
+				HTTPStatus: sync.HTTPStatusTooManyRequests,
+				RetryAfter: retrySec,
+			})
+			continue
+		}
 		peer := cand.peer
 		resp, err := d.fetchBundle(ctx, cand, req)
 		if err != nil {
 			if ctx.Err() != nil {
 				d.recordTimedOutAuthorities(ordered, i+1)
 				return ctx.Err()
+			}
+			if retryAfter, rl := rateLimitRetryAfter(err); rl {
+				d.recordAuthorityRateLimit(candKey, retryAfter, d.cfg.Clock.Now())
 			}
 			errs = append(errs, err)
 			continue
@@ -425,16 +508,15 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 				errs = append(errs, fmt.Errorf("node: authority %s returned not_modified without local bundle", config.RedactURL(peer.URL)))
 				continue
 			}
+			d.clearAuthorityRateLimit(candKey)
 			d.recordAuthoritySuccess(cand, d.cfg.Clock.Now())
-			err := d.recomputeIfDue(ctx)
-			d.recordSyncOutcome(err)
-			return err
+			return d.recomputeIfDue(ctx)
 		case sync.BundleOK:
 			if err := d.processBundleFrom(ctx, resp, &cand); err != nil {
 				errs = append(errs, fmt.Errorf("node: bundle from %s: %w", config.RedactURL(peer.URL), err))
 				continue
 			}
-			d.recordSyncOutcome(nil)
+			d.clearAuthorityRateLimit(candKey)
 			return nil
 		default:
 			errs = append(errs, fmt.Errorf("node: unexpected GetBundle status %d from %s", resp.Status, config.RedactURL(peer.URL)))
@@ -442,8 +524,7 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 	}
 	d.clearTriedAuthorities()
 	joined := errors.Join(errs...)
-	d.recordSyncOutcome(joined)
-	// Even if all authorities are unreachable, enforce local K_N[g-1] and window expiry.
+	// Even if all authorities are unreachable or rate-limited, enforce local K_N[g-1] and window expiry.
 	if err := d.recomputeIfDue(ctx); err != nil {
 		return err
 	}
