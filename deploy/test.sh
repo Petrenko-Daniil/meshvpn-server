@@ -564,7 +564,7 @@ test_pending_files_uninstall() {
     --firewall nft >/dev/null
 
   local manifest
-  manifest="$(cat "${env_dir}/root/var/lib/meshd/.install-manifest")"
+  manifest="$(cat "${env_dir}/root/etc/meshd/.install-manifest")"
   assert_contains "$manifest" "network_id_file=/etc/meshd/network_id" "manifest tracks pending network_id"
   assert_contains "$manifest" "secrets_file=/etc/meshd/authority-secrets.json" "manifest tracks pending authority-secrets.json"
 
@@ -577,7 +577,7 @@ test_pending_files_uninstall() {
     --entry \
     --authority-listen 127.0.0.1:8443 \
     --firewall nft >/dev/null
-  manifest="$(cat "${env_dir}/root/var/lib/meshd/.install-manifest")"
+  manifest="$(cat "${env_dir}/root/etc/meshd/.install-manifest")"
   assert_eq "1" "$(grep -c '^secrets_file=' <<<"$manifest")" "re-install records secrets_file once"
 
   local dry
@@ -604,7 +604,7 @@ test_pending_files_uninstall() {
     --authority-listen 127.0.0.1:8443 \
     --firewall nft \
     --no-start >/dev/null
-  manifest="$(cat "${env2}/root/var/lib/meshd/.install-manifest")"
+  manifest="$(cat "${env2}/root/etc/meshd/.install-manifest")"
   assert_not_contains "$manifest" "secrets_file=" "pre-existing secrets file is not tracked"
   assert_not_contains "$manifest" "network_id_file=" "pre-existing network_id is not tracked"
   PATH="${env2}/bin:$PATH" MESHD_ROOT="${env2}/root" "$INSTALL_SH" uninstall >/dev/null
@@ -863,6 +863,12 @@ SS
     --firewall none \
     --no-start >/dev/null
   assert_eq "600" "$(stat -c '%a' "${env3}/root/etc/meshd/config.json")" "inline secrets config.json mode 0600"
+  PATH="${env3}/bin:$PATH" MESHD_ROOT="${env3}/root" "$INSTALL_SH" \
+    --pseudo-secret-hex "$NET_ID" --firewall none --no-start >/dev/null
+  local inline_config
+  inline_config="$(cat "${env3}/root/etc/meshd/config.json")"
+  assert_contains "$inline_config" '"cred_secret_hex": "1111111111111111111111111111111111111111111111111111111111111111"' "retain other inline credentials"
+  assert_contains "$inline_config" "\"pseudo_secret_hex\": \"${NET_ID}\"" "update only selected credential"
 
   # 5. Invalid --cred-secret-hex reports flag name, not internal variable name.
   rc=0
@@ -914,7 +920,7 @@ test_authority_random_port_persistence() {
     return 1
   fi
   assert_contains "$out1" "authority_listen=127.0.0.1:${port1}" "prints chosen authority_listen"
-  manifest1="$(cat "${env_dir}/root/var/lib/meshd/.install-manifest")"
+  manifest1="$(cat "${env_dir}/root/etc/meshd/.install-manifest")"
   assert_contains "$manifest1" "authority_port=${port1}" "persists authority_port in manifest"
 
   # 2. Reinstall without --authority-listen keeps the persisted port and does not restart.
@@ -937,7 +943,7 @@ SS
   env2="$(make_env legacy_port)"
   write_stubs "$env2"
   mkdir -p "${env2}/root/etc/meshd" "${env2}/root/var/lib/meshd"
-  printf 'config_file=/etc/meshd/config.json\n' >"${env2}/root/var/lib/meshd/.install-manifest"
+  printf 'config_file=/etc/meshd/config.json\n' >"${env2}/root/etc/meshd/.install-manifest"
   cat >"${env2}/root/etc/meshd/config.json" <<'JSON'
 {
   "authority": {
@@ -954,7 +960,7 @@ JSON
     --firewall none \
     --no-start >/dev/null
   assert_contains "$(cat "${env2}/root/etc/meshd/config.json")" '"listen_addr": "127.0.0.1:8443"' "legacy install keeps 8443"
-  assert_contains "$(cat "${env2}/root/var/lib/meshd/.install-manifest")" "authority_port=8443" "legacy install persists 8443"
+  assert_contains "$(cat "${env2}/root/etc/meshd/.install-manifest")" "authority_port=8443" "legacy install persists 8443"
 
   # 4. Non-entry authority without --authority-listen opens its chosen port and keeps it on reinstall.
   local env3 port3
@@ -966,7 +972,7 @@ JSON
     --role authority \
     --firewall nft \
     --no-start >/dev/null
-  port3="$(sed -n 's/^authority_port=//p' "${env3}/root/var/lib/meshd/.install-manifest" | head -n1)"
+  port3="$(sed -n 's/^authority_port=//p' "${env3}/root/etc/meshd/.install-manifest" | head -n1)"
   if [[ ! "$port3" =~ ^[0-9]+$ ]] || (( 10#$port3 < 10000 || 10#$port3 > 32767 )); then
     printf 'FAIL: expected random high port for authority-only, got %q\n' "$port3" >&2
     return 1
@@ -982,23 +988,23 @@ JSON
     --authority-listen 192.0.2.10:19443 \
     --firewall nft \
     --no-start >/dev/null
-  assert_eq "19443" "$(sed -n 's/^authority_port=//p' "${env3}/root/var/lib/meshd/.install-manifest")" "explicit flag updates authority_port"
-  assert_eq "1" "$(grep -c '^authority_port=' "${env3}/root/var/lib/meshd/.install-manifest")" "single authority_port entry"
+  assert_eq "19443" "$(sed -n 's/^authority_port=//p' "${env3}/root/etc/meshd/.install-manifest")" "explicit flag updates authority_port"
+  assert_eq "1" "$(grep -c '^authority_port=' "${env3}/root/etc/meshd/.install-manifest")" "single authority_port entry"
 
   # 6. Absurdly long / overflowing authority_port in manifest is ignored and falls back normally.
   local env4 port4 bad_port
   for bad_port in "99999999999999999999999999999999999999999" "18446744073709551617"; do
     env4="$(make_env "overflow_port_${#bad_port}")"
     write_stubs "$env4"
-    mkdir -p "${env4}/root/var/lib/meshd"
-    printf 'authority_port=%s\n' "$bad_port" >"${env4}/root/var/lib/meshd/.install-manifest"
+    mkdir -p "${env4}/root/etc/meshd"
+    printf 'authority_port=%s\n' "$bad_port" >"${env4}/root/etc/meshd/.install-manifest"
     PATH="${env4}/bin:$PATH" MESHD_ROOT="${env4}/root" "$INSTALL_SH" \
       --binary "${env4}/bin/meshd" \
       --network-id "$NET_ID" \
       --role authority \
       --firewall none \
       --no-start >/dev/null
-    port4="$(sed -n 's/^authority_port=//p' "${env4}/root/var/lib/meshd/.install-manifest" | head -n1)"
+    port4="$(sed -n 's/^authority_port=//p' "${env4}/root/etc/meshd/.install-manifest" | head -n1)"
     if [[ ! "$port4" =~ ^[0-9]+$ ]] || (( 10#$port4 < 10000 || 10#$port4 > 32767 )); then
       printf 'FAIL: expected random high fallback port for bad authority_port=%q, got %q\n' "$bad_port" "$port4" >&2
       return 1
@@ -1011,7 +1017,7 @@ JSON
   env5="$(make_env overflow_port_cfg)"
   write_stubs "$env5"
   mkdir -p "${env5}/root/etc/meshd" "${env5}/root/var/lib/meshd"
-  printf 'config_file=/etc/meshd/config.json\nauthority_port=99999999999999999999999999999999999999999\n' >"${env5}/root/var/lib/meshd/.install-manifest"
+  printf 'config_file=/etc/meshd/config.json\nauthority_port=99999999999999999999999999999999999999999\n' >"${env5}/root/etc/meshd/.install-manifest"
   cat >"${env5}/root/etc/meshd/config.json" <<'JSON'
 {
   "authority": {
@@ -1027,7 +1033,7 @@ JSON
     --firewall none \
     --no-start >/dev/null
   assert_contains "$(cat "${env5}/root/etc/meshd/config.json")" '"listen_addr": "127.0.0.1:18443"' "overflow falls back to config.json port"
-  assert_eq "18443" "$(sed -n 's/^authority_port=//p' "${env5}/root/var/lib/meshd/.install-manifest")" "manifest repaired with config.json port"
+  assert_eq "18443" "$(sed -n 's/^authority_port=//p' "${env5}/root/etc/meshd/.install-manifest")" "manifest repaired with config.json port"
 }
 
 test_public_sub_tls_flags() {
@@ -1117,7 +1123,7 @@ test_public_sub_tls_flags() {
   assert_contains "$cfg_txt" '"public_sub_listen_addr": "192.0.2.20:8444"' "config has public_sub_listen_addr"
   assert_contains "$cfg_txt" '"tls_cert_path": "/etc/ssl/fullchain.pem"' "config has tls_cert_path"
   assert_contains "$cfg_txt" '"tls_key_path": "/etc/ssl/privkey.pem"' "config has tls_key_path"
-  manifest_txt="$(cat "${env_dir}/root/var/lib/meshd/.install-manifest")"
+  manifest_txt="$(cat "${env_dir}/root/etc/meshd/.install-manifest")"
   assert_contains "$manifest_txt" "tls_cert_path=/etc/ssl/fullchain.pem" "manifest persists tls_cert_path"
   assert_contains "$manifest_txt" "tls_key_path=/etc/ssl/privkey.pem" "manifest persists tls_key_path"
 
@@ -1165,7 +1171,7 @@ test_public_sub_tls_flags() {
   cfg_txt="$(cat "${env_dir}/root/etc/meshd/config.json")"
   assert_contains "$cfg_txt" '"tls_cert_path": "/etc/ssl/new-fullchain.pem"' "override updates tls_cert_path"
   assert_contains "$cfg_txt" '"tls_key_path": "/etc/ssl/new-privkey.pem"' "override updates tls_key_path"
-  assert_eq "1" "$(grep -c '^tls_cert_path=' "${env_dir}/root/var/lib/meshd/.install-manifest")" "single tls_cert_path manifest entry"
+  assert_eq "1" "$(grep -c '^tls_cert_path=' "${env_dir}/root/etc/meshd/.install-manifest")" "single tls_cert_path manifest entry"
 
   # 6. Reject double quotes, backslashes, and control characters in TLS paths at flag parsing.
   local env_bad bad_path bad_flag
@@ -1221,7 +1227,7 @@ test_secret_base_paths() {
   assert_contains "$cfg_txt" '"sub_paths": ["/d20tt69Cm5yw19K_nqWkBQ"]' "config has sub_paths"
   assert_contains "$cfg_txt" '"site_dir": "/var/www/site"' "config has site_dir"
   assert_contains "$cfg_txt" '"url": "https://127.0.0.1:18443/EgijRRW-by_G5ho4L5LHkQ"' "node authority URL includes api path"
-  assert_not_contains "$(cat "${env_dir}/root/var/lib/meshd/.install-manifest")" "EgijRRW" "manifest does not store api path"
+  assert_not_contains "$(cat "${env_dir}/root/etc/meshd/.install-manifest")" "EgijRRW" "manifest does not store api path"
 
   # 2. Rotation via explicit --api-path (two paths) and reinstall preserves them.
   PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" \
@@ -1288,7 +1294,7 @@ test_secret_base_paths() {
   mkdir -p "${env_legacy}/root/etc/meshd" "${env_legacy}/root/var/lib/meshd/keys"
   printf 'stub-sign\n' >"${env_legacy}/root/var/lib/meshd/keys/sign.key"
   printf 'stub-issuer\n' >"${env_legacy}/root/var/lib/meshd/keys/issuer.key"
-  printf 'config_file=/etc/meshd/config.json\n' >"${env_legacy}/root/var/lib/meshd/.install-manifest"
+  printf 'config_file=/etc/meshd/config.json\n' >"${env_legacy}/root/etc/meshd/.install-manifest"
   cat >"${env_legacy}/root/etc/meshd/config.json" <<JSON
 {
   "roles": ["authority"],
@@ -1349,7 +1355,7 @@ EOF
   assert_not_contains "$sys_log" "systemctl start meshd.service" "--no-start skips start"
   assert_file_exists "${env_fail}/root/etc/meshd/config.json" "config written despite failing systemctl"
   assert_file_exists "${env_fail}/root/etc/systemd/system/meshd.service" "unit written despite failing systemctl"
-  assert_file_exists "${env_fail}/root/var/lib/meshd/.install-manifest" "manifest written despite failing systemctl"
+  assert_file_exists "${env_fail}/root/etc/meshd/.install-manifest" "manifest written despite failing systemctl"
 
   # Same environment without --no-start: start failure is also guarded.
   : >"${env_fail}/logs/systemctl.log"
@@ -1400,6 +1406,109 @@ EOF
   assert_file_exists "${env_miss}/root/etc/systemd/system/meshd.service" "unit written without systemctl"
 }
 
+test_preserve_operator_config() {
+  local env_dir cfg
+  env_dir="$(make_env operator)"
+  write_stubs "$env_dir"
+  export PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root"
+  "$INSTALL_SH" --binary "${env_dir}/bin/meshd" --network-id "$NET_ID" --firewall none >/dev/null
+  cfg="$MESHD_ROOT/etc/meshd/config.json"
+  sed -i -e 's/"info"/"debug"/' -e 's/"is_entry": true/"is_entry": false, "poll_interval": "42s"/' \
+    -e 's/127[.]0[.]0[.]1:[0-9]*/127.0.0.1:41234/g' \
+    -e '/"node": {/a\    "hy2_masquerade": {"enabled": true, "dir": "/srv/site}one"},' \
+    -e '/"authority": {/a\    "peers": [{"url": "https://example.test"}],' "$cfg"
+  cp "$cfg" "$env_dir/edited"
+  "$INSTALL_SH" --firewall none >/dev/null
+  cmp "$cfg" "$env_dir/edited" || { echo "reinstall overwrote operator settings" >&2; return 1; }
+  "$INSTALL_SH" --log-level warn --firewall none >/dev/null
+  assert_contains "$(cat "$cfg")" '"log_level": "warn"' "explicit override"
+  assert_contains "$(cat "$cfg")" '"poll_interval": "42s"' "preserve node settings"
+  assert_contains "$(cat "$cfg")" 'https://example.test' "preserve authority peers"
+  assert_contains "$(cat "$cfg")" '/srv/site}one' "preserve nested JSON containing a brace"
+  assert_contains "$(cat "$MESHD_ROOT/etc/meshd/.install-manifest")" "authority_port=41234" "edited port supersedes manifest"
+}
+
+test_untrusted_manifest() {
+  local env_dir legacy
+  env_dir="$(make_env untrusted_manifest)"
+  write_stubs "$env_dir"
+  export PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root"
+  legacy="$MESHD_ROOT/var/lib/meshd/.install-manifest"
+  mkdir -p "$(dirname "$legacy")"
+  printf 'keep\n' >"$MESHD_ROOT/victim"
+  ln -s "$MESHD_ROOT/victim" "$legacy"
+  "$INSTALL_SH" --binary "${env_dir}/bin/meshd" --firewall none >/dev/null
+  assert_eq keep "$(cat "$MESHD_ROOT/victim")" "install must ignore legacy manifest symlink"
+}
+
+test_untrusted_uninstall() {
+  local env_dir legacy
+  env_dir="$(make_env untrusted_uninstall)"
+  write_stubs "$env_dir"
+  export PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root"
+  legacy="$MESHD_ROOT/var/lib/meshd/.install-manifest"
+  mkdir -p "$(dirname "$legacy")"
+  touch "$MESHD_ROOT/victim"
+  printf 'bin_path=/victim\n' >"$legacy"
+  "$INSTALL_SH" uninstall >/dev/null
+  assert_file_exists "$MESHD_ROOT/victim" "uninstall must ignore legacy manifest contents"
+}
+
+test_protected_manifest() {
+  local env_dir manifest
+  env_dir="$(make_env protected_manifest)"
+  write_stubs "$env_dir"
+  export PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root"
+  manifest="$MESHD_ROOT/etc/meshd/.install-manifest"
+  "$INSTALL_SH" --binary "${env_dir}/bin/meshd" --firewall none >/dev/null
+  assert_eq 600 "$(stat -c %a "$manifest")" "private install manifest"
+  cp "$manifest" "$env_dir/saved"
+  rm "$manifest"
+  printf 'bin_path=/victim\n' >"$MESHD_ROOT/forged"
+  touch "$MESHD_ROOT/victim"
+  ln -s "$MESHD_ROOT/forged" "$manifest"
+  if "$INSTALL_SH" uninstall >/dev/null 2>&1 || "$INSTALL_SH" --firewall none >/dev/null 2>&1; then
+    echo "accepted manifest symlink" >&2
+    return 1
+  fi
+  assert_file_exists "$MESHD_ROOT/victim" "ignored forged target"
+  rm "$manifest"
+  cp "$env_dir/saved" "$manifest"
+  chmod g+w "$MESHD_ROOT/etc/meshd"
+  if "$INSTALL_SH" uninstall >/dev/null 2>&1; then
+    echo "accepted writable manifest parent" >&2
+    return 1
+  fi
+  chmod g-w "$MESHD_ROOT/etc/meshd"
+  touch "$MESHD_ROOT/var/lib/meshd/keys/unrelated"
+  "$INSTALL_SH" uninstall >/dev/null
+  assert_file_exists "$MESHD_ROOT/var/lib/meshd/keys/unrelated" "preserve unrelated key files"
+}
+
+test_reinstall_roles() {
+  local env_dir cfg
+  env_dir="$(make_env reinstall_roles)"
+  write_stubs "$env_dir"
+  export PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root"
+  cfg="$MESHD_ROOT/etc/meshd/config.json"
+  "$INSTALL_SH" --binary "${env_dir}/bin/meshd" --role node --no-entry \
+    --node-authority "https://example.test|signkey=$NET_ID" --network-id "$NET_ID" --firewall none >/dev/null
+  cp "$cfg" "$env_dir/saved"
+  "$INSTALL_SH" --firewall none >/dev/null
+  cmp "$cfg" "$env_dir/saved"
+  printf '{"roles": [' >"$cfg"
+  if "$INSTALL_SH" --log-level debug --firewall none >/dev/null 2>&1; then
+    echo "reinstall accepted truncated config" >&2
+    return 1
+  fi
+  assert_eq '{"roles": [' "$(cat "$cfg")" "broken configuration left untouched"
+}
+
+run_test "protected_manifest" test_protected_manifest
+run_test "reinstall_roles" test_reinstall_roles
+run_test "preserve_operator_config" test_preserve_operator_config
+run_test "untrusted_manifest" test_untrusted_manifest
+run_test "untrusted_uninstall" test_untrusted_uninstall
 run_test "dry_run" test_dry_run
 run_test "install_idempotent_and_uninstall_nft" test_install_idempotent_and_uninstall_nft
 run_test "one_pass_pending_install" test_one_pass_pending_install

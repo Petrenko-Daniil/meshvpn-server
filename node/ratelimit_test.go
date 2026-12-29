@@ -188,6 +188,7 @@ func TestDaemonFetchBundleRateLimitedRetryAfterAndBackoff(t *testing.T) {
 	// Spec §4.8 rejects BundleNotModified without a local bundle, so seed one.
 	d.mu.Lock()
 	d.local = &bundle.Local{Seq: 1}
+	d.hasLastGood = true
 	d.mu.Unlock()
 	mode.Store(2)
 	if err := d.SyncOnce(context.Background()); err != nil {

@@ -1369,7 +1369,7 @@ func TestNodeAntiRollbackAcrossRestart(t *testing.T) {
 
 	// Capture the signed Seq=1 GetBundleResponse from the real authority.
 	var capturedSeq1 atomic.Value
-	var lastKnownSeq atomic.Uint64
+	var lastKnownSeq, lastKnownOpCount atomic.Uint64
 	replayed := make(chan struct{}, 4)
 
 	authCert, err := keys.Ed25519LeafCert(f.authSign, rand.Reader, time.Now())
@@ -1397,6 +1397,7 @@ func TestNodeAntiRollbackAcrossRestart(t *testing.T) {
 			}
 			if gbr, err := sync.DecodeGetBundleRequest(reqBody); err == nil {
 				lastKnownSeq.Store(gbr.KnownSeq)
+				lastKnownOpCount.Store(gbr.KnownOpCount)
 			}
 			if replayMode.Load() {
 				respBody := capturedSeq1.Load().([]byte)
@@ -1518,6 +1519,9 @@ func TestNodeAntiRollbackAcrossRestart(t *testing.T) {
 	}
 	_ = nd2.Close()
 
+	if got := lastKnownOpCount.Load(); got == 0 {
+		t.Fatal("restart sent a zero KnownOpCount despite a signed node operation")
+	}
 	if got := lastKnownSeq.Load(); got != 2 {
 		t.Fatalf("restarted node sent KnownSeq = %d, want 2", got)
 	}

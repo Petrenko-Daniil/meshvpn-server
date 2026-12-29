@@ -31,6 +31,7 @@ const (
 var errAntiRollbackCorrupt = errors.New("node: corrupt anti-rollback metadata")
 
 type persistedAntiRollback struct {
+	opProgress
 	Version    int      `json:"version"`
 	Seq        uint64   `json:"seq"`
 	BundleHash []byte   `json:"bundle_hash"`
@@ -38,11 +39,19 @@ type persistedAntiRollback struct {
 }
 
 type persistedState struct {
-	Version        int      `json:"version"`
-	Bundle         []byte   `json:"bundle"`
-	Seq            uint64   `json:"seq"`
-	BundleHash     []byte   `json:"bundle_hash"`
-	Chain          [][]byte `json:"chain"`
+	opProgress
+	Version    int      `json:"version"`
+	Bundle     []byte   `json:"bundle"`
+	Seq        uint64   `json:"seq"`
+	BundleHash []byte   `json:"bundle_hash"`
+	Chain      [][]byte `json:"chain"`
+}
+
+// GetBundle returns the full ops digest but no count. The distinct, signed
+// node-visible ops give a lower bound. Keep recent superseded digests too:
+// revocations change the full log without changing the visible subset.
+type opProgress struct {
+	Previous       [][]byte `json:"previous_ops_digests,omitempty"`
 	KnownOpsDigest []byte   `json:"known_ops_digest,omitempty"`
 	KnownOpCount   uint64   `json:"known_op_count,omitempty"`
 }
@@ -63,8 +72,9 @@ func encodeChain(chain []bundle.Hash) [][]byte {
 	return out
 }
 
-func marshalAntiRollback(local *bundle.Local) ([]byte, error) {
+func marshalAntiRollback(local *bundle.Local, progress opProgress) ([]byte, error) {
 	ar := persistedAntiRollback{
+		opProgress: progress,
 		Version:    antiRollbackVersion,
 		Seq:        local.Seq,
 		BundleHash: bytes.Clone(local.BundleHash[:]),
@@ -77,11 +87,11 @@ func marshalAntiRollback(local *bundle.Local) ([]byte, error) {
 	return data, nil
 }
 
-func (d *Daemon) saveAntiRollback(local *bundle.Local) error {
+func (d *Daemon) saveAntiRollback(local *bundle.Local, progress opProgress) error {
 	if d.cfg.StateDir == "" || local == nil || local.Seq == 0 || len(local.Chain) == 0 {
 		return nil
 	}
-	data, err := marshalAntiRollback(local)
+	data, err := marshalAntiRollback(local, progress)
 	if err != nil {
 		return err
 	}
@@ -100,24 +110,23 @@ func (d *Daemon) saveAntiRollback(local *bundle.Local) error {
 	return nil
 }
 
-func (d *Daemon) saveState(rawBundle []byte, local *bundle.Local, knownOpsDigest []byte, knownOpCount uint64) error {
+func (d *Daemon) saveState(rawBundle []byte, local *bundle.Local, progress opProgress) error {
 	if d.cfg.StateDir == "" || local == nil || len(rawBundle) == 0 {
 		return nil
 	}
 	st := persistedState{
-		Version:        stateVersion,
-		Bundle:         rawBundle,
-		Seq:            local.Seq,
-		BundleHash:     bytes.Clone(local.BundleHash[:]),
-		Chain:          encodeChain(local.Chain),
-		KnownOpsDigest: bytes.Clone(knownOpsDigest),
-		KnownOpCount:   knownOpCount,
+		Version:    stateVersion,
+		Bundle:     rawBundle,
+		Seq:        local.Seq,
+		BundleHash: bytes.Clone(local.BundleHash[:]),
+		Chain:      encodeChain(local.Chain),
+		opProgress: progress,
 	}
 	data, err := json.Marshal(st)
 	if err != nil {
 		return fmt.Errorf("node: encode state: %w", err)
 	}
-	arData, err := marshalAntiRollback(local)
+	arData, err := marshalAntiRollback(local, progress)
 	if err != nil {
 		return err
 	}
@@ -142,16 +151,29 @@ func (d *Daemon) saveState(rawBundle []byte, local *bundle.Local, knownOpsDigest
 	return nil
 }
 
-func (d *Daemon) restoreState(ctx context.Context) error {
-	if d.cfg.StateDir == "" {
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		return err
+// Both Run and callers polling directly with SyncOnce must restore the
+// rollback floor before sending their first conditional request.
+func (d *Daemon) ensureRestored(ctx context.Context) error {
+	if d.cfg.StateDir == "" || ctx.Err() != nil {
+		return ctx.Err()
 	}
 	d.applyMu.Lock()
 	defer d.applyMu.Unlock()
+	if d.restored {
+		return nil
+	}
+	if err := d.restoreState(ctx); err != nil {
+		if errors.Is(err, errAntiRollbackCorrupt) {
+			return err
+		}
+		d.log.Warn("failed to restore persisted node state", "err", err)
+	}
+	d.restored = true
+	return nil
+}
 
+// restoreState runs under applyMu.
+func (d *Daemon) restoreState(ctx context.Context) error {
 	d.restoreAuthorityList()
 
 	d.mu.Lock()
@@ -164,7 +186,8 @@ func (d *Daemon) restoreState(ctx context.Context) error {
 	defer keys.Zeroize(boxKey[:])
 
 	arPath := d.antiRollbackPath()
-	arLocal, arErr := readAntiRollback(arPath)
+	var floor opProgress
+	arLocal, arErr := readAntiRollback(arPath, &floor)
 	if arErr != nil {
 		if errors.Is(arErr, os.ErrNotExist) {
 			arErr = nil
@@ -173,7 +196,7 @@ func (d *Daemon) restoreState(ctx context.Context) error {
 		}
 	}
 	if arLocal != nil {
-		d.retainVerifiedLocal(arLocal, nil)
+		d.retainVerifiedLocal(arLocal, nil, floor)
 	}
 
 	failState := func(stateErr error) error {
@@ -249,8 +272,21 @@ func (d *Daemon) restoreState(ctx context.Context) error {
 		BundleHash: ver.BundleHash,
 		Chain:      append([]bundle.Hash(nil), ver.ChainPath...),
 	}
-	if arLocal == nil || ver.Bundle.Seq > arLocal.Seq || arErr != nil {
-		if saveErr := d.saveAntiRollback(local); saveErr != nil {
+	// Old state has an absent or zero count. Always derive it from the
+	// verified bundle so a bad cached value cannot lock out future updates.
+	st.KnownOpCount = uint64(len(ver.Bundle.Ops))
+	if arLocal != nil && local.Seq > arLocal.Seq {
+		// A restored backup may be newer by sequence but behind in ops.
+		progress, err := floor.advance(arLocal, ver, st.KnownOpsDigest)
+		if err != nil {
+			return err
+		}
+		st.opProgress = progress
+	} else if arLocal != nil && len(floor.Previous) > 0 {
+		st.Previous = floor.Previous
+	}
+	if arLocal == nil || ver.Bundle.Seq > arLocal.Seq || floor.KnownOpCount != st.KnownOpCount {
+		if saveErr := d.saveAntiRollback(local, st.opProgress); saveErr != nil {
 			d.log.Warn("failed to update anti-rollback metadata", "path", arPath, "err", saveErr)
 		} else if arErr != nil {
 			d.log.Warn("rebuilt corrupt anti-rollback metadata from verified state.json", "path", arPath, "seq", local.Seq)
@@ -269,18 +305,18 @@ func (d *Daemon) restoreState(ctx context.Context) error {
 
 	res, err := d.cfg.Compiler.CompileNode(ctx, ver, keysSnap, nowSec)
 	if err != nil {
-		d.retainVerifiedLocal(local, ver)
+		d.retainVerifiedLocal(local, ver, st.opProgress)
 		d.applyBundleAuthorityList(ver, nil, nowMs)
 		return fmt.Errorf("node: compile persisted bundle: %w", err)
 	}
 	res.Desired.Canonicalize()
 	if err := res.Desired.Validate(); err != nil {
-		d.retainVerifiedLocal(local, ver)
+		d.retainVerifiedLocal(local, ver, st.opProgress)
 		d.applyBundleAuthorityList(ver, nil, nowMs)
 		return fmt.Errorf("node: compiled persisted DesiredNode invalid: %w", err)
 	}
 	if err := d.applyWithRollback(ctx, res.Desired); err != nil {
-		d.retainVerifiedLocal(local, ver)
+		d.retainVerifiedLocal(local, ver, st.opProgress)
 		d.applyBundleAuthorityList(ver, nil, nowMs)
 		return fmt.Errorf("node: apply persisted bundle: %w", err)
 	}
@@ -288,8 +324,7 @@ func (d *Daemon) restoreState(ctx context.Context) error {
 	d.mu.Lock()
 	d.replaceKeysLocked(ver, nowSec)
 	d.local = local
-	d.knownOpsDigest = bytes.Clone(st.KnownOpsDigest)
-	d.knownOpCount = st.KnownOpCount
+	d.progress = st.opProgress
 	d.lastVerified = ver
 	d.nextChangeUnix = computeNextChangeUnix(ver.Bundle.NodeSlots, res.NextChangeUnix, nowSec)
 	d.recomputeFailed = false
@@ -305,12 +340,12 @@ func (d *Daemon) restoreState(ctx context.Context) error {
 }
 
 // retainVerifiedLocal preserves anti-rollback state from a verified persisted
-// bundle even when compiling or applying it fails, while leaving knownOpsDigest
-// unset so the next sync fetches a fresh bundle instead of NotModified.
-func (d *Daemon) retainVerifiedLocal(local *bundle.Local, ver *bundle.Verified) {
+// bundle even when compiling or applying it fails.
+func (d *Daemon) retainVerifiedLocal(local *bundle.Local, ver *bundle.Verified, progress opProgress) {
 	d.mu.Lock()
 	if d.local == nil || local.Seq >= d.local.Seq {
 		d.local = local
+		d.progress = progress
 		d.lastVerified = ver
 	}
 	d.mu.Unlock()
@@ -353,7 +388,7 @@ func checkAgainstAntiRollback(ver *bundle.Verified, ar *bundle.Local) error {
 	return nil
 }
 
-func readAntiRollback(path string) (*bundle.Local, error) {
+func readAntiRollback(path string, progress *opProgress) (*bundle.Local, error) {
 	f, err := os.Open(path) //nolint:gosec // G304: daemon-configured state directory path
 	if err != nil {
 		return nil, err
@@ -390,6 +425,10 @@ func readAntiRollback(path string) (*bundle.Local, error) {
 		}
 		copy(chainPath[i][:], raw)
 	}
+	if ar.KnownOpCount > sync.MaxGetBundleResponseBytes || len(ar.KnownOpsDigest) != 0 && len(ar.KnownOpsDigest) != crypto.HashSize {
+		return nil, errors.New("invalid anti-rollback operation metadata")
+	}
+	*progress = ar.opProgress
 	var bh bundle.Hash
 	copy(bh[:], ar.BundleHash)
 	return &bundle.Local{
@@ -456,4 +495,32 @@ func writeAtomic0600(path string, data []byte) error {
 		return fmt.Errorf("node: sync state dir: %w", err)
 	}
 	return nil
+}
+
+func (p opProgress) advance(local *bundle.Local, ver *bundle.Verified, digest []byte) (opProgress, error) {
+	next := opProgress{KnownOpsDigest: bytes.Clone(digest), KnownOpCount: uint64(len(ver.Bundle.Ops))}
+	if local == nil || local.Chain[len(local.Chain)-1] != ver.ChainHead {
+		return next, nil
+	}
+	if next.KnownOpCount < p.KnownOpCount {
+		return opProgress{}, errors.New("node: rollback to fewer node operations")
+	}
+	if next.KnownOpCount == p.KnownOpCount {
+		// Once the visible count increases, the count check covers the
+		// previous snapshots. Bound disk use for long-lived stable counts.
+		const maxPrevious = 1024
+		next.Previous = p.Previous
+		if len(p.KnownOpsDigest) != 0 && !bytes.Equal(p.KnownOpsDigest, digest) {
+			for _, old := range p.Previous {
+				if bytes.Equal(old, digest) {
+					return opProgress{}, errors.New("node: rollback to superseded operations digest")
+				}
+			}
+			next.Previous = append(next.Previous, p.KnownOpsDigest)
+			if len(next.Previous) > maxPrevious {
+				next.Previous = next.Previous[len(next.Previous)-maxPrevious:]
+			}
+		}
+	}
+	return next, nil
 }
