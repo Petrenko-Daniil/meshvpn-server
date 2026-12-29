@@ -321,9 +321,15 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	secDigest := secretsConfigDigest(cfg.Secrets)
 	firstSeq := make(map[string]uint64)
 	firstIssuedAt := make(map[string]int64)
+	lastSeq := make(map[string]uint64)
 	var ss *seqStore
 	if cfg.DataDir != "" {
-		ss, firstSeq, firstIssuedAt, _ = openSeqStore(cfg.DataDir, cfg.NetworkID, cfgDigest, secDigest, cfg.BundleTTL.Milliseconds(), cfg.Logger)
+		ss, firstSeq, firstIssuedAt, lastSeq = openSeqStore(cfg.DataDir, cfg.NetworkID, cfgDigest, secDigest, cfg.BundleTTL.Milliseconds(), cfg.Logger)
+		for k, v := range firstSeq {
+			if lastSeq[k] < v {
+				lastSeq[k] = v
+			}
+		}
 	}
 
 	preAuthLimits := sync.DefaultRateLimits()
@@ -355,7 +361,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		secrets:             cfg.Secrets,
 		secretsDigest:       secDigest,
 		seqStore:            ss,
-		lastSeq:             make(map[string]uint64),
+		lastSeq:             lastSeq,
 		firstSeq:            firstSeq,
 		firstIssuedAt:       firstIssuedAt,
 		pendingSeqUpserts:   make(map[string]seqRowUpdate),
@@ -471,6 +477,19 @@ func (s *Server) queueFirstSeqUpsertLocked(audKey string, seq uint64, issuedAt i
 	u.firstSeq = seq
 	u.firstIssuedAt = issuedAt
 	u.hasFirst = true
+	s.pendingSeqUpserts[audKey] = u
+	delete(s.pendingSeqDeletes, audKey)
+}
+
+func (s *Server) queueLastSeqUpsertLocked(audKey string, seq uint64) {
+	if s.pendingSeqUpserts == nil {
+		s.pendingSeqUpserts = make(map[string]seqRowUpdate)
+	}
+	u := s.pendingSeqUpserts[audKey]
+	if !u.hasLast || seq > u.lastSeq {
+		u.lastSeq = seq
+		u.hasLast = true
+	}
 	s.pendingSeqUpserts[audKey] = u
 	delete(s.pendingSeqDeletes, audKey)
 }
@@ -1591,9 +1610,9 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 	}
 	chainState, _ := s.cfg.Store.ChainState(head)
 
-	// §4.4 rule 3: monotonic Seq across authorities.
+	// §4.4 rule 3: monotonic Seq across authorities and restarts.
 	s.mu.Lock()
-	seq := max(s.lastSeq[audKey], req.KnownSeq) + 1
+	seq := max(s.lastSeq[audKey], s.firstSeq[audKey], req.KnownSeq) + 1
 	s.lastSeq[audKey] = seq
 	sec := s.secrets
 	secVer := s.secretsVer
@@ -1669,23 +1688,22 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 		return nil, err
 	}
 	s.mu.Lock()
-	changed := false
+	s.queueLastSeqUpsertLocked(audKey, seq)
 	if s.secretsVer == secVer {
 		curIssued, hasCur := s.firstIssuedAt[audKey]
 		if _, ok := s.firstSeq[audKey]; !ok || !hasCur || (curIssued == firstIssuedAt && !bundleFresh(nowMs, curIssued, halfTTLMs)) {
 			s.firstSeq[audKey] = seq
 			s.firstIssuedAt[audKey] = nowMs
 			s.queueFirstSeqUpsertLocked(audKey, seq, nowMs)
-			changed = true
 		}
 	}
 	var ver uint64
-	if changed && s.cfg.DataDir != "" {
+	if s.cfg.DataDir != "" {
 		s.firstSeqVer++
 		ver = s.firstSeqVer
 	}
 	s.mu.Unlock()
-	if changed && s.cfg.DataDir != "" {
+	if s.cfg.DataDir != "" {
 		s.persistFirstSeq(ver)
 	}
 	return &sync.GetBundleResponse{

@@ -111,6 +111,8 @@ func openSeqStore(
 				firstSeq:      v,
 				firstIssuedAt: legIssued[k],
 				hasFirst:      true,
+				lastSeq:       v,
+				hasLast:       true,
 			}
 		}
 		if err := ss.ApplyBatch(batch); err != nil {
