@@ -33,12 +33,57 @@ var (
 	prefixNAT64WellKnown   = netip.MustParsePrefix("64:ff9b::/96")    // RFC 6052 NAT64 well-known prefix
 	prefixNAT64LocalUse    = netip.MustParsePrefix("64:ff9b:1::/48")  // RFC 8215 Local-use NAT64
 	prefixDiscardV6        = netip.MustParsePrefix("100::/64")        // RFC 6666 Discard-Only
+	prefixDummyV6          = netip.MustParsePrefix("100:0:0:1::/64")  // RFC 9780 Dummy IPv6 Prefix
 	prefixIETFProtoV6      = netip.MustParsePrefix("2001::/23")       // RFC 2928 IETF Protocol Assignments (Teredo, benchmarking, ORCHID)
 	prefixTeredoV6         = netip.MustParsePrefix("2001::/32")       // RFC 4380 Teredo (for embedded IPv4 checks)
 	prefix6to4V6           = netip.MustParsePrefix("2002::/16")       // RFC 3056 / RFC 7526 deprecated 6to4
 	prefixSRv6SID          = netip.MustParsePrefix("5f00::/16")       // RFC 9602 SRv6 SIDs
 	prefixSiteLocalV6      = netip.MustParsePrefix("fec0::/10")       // RFC 3879 deprecated site-local
 )
+
+// SpecialPurposePrefixes returns a copy of the canonical special-purpose IPv4
+// and IPv6 prefixes that must never be dialed on behalf of a user or fetch
+// target, even when private egress is enabled. Documentation prefixes
+// (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 2001:db8::/32, 3fff::/20)
+// are intentionally excluded to match repository test/example conventions.
+// IPv4-mapped IPv6 (::ffff:0:0/96) is omitted here because CheckAddr unmaps it;
+// callers matching raw addresses (such as route rules) should add it.
+func SpecialPurposePrefixes() []netip.Prefix {
+	return []netip.Prefix{
+		prefixThisNetwork, // 0.0.0.0/8
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+		prefixIETFProtoV4,   // 192.0.0.0/24
+		prefix6to4AnycastV4, // 192.88.99.0/24
+		prefixBenchmarkV4,   // 198.18.0.0/15
+		netip.MustParsePrefix("224.0.0.0/4"),
+		prefixReservedV4,       // 240.0.0.0/4 (includes 255.255.255.255/32)
+		prefixIPv4CompatV6,     // ::/96 (includes ::/128 and ::1/128)
+		prefixIPv4TranslatedV6, // ::ffff:0:0:0/96
+		prefixNAT64WellKnown,   // 64:ff9b::/96
+		prefixNAT64LocalUse,    // 64:ff9b:1::/48
+		prefixDiscardV6,        // 100::/64
+		prefixDummyV6,          // 100:0:0:1::/64
+		prefixIETFProtoV6,      // 2001::/23 (includes Teredo, benchmarking, ORCHID)
+		prefix6to4V6,           // 2002::/16
+		prefixSRv6SID,          // 5f00::/16
+		netip.MustParsePrefix("fe80::/10"),
+		prefixSiteLocalV6, // fec0::/10
+		netip.MustParsePrefix("ff00::/8"),
+	}
+}
+
+// PrivatePrefixes returns a copy of the canonical private/shared address
+// prefixes (RFC 1918, RFC 6598 CGNAT, and IPv6 ULA).
+func PrivatePrefixes() []netip.Prefix {
+	return []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"),
+		prefixCGNAT, // 100.64.0.0/10
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("fc00::/7"),
+	}
+}
 
 // CheckAddr validates whether addr is allowed under the SSRF policy.
 //
@@ -110,8 +155,8 @@ func CheckAddr(addr netip.Addr, allowPrivate bool, forbidden []netip.Prefix) err
 		return fmt.Errorf("%w: site-local address %s", ErrSSRFBlocked, addr)
 	case prefixIPv4CompatV6.Contains(addr), prefixIPv4TranslatedV6.Contains(addr):
 		return fmt.Errorf("%w: IPv4-embedding IPv6 address %s", ErrSSRFBlocked, addr)
-	case prefixDiscardV6.Contains(addr):
-		return fmt.Errorf("%w: discard-only address %s", ErrSSRFBlocked, addr)
+	case prefixDiscardV6.Contains(addr), prefixDummyV6.Contains(addr):
+		return fmt.Errorf("%w: discard/dummy IPv6 address %s", ErrSSRFBlocked, addr)
 	case prefixIETFProtoV6.Contains(addr):
 		return fmt.Errorf("%w: special-purpose IPv6 address %s", ErrSSRFBlocked, addr)
 	case prefixSRv6SID.Contains(addr):

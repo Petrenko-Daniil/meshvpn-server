@@ -20,6 +20,7 @@ import (
 
 	"meshvpn.local/core/node"
 	"meshvpn.local/engine/meshbox"
+	"meshvpn.local/server/extsub/fetch"
 )
 
 // Gateway seats (ADR-0032 §6, spec/bundle §4.2.3).
@@ -382,9 +383,15 @@ func extPlan(p *boxPlan, desired node.DesiredNode, opts Options, blockedExt []ne
 			for i, p := range blockedExt {
 				cidrs[i] = p.String()
 			}
-			guardRules = append(guardRules, map[string]any{
-				"inbound": []string{extGuardInboundTag}, "ip_cidr": cidrs, "action": "reject",
-			})
+			guardRules = append(guardRules,
+				map[string]any{
+					"inbound": []string{extGuardInboundTag}, "ip_cidr": cidrs, "action": "reject",
+				},
+				map[string]any{
+					"inbound": []string{extGuardInboundTag}, "ip_cidr": []string{"0.0.0.0/0", "::/0"},
+					"invert": true, "action": "reject",
+				},
+			)
 			p.ExtUDPGuard = blockedExt
 		}
 		guardRules = append(guardRules, map[string]any{
@@ -603,14 +610,13 @@ func isBlockedAddr(a netip.Addr, blocked []netip.Prefix) bool {
 }
 
 // publicAddr reports whether a provider endpoint address may be dialled
-// (spec/extsub §5.3: no private, loopback, link-local, shared or
-// multicast addresses).
+// (spec/extsub §5.3: no private, loopback, link-local, shared, multicast, or
+// special-purpose/IPv4-embedding addresses).
 func publicAddr(a netip.Addr) bool {
-	a = a.Unmap()
-	if !a.IsGlobalUnicast() || a.IsPrivate() {
+	if !a.IsValid() || a.Zone() != "" || a.Is4In6() {
 		return false
 	}
-	return !netip.MustParsePrefix("100.64.0.0/10").Contains(a)
+	return fetch.CheckAddr(a, false, nil) == nil
 }
 
 // SeatCounters are the trusted byte counters of one gateway seat since the

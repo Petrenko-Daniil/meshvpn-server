@@ -316,21 +316,22 @@ func TestGatewaySeatSSRFGuard(t *testing.T) {
 	provPort := startProvider(t)
 
 	var mu sync.Mutex
-	var resolvedIP netip.Addr
+	var resolvedIPs []netip.Addr
 	var lookups atomic.Int64
 	resolver := func(_ context.Context, _ string) ([]netip.Addr, error) {
 		lookups.Add(1)
 		mu.Lock()
-		ip := resolvedIP
+		ips := slices.Clone(resolvedIPs)
 		mu.Unlock()
-		if !ip.IsValid() {
-			return nil, fmt.Errorf("no answer")
-		}
-		return []netip.Addr{ip}, nil
+		return ips, nil
 	}
-	setResolved := func(s string) {
+	setResolved := func(ss ...string) {
+		ips := make([]netip.Addr, 0, len(ss))
+		for _, s := range ss {
+			ips = append(ips, netip.MustParseAddr(s))
+		}
 		mu.Lock()
-		resolvedIP = netip.MustParseAddr(s)
+		resolvedIPs = ips
 		mu.Unlock()
 	}
 
@@ -376,12 +377,33 @@ func TestGatewaySeatSSRFGuard(t *testing.T) {
 
 	client := startGatewayClient(t, hyPort, ssrfAuth, exitAddr, 1080)
 	// Give the client box a moment to establish Hysteria2 connection.
-	for _, blockedIP := range []string{"127.0.0.1", "169.254.169.254", "100.64.0.5", "198.51.100.9"} {
-		setResolved(blockedIP)
+	for _, blocked := range [][]string{
+		{"127.0.0.1"},
+		{"169.254.169.254"},
+		{"100.64.0.5"},
+		{"198.51.100.9"},
+		{"64:ff9b::127.0.0.1"},
+		{"64:ff9b:1::127.0.0.1"},
+		{"2002:7f00:0001::1"},
+		{"2001:2::1"},
+		{"2001:0000:4136:e378:8000:63bf:3fff:fdd2"},
+		{"198.18.0.1"},
+		{"192.0.0.1"},
+		{"192.88.99.1"},
+		{"::127.0.0.1"},
+		{"::ffff:0:127.0.0.1"},
+		{"100::1"},
+		{"100:0:0:1::1"},
+		{"fec0::1"},
+		{"5f00::1"},
+		{"203.0.113.10", "64:ff9b::127.0.0.1"},
+		{}, // empty DNS answer must fail closed instead of re-resolving unguarded
+	} {
+		setResolved(blocked...)
 		before := lookups.Load()
 		code, body, err := getBody(client, target.URL)
 		if err == nil && body == "ssrf-leaked" {
-			t.Fatalf("hostname resolving to %s was NOT refused (code=%d)", blockedIP, code)
+			t.Fatalf("hostname resolving to %v was NOT refused (code=%d)", blocked, code)
 		}
 		if lookups.Load() == before {
 			// Wait briefly for client Hysteria2 handshake if it was the first attempt.
@@ -397,7 +419,7 @@ func TestGatewaySeatSSRFGuard(t *testing.T) {
 			})
 		}
 		if got := capture.snapshot(); len(got) != 0 {
-			t.Fatalf("blocked IP %s reached %s: %v", blockedIP, extDirectOutboundTag, got)
+			t.Fatalf("blocked IP set %v reached %s: %v", blocked, extDirectOutboundTag, got)
 		}
 	}
 
