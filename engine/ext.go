@@ -383,20 +383,28 @@ func extPlan(p *boxPlan, desired node.DesiredNode, opts Options, blockedExt []ne
 			for i, p := range blockedExt {
 				cidrs[i] = p.String()
 			}
+			// Route only explicitly resolved unzoned IPv4/IPv6 addresses after
+			// rejecting blocked ranges, then fail closed for extGuardInboundTag.
+			// Never combine "inbound" with "invert": true because sing-box
+			// inverts the entire rule and would reject every non-extGuard inbound.
 			guardRules = append(guardRules,
 				map[string]any{
 					"inbound": []string{extGuardInboundTag}, "ip_cidr": cidrs, "action": "reject",
 				},
 				map[string]any{
 					"inbound": []string{extGuardInboundTag}, "ip_cidr": []string{"0.0.0.0/0", "::/0"},
-					"invert": true, "action": "reject",
+					"action": "route", "outbound": extDirectOutboundTag,
+				},
+				map[string]any{
+					"inbound": []string{extGuardInboundTag}, "action": "reject",
 				},
 			)
 			p.ExtUDPGuard = blockedExt
+		} else {
+			guardRules = append(guardRules, map[string]any{
+				"inbound": []string{extGuardInboundTag}, "action": "route", "outbound": extDirectOutboundTag,
+			})
 		}
-		guardRules = append(guardRules, map[string]any{
-			"inbound": []string{extGuardInboundTag}, "action": "route", "outbound": extDirectOutboundTag,
-		})
 		p.extGuardRules = guardRules
 		rules = append(rules, guardRules...)
 	}
