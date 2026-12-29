@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/tar"
+	"database/sql"
 	"errors"
 	"flag"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 // Backup archive layout (tar, written with mode 0600):
 //
 //	state.db                 consistent SQLite snapshot of the authority state
+//	first_seq.db             audience sequence floors when present
 //	keys/<name>              every regular file of key_dir (secret and public)
 //	authority-secrets.json   authority.secrets_file, when one is configured
 //
@@ -29,6 +31,11 @@ import (
 // subdirectories in key_dir) makes backup fail instead of being skipped.
 const (
 	backupStateEntry   = "state.db"
+	backupSeqEntry     = "first_seq.db"
+	maxBackupDBBytes   = 16 << 30
+	maxBackupFileBytes = 16 << 20
+	maxBackupBytes     = 2*maxBackupDBBytes + (64 << 20)
+	maxBackupEntries   = 1024
 	backupKeyPrefix    = "keys/"
 	backupSecretsEntry = "authority-secrets.json"
 )
@@ -105,19 +112,27 @@ func cmdBackup(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("refusing to overwrite existing %s", out)
 	}
 
-	st, err := storage.Open(dbPath)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = st.Close() }()
-
 	tmpDir, err := os.MkdirTemp(filepath.Dir(out), ".meshd-backup-*")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 	snap := filepath.Join(tmpDir, backupStateEntry)
-	if err := st.Snapshot(snap); err != nil {
+	if err := storage.SnapshotFile(dbPath, snap); err != nil {
+		return err
+	}
+
+	seqSrc := filepath.Join(filepath.Dir(dbPath), backupSeqEntry)
+	seqSnap := ""
+	if fi, err := os.Lstat(seqSrc); err == nil {
+		if !fi.Mode().IsRegular() {
+			return errors.New("backup: invalid sequence database")
+		}
+		seqSnap = filepath.Join(tmpDir, backupSeqEntry)
+		if err := storage.SnapshotFile(seqSrc, seqSnap); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 
@@ -141,17 +156,26 @@ func cmdBackup(args []string, stdout, stderr io.Writer) error {
 		}
 	}()
 	tw := tar.NewWriter(f)
-	if err := addFileToTar(tw, backupStateEntry, snap); err != nil {
+	var limits archiveLimits
+	add := func(name, src string) error {
+		return addFileToTar(tw, name, src, &limits)
+	}
+	if err := add(backupStateEntry, snap); err != nil {
 		return err
 	}
+	if seqSnap != "" {
+		if err := add(backupSeqEntry, seqSnap); err != nil {
+			return err
+		}
+	}
 	for _, name := range keyFiles {
-		if err := addFileToTar(tw, backupKeyPrefix+name, filepath.Join(cfg.KeyDir, name)); err != nil {
+		if err := add(backupKeyPrefix+name, filepath.Join(cfg.KeyDir, name)); err != nil {
 			return err
 		}
 	}
 	secretsLine := "authority_secrets=none (no authority.secrets_file configured)"
 	if secretsPath != "" {
-		if err := addFileToTar(tw, backupSecretsEntry, secretsPath); err != nil {
+		if err := add(backupSecretsEntry, secretsPath); err != nil {
 			return err
 		}
 		secretsLine = "authority_secrets=included"
@@ -170,10 +194,10 @@ func cmdBackup(args []string, stdout, stderr io.Writer) error {
 	}
 	ok = true
 	_ = os.Remove(tmpName)
-	entries := 1 + len(keyFiles)
-	if secretsPath != "" {
-		entries++
+	if err := privfile.SyncDir(filepath.Dir(out)); err != nil {
+		return err
 	}
+	entries := limits.count
 	_, _ = fmt.Fprintf(stdout, "backup written: %s (mode 0600)\nentries=%d keys=%d\n%s\n", out, entries, len(keyFiles), secretsLine)
 	return nil
 }
@@ -182,6 +206,7 @@ func cmdBackup(args []string, stdout, stderr io.Writer) error {
 type stagedBackup struct {
 	keys    []string // key file names, relative to key_dir
 	db      string   // staged state database
+	seq     string   // optional sequence database
 	secrets string   // staged authority secrets file, "" if absent
 }
 
@@ -234,7 +259,7 @@ func cmdRestore(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("restore: archive state is not a valid database: %w", err)
 	}
 	empty, err := chk.IsEmpty()
-	_ = chk.Close()
+	err = errors.Join(err, chk.Close())
 	if err != nil {
 		return err
 	}
@@ -242,20 +267,40 @@ func cmdRestore(args []string, stdout, stderr io.Writer) error {
 		return errors.New("restore: archive contains an empty authority state")
 	}
 
+	if err := checkNoSidecars(sb.db); err != nil {
+		return err
+	}
+	seqDst := filepath.Join(filepath.Dir(dbPath), backupSeqEntry)
+	if sb.seq != "" {
+		if err := checkNoSidecars(seqDst); err != nil {
+			return err
+		}
+		if err := checkReplaceableSequenceDB(seqDst); err != nil {
+			return err
+		}
+		if err := validateSequenceDB(sb.seq); err != nil {
+			return err
+		}
+	}
 	if _, err := os.Stat(dbPath); err == nil {
 		existing, err := storage.Open(dbPath)
 		if err != nil {
 			return fmt.Errorf("restore: existing state %s: %w", dbPath, err)
 		}
-		nonEmpty, err := existing.IsEmpty()
-		_ = existing.Close()
+		empty, err := existing.IsEmpty()
+		err = errors.Join(err, existing.Close())
 		if err != nil {
 			return err
 		}
-		if !nonEmpty {
+		if !empty {
 			return fmt.Errorf("restore: refusing to overwrite non-empty state %s", dbPath)
 		}
 		// An empty database file is replaced.
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := checkNoSidecars(dbPath); err != nil {
+		return err
 	}
 	for _, name := range sb.keys {
 		if _, err := os.Lstat(filepath.Join(cfg.KeyDir, name)); err == nil {
@@ -291,7 +336,7 @@ func cmdRestore(args []string, stdout, stderr io.Writer) error {
 		if err := privfile.WriteAtomic(secretsDst, data); err != nil {
 			return err
 		}
-		if err := adoptOwner(secretsDst, filepath.Dir(secretsDst)); err != nil {
+		if err := adoptOwner(secretsDst, cfg.KeyDir); err != nil {
 			return err
 		}
 	}
@@ -304,13 +349,24 @@ func cmdRestore(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 	}
-	// Remove stale WAL side files of an empty database before swapping it in.
-	_ = os.Remove(dbPath + "-wal")
-	_ = os.Remove(dbPath + "-shm")
+	if err := privfile.SyncDir(cfg.KeyDir); err != nil {
+		return err
+	}
+	if sb.seq != "" {
+		if err := adoptOwner(sb.seq, filepath.Dir(dbPath)); err != nil {
+			return err
+		}
+		if err := os.Rename(sb.seq, seqDst); err != nil {
+			return err
+		}
+	}
 	if err := adoptOwner(sb.db, filepath.Dir(dbPath)); err != nil {
 		return err
 	}
 	if err := os.Rename(sb.db, dbPath); err != nil {
+		return err
+	}
+	if err := privfile.SyncDir(filepath.Dir(dbPath)); err != nil {
 		return err
 	}
 	secretsLine := "authority_secrets=not in archive"
@@ -361,6 +417,7 @@ func extractBackup(in, stage string) (stagedBackup, error) {
 	}
 	defer func() { _ = f.Close() }()
 	tr := tar.NewReader(f)
+	var limits archiveLimits
 	for {
 		h, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -372,8 +429,14 @@ func extractBackup(in, stage string) (stagedBackup, error) {
 		if h.Typeflag != tar.TypeReg {
 			return sb, fmt.Errorf("restore: unexpected archive entry %q", h.Name)
 		}
+		if err := limits.add(h.Name, h.Size); err != nil {
+			return sb, err
+		}
 		var dst string
 		switch {
+		case h.Name == backupSeqEntry:
+			dst = filepath.Join(stage, backupSeqEntry)
+			sb.seq = dst
 		case h.Name == backupStateEntry:
 			dst = filepath.Join(stage, backupStateEntry)
 			sb.db = dst
@@ -412,12 +475,94 @@ func writeStaged(dst string, r io.Reader) error {
 		_ = out.Close()
 		return err
 	}
-	return out.Close()
+	return errors.Join(out.Sync(), out.Close())
 }
 
-func addFileToTar(tw *tar.Writer, name, src string) error {
+func checkNoSidecars(db string) error {
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Lstat(db + suffix); !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("restore: cannot replace database with sidecar %s", db+suffix)
+		}
+	}
+	return nil
+}
+
+// checkReplaceableSequenceDB allows a missing database or one without any
+// floors, which an authority started on empty state leaves behind.
+func checkReplaceableSequenceDB(path string) error {
+	fi, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return errors.New("restore: invalid existing sequence database")
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return err
+	}
+	var rows int
+	err = db.QueryRow("SELECT COUNT(*) FROM audience_seq").Scan(&rows)
+	if err := errors.Join(err, db.Close()); err != nil {
+		return fmt.Errorf("restore: existing sequence database: %w", err)
+	}
+	if rows != 0 {
+		return errors.New("restore: refusing to overwrite sequence database")
+	}
+	return checkNoSidecars(path)
+}
+
+func validateSequenceDB(path string) error {
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = db.Close() }()
+	var status string
+	if err := db.QueryRow("PRAGMA integrity_check(1)").Scan(&status); err != nil || status != "ok" {
+		return errors.New("restore: invalid sequence database")
+	}
+	var network string
+	if err := db.QueryRow("SELECT v FROM seq_meta WHERE k='network_id'").Scan(&network); err != nil {
+		return err
+	}
+	_, err = db.Exec("UPDATE audience_seq SET first_seq=0, first_issued_at=0")
+	if err != nil {
+		return err
+	}
+	if err := db.Close(); err != nil {
+		return err
+	}
+	return checkNoSidecars(path)
+}
+
+type archiveLimits struct {
+	count int
+	bytes int64
+}
+
+func (l *archiveLimits) add(name string, size int64) error {
+	maxSize := int64(maxBackupFileBytes)
+	if name == backupStateEntry || name == backupSeqEntry {
+		maxSize = maxBackupDBBytes
+	}
+	if size < 0 || size > maxSize || size > maxBackupBytes-l.bytes || l.count >= maxBackupEntries {
+		return errors.New("backup archive exceeds size or entry limit")
+	}
+	l.count++
+	l.bytes += size
+	return nil
+}
+
+func addFileToTar(tw *tar.Writer, name, src string, limits *archiveLimits) error {
 	fi, err := os.Stat(src)
 	if err != nil {
+		return err
+	}
+	if err := limits.add(name, fi.Size()); err != nil {
 		return err
 	}
 	h := &tar.Header{Name: name, Mode: 0o600, Size: fi.Size(), Typeflag: tar.TypeReg}

@@ -154,3 +154,31 @@ func TestMemStore(t *testing.T) {
 		t.Fatalf("second Get = (%q, %v), want mem-payload", got2, ok2)
 	}
 }
+
+func TestFileStoreRejectsOversizeAndPublicRecord(t *testing.T) {
+	s, err := OpenFileStore(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put("key", []byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	path := s.pathFor("key")
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(path, 0644); err != nil {
+			t.Fatal(err)
+		} //nolint:gosec // deliberately unsafe test record
+		if _, _, ok := s.Get("key"); ok {
+			t.Fatal("read public record")
+		}
+		if err := os.Chmod(path, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Truncate(path, maxRecordSize+fileHeaderSize+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := s.Get("key"); ok {
+		t.Fatal("read oversized record")
+	}
+}

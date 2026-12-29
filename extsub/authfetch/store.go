@@ -7,7 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"os"
+	"io"
 	"path/filepath"
 	"sync"
 	"time"
@@ -16,6 +16,7 @@ import (
 )
 
 const (
+	maxRecordSize     = 64 << 20
 	fileRecordMagic   = "MXST"
 	fileRecordVersion = byte(1)
 	fileHeaderSize    = 4 + 1 + 8 // magic(4) + version(1) + unix_nano(8)
@@ -47,7 +48,7 @@ func OpenFileStore(dir string, clk Clock) (*FileStore, error) {
 	if dir == "" {
 		return nil, errors.New("authfetch: empty store directory")
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := privfile.MkdirAll(dir); err != nil {
 		return nil, fmt.Errorf("authfetch: create store dir: %w", err)
 	}
 	if clk == nil {
@@ -63,26 +64,48 @@ func (s *FileStore) pathFor(key string) string {
 
 // Get implements [Store].
 func (s *FileStore) Get(key string) ([]byte, time.Time, bool) {
+	data, version, err := s.ReadRecord(key)
+	return data, version, err == nil
+}
+
+// ReadRecord distinguishes missing records from damaged or inaccessible
+// files for callers such as usage accounting that must not silently reset.
+func (s *FileStore) ReadRecord(key string) ([]byte, time.Time, error) {
 	if key == "" {
-		return nil, time.Time{}, false
+		return nil, time.Time{}, errors.New("authfetch: empty store key")
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	raw, err := os.ReadFile(s.pathFor(key))
+	f, err := privfile.OpenChecked(s.pathFor(key))
 	if err != nil {
-		return nil, time.Time{}, false
+		return nil, time.Time{}, err
 	}
-	if len(raw) < fileHeaderSize || string(raw[:4]) != fileRecordMagic || raw[4] != fileRecordVersion {
-		return nil, time.Time{}, false
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxRecordSize+fileHeaderSize {
+		return nil, time.Time{}, errors.New("authfetch: invalid record size or type")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxRecordSize+fileHeaderSize+1))
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	if len(raw) < fileHeaderSize || len(raw) > maxRecordSize+fileHeaderSize || string(raw[:4]) != fileRecordMagic || raw[4] != fileRecordVersion {
+		return nil, time.Time{}, errors.New("authfetch: invalid record")
 	}
 	unixNano := int64(binary.BigEndian.Uint64(raw[5:13])) //nolint:gosec // G115: round-tripped int64 UnixNano
-	return bytes.Clone(raw[fileHeaderSize:]), time.Unix(0, unixNano).UTC(), true
+	return raw[fileHeaderSize:], time.Unix(0, unixNano).UTC(), nil
 }
 
 // Put implements [Store], atomically persisting value with mode 0600.
 func (s *FileStore) Put(key string, value []byte) error {
 	if key == "" {
 		return errors.New("authfetch: empty store key")
+	}
+	if len(value) > maxRecordSize {
+		return errors.New("authfetch: record too large")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -94,47 +117,7 @@ func (s *FileStore) Put(key string, value []byte) error {
 	binary.BigEndian.PutUint64(buf[5:13], uint64(now)) //nolint:gosec // G115: serialized int64 UnixNano
 	copy(buf[fileHeaderSize:], value)
 
-	return writeAtomic0600(s.pathFor(key), buf)
-}
-
-func writeAtomic0600(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return fmt.Errorf("authfetch: create temp file: %w", err)
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("authfetch: chmod temp file: %w", err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("authfetch: write temp file: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("authfetch: sync temp file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("authfetch: close temp file: %w", err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("authfetch: rename record: %w", err)
-	}
-	// Without a directory fsync a power loss can roll the record back to its
-	// previous version (usage would lose the traffic counted in the period).
-	if err := privfile.SyncDir(dir); err != nil {
-		return fmt.Errorf("authfetch: sync dir: %w", err)
-	}
-	cleanup = false
-	return nil
+	return privfile.WriteAtomic(s.pathFor(key), buf)
 }
 
 // MemStore is an in-memory single-authority implementation of [Store] used

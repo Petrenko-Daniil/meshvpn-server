@@ -114,19 +114,7 @@ func Raw(ctx context.Context, rawURL string, opts Options) (RawResponse, error) 
 			redirectCount = len(via)
 			finalURL = req.URL
 
-			// Strip Referer on every redirect so subscription tokens in the URL
-			// path or query string are never leaked (Go's net/http populates
-			// Referer with the previous full URL before calling CheckRedirect).
-			req.Header.Del("Referer")
-
-			// Strip sensitive headers if any hop crossed an origin boundary.
-			for _, prev := range via {
-				if !sameOrigin(prev.URL, req.URL) {
-					req.Header.Del("Authorization")
-					req.Header.Del("Cookie")
-					break
-				}
-			}
+			stripRedirectHeaders(req, via, opts.ExtraHeaders)
 			req.Header.Set("User-Agent", userAgent)
 			req.Header.Set("Accept", accept)
 			req.Header.Set("Accept-Encoding", "gzip")
@@ -302,6 +290,24 @@ func isForbiddenExtraHeader(canonicalKey string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// net/http copies the initial headers on each hop. Never reintroduce
+// provider identifiers or conditional validators after crossing an origin.
+func stripRedirectHeaders(req *http.Request, via []*http.Request, extra map[string]string) {
+	req.Header.Del("Referer")
+	for _, prev := range via {
+		if sameOrigin(prev.URL, req.URL) {
+			continue
+		}
+		for _, k := range []string{"Authorization", "Cookie", "If-None-Match", "If-Modified-Since"} {
+			req.Header.Del(k)
+		}
+		for k := range extra {
+			req.Header.Del(strings.TrimSpace(k))
+		}
+		return
 	}
 }
 

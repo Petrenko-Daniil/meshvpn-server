@@ -200,6 +200,7 @@ type httpPeerTransport struct {
 	webpki        bool
 	requireEntity bool
 	peerID        env.NodeID
+	lastTLS       *tls.ConnectionState
 }
 
 func (s *Server) newPeerTransport(ctx context.Context) (*httpPeerTransport, error) {
@@ -239,8 +240,9 @@ func (s *Server) newPeerTransport(ctx context.Context) (*httpPeerTransport, erro
 			Certificates: []tls.Certificate{cert},
 		},
 	}
-	t.client = &http.Client{Transport: tr}
-	t.webpkiClient = &http.Client{Transport: webpkiTr}
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	t.client = &http.Client{Transport: tr, CheckRedirect: noRedirect}
+	t.webpkiClient = &http.Client{Transport: webpkiTr, CheckRedirect: noRedirect}
 	return t, nil
 }
 
@@ -257,6 +259,15 @@ func (t *httpPeerTransport) setTarget(id env.NodeID, target peerTarget) {
 	}
 	if t.webpkiClient != nil {
 		t.webpkiClient.CloseIdleConnections()
+	}
+	t.lastTLS = nil
+	// A cancelled request can still have a dial in progress. Give each
+	// target its own pool and immutable TLS verification parameters.
+	if t.server != nil {
+		tr := t.client.Transport.(*http.Transport).Clone()
+		verifier := &httpPeerTransport{server: t.server, peer: target.peer, requireEntity: target.requireEntity}
+		tr.TLSClientConfig.VerifyConnection = verifier.verifyPeerServer
+		t.client.Transport = tr
 	}
 	t.peerID = id
 	t.peer = target.peer
@@ -284,9 +295,6 @@ func (t *httpPeerTransport) verifyPeerServer(cs tls.ConnectionState) error {
 		if err != nil || !bytes.Equal(want, edPub) {
 			return errors.New("authority: peer sign_key mismatch")
 		}
-		if !t.requireEntity {
-			return t.checkStaticPeerNotRevoked(edPub)
-		}
 	}
 	if t.peer.NodeID != "" {
 		nid, err := creds.NodeID(edPub)
@@ -296,9 +304,9 @@ func (t *httpPeerTransport) verifyPeerServer(cs tls.ConnectionState) error {
 		if hex.EncodeToString(nid) != t.peer.NodeID {
 			return errors.New("authority: peer node_id mismatch")
 		}
-		if !t.requireEntity {
-			return t.checkStaticPeerNotRevoked(edPub)
-		}
+	}
+	if !t.requireEntity && (t.peer.SignKey != "" || t.peer.NodeID != "") {
+		return t.checkStaticPeerNotRevoked(edPub)
 	}
 	// Verify against active authority Node.sign_key in oplog state.
 	return t.verifyPeerNodeEntity(edPub)
@@ -308,45 +316,20 @@ func (t *httpPeerTransport) verifyPeerServer(cs tls.ConnectionState) error {
 // explicitly marked revoked in the current oplog state (once bootstrapped).
 func (t *httpPeerTransport) checkStaticPeerNotRevoked(edPub ed25519.PublicKey) error {
 	if t.server == nil || t.server.cfg.Store == nil {
-		return nil
+		return errors.New("authority: no store to verify peer revocation")
 	}
 	if _, hasHead := t.server.cfg.Store.ChainHead(); !hasHead {
 		return nil
 	}
-	ost, err := t.server.oplogState()
-	if err != nil || ost == nil {
-		return nil
-	}
-	if nid, err := creds.NodeID(edPub); err == nil {
-		if ost.Revoked[oplog.EntityKey{Type: oplog.EntityNode, ID: string(nid)}] {
-			return errors.New("authority: peer authority is revoked")
-		}
-	}
-	if t.peer.NodeID != "" {
-		if dec, err := hex.DecodeString(t.peer.NodeID); err == nil {
-			if ost.Revoked[oplog.EntityKey{Type: oplog.EntityNode, ID: string(dec)}] {
-				return errors.New("authority: peer authority is revoked")
-			}
-		}
-	}
-	for ek, fields := range ost.Entities {
-		if ek.Type != oplog.EntityNode {
-			continue
-		}
-		rawSK, has := fields[oplog.NodeSignKey]
-		if !has {
-			continue
-		}
-		var pk []byte
-		if cbor.Unmarshal(rawSK, &pk) == nil && bytes.Equal(pk, edPub) && ost.Revoked[ek] {
-			return errors.New("authority: peer authority is revoked")
-		}
-	}
-	return nil
+	return t.checkPeerEntity(edPub, false)
 }
 
 func (t *httpPeerTransport) verifyPeerNodeEntity(edPub ed25519.PublicKey) error {
-	if t.server == nil {
+	return t.checkPeerEntity(edPub, true)
+}
+
+func (t *httpPeerTransport) checkPeerEntity(edPub ed25519.PublicKey, requireEntity bool) error {
+	if t.server == nil || t.server.cfg.Store == nil {
 		return errors.New("authority: no state to verify peer cert")
 	}
 	var wantNodeID []byte
@@ -402,7 +385,7 @@ func (t *httpPeerTransport) verifyPeerNodeEntity(edPub ed25519.PublicKey) error 
 			}
 		}
 	}
-	if authorized {
+	if authorized || !requireEntity {
 		return nil
 	}
 	return errors.New("authority: peer cert is not an authorized authority")
@@ -479,12 +462,21 @@ func (t *httpPeerTransport) postCBOR(path string, payload []byte, maxResp int, t
 			return 0, nil, err
 		}
 		client = t.webpkiClient
+	} else if t.lastTLS != nil {
+		// SyncDigest may have learned a revocation since this connection's
+		// handshake. Recheck before sending SyncOps on a pooled connection.
+		if err := t.verifyPeerServer(*t.lastTLS); err != nil {
+			return 0, nil, err
+		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, nil, config.SanitizeError(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if !t.webpki {
+		t.lastTLS = resp.TLS
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxResp)+1))
 	if err != nil {
 		return 0, nil, config.SanitizeError(err)

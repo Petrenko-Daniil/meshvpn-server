@@ -167,7 +167,27 @@ func TestExhaustedFailedAuthSkipsSnapshotForUnknownCreds(t *testing.T) {
 		srv.handleHealth(httptest.NewRecorder(), r4)
 	}
 
+	for range 2 {
+		srv.allowFailedAuth(sync.EndpointSubmitOp, "admin-ip", "admin-subnet", remoteHost(natIP))
+	}
 	opsCallsBefore := cs.opsDigestCalls.Load()
+	for _, path := range []string{sync.PathSubmitOp, sync.PathSyncDigest, sync.PathSyncOps} {
+		r := httptest.NewRequest(http.MethodPost, path, nil)
+		r.RemoteAddr = natIP
+		r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{unknownLeaf}}
+		w := httptest.NewRecorder()
+		switch path {
+		case sync.PathSubmitOp:
+			srv.handleSubmitOp(w, r)
+		case sync.PathSyncDigest:
+			srv.handleSyncDigest(w, r)
+		default:
+			srv.handleSyncOps(w, r)
+		}
+		if w.Code != http.StatusTooManyRequests {
+			t.Fatalf("%s unknown peer = %d", path, w.Code)
+		}
+	}
 	for i := range 10 {
 		tok := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{byte(0x10 + i)}, 24))
 
@@ -219,6 +239,7 @@ func TestExhaustedFailedAuthSkipsSnapshotForUnknownCreds(t *testing.T) {
 	}
 	rDev := httptest.NewRequest(http.MethodPost, "https://authority"+sync.PathGetBundleChallenge, bytes.NewReader(chBody))
 	rDev.RemoteAddr = natIP
+	rDev.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{unknownLeaf}} // challenge authenticates only the bearer
 	rDev.Header.Set("Content-Type", "application/cbor")
 	rDev.Header.Set("Authorization", "Bearer "+devTok)
 	wDev := httptest.NewRecorder()
@@ -727,5 +748,67 @@ func TestExhaustedFailedAuthRefreshesForNewAndUnsuspendedCredentials(t *testing.
 	srv.handleGetSubscription(wFutActive, rFutActive)
 	if wFutActive.Code != http.StatusOK {
 		t.Fatalf("future device after activation behind exhausted NAT IP = %d, want 200", wFutActive.Code)
+	}
+}
+
+func TestSubscriptionConditionalHitSkipsBusyCompilerAfterAuth(t *testing.T) {
+	fx := newScaledFixture(t, 1)
+	s := fx.srv
+	id := fx.devices[0]
+	_, tok, err := sync.SubToken(fx.tn.secrets.SubSecret[:], fx.devUser[string(id)], id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(token, format, tag string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, sync.PathGetSubscription+"/"+token+"?format="+format, nil)
+		r.Header.Set("If-None-Match", tag)
+		w := httptest.NewRecorder()
+		s.handleGetSubscription(w, r)
+		return w
+	}
+	w := get(tok, "links", "")
+	tag := w.Header().Get("ETag")
+	if w.Code != 200 || tag == "" {
+		t.Fatalf("first response: %d", w.Code)
+	}
+	s.compileSem = make(chan struct{}, 1)
+	s.compileSem <- struct{}{}
+	s.compileQueueWait = time.Millisecond
+	if got := get(tok, "links", tag); got.Code != 304 || got.Header().Get("ETag") != tag {
+		t.Fatalf("cached response = %d", got.Code)
+	}
+	if got := get(tok, "clash", tag); got.Code != 503 {
+		t.Fatalf("wrong format cache hit %d", got.Code)
+	}
+	sec := fx.tn.secrets
+	sec.SubSecret[0] ^= 1
+	s.UpdateSecrets(sec)
+	if got := get(tok, "links", tag); got.Code != 404 {
+		t.Fatalf("stale credential = %d", got.Code)
+	}
+}
+
+func TestInvalidationDuringBundleCompilation(t *testing.T) {
+	fx := newScaledFixture(t, 1)
+	s := fx.srv
+	bc := &blockingCompiler{inner: &DefaultCompiler{Rand: realRand{}}, entered: make(chan struct{}, 1), release: make(chan struct{})}
+	s.cfg.Compiler = bc
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.serveGetBundle(t.Context(), &sync.GetBundleRequest{Version: 1, NetworkID: fx.tn.netID[:], Audience: sync.Audience{Kind: sync.AudienceDevice, ID: fx.devices[0]}})
+		done <- err
+	}()
+	select {
+	case <-bc.entered:
+	case err := <-done:
+		t.Fatalf("did not enter compiler: %v", err)
+	case <-time.After(5 * time.Second):
+		close(bc.release)
+		t.Fatal("timeout")
+	}
+	s.InvalidateBundles()
+	close(bc.release)
+	if err := <-done; err != sync.ErrUnavailable || len(s.firstSeq) != 0 {
+		t.Fatalf("stale result: %v", err)
 	}
 }

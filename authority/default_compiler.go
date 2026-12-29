@@ -229,7 +229,10 @@ type compileFlight struct {
 	err  error
 }
 
+type subValidatorKey struct{ userID, deviceID, format string }
+
 type cachedBundleCompiler struct {
+	validators   gosync.Map // subValidatorKey -> strong ETag, bounded by active devices and formats
 	key          bundleCompilerKey
 	chains       []compile.Chain // cloned snapshot of Overlay.Chains (only field read by compile.ChainPaths)
 	probeSink    *bundle.ProbeSink
@@ -632,14 +635,13 @@ func hasTimerPlan(st *compile.State) bool {
 	return false
 }
 
-func (c *DefaultCompiler) bundleCompiler(st *compile.State, sec SecretsSnapshot, nowMs, nowUnixSec int64) (*cachedBundleCompiler, error) {
+func compilerKey(st *compile.State, sec SecretsSnapshot, nowMs int64) bundleCompilerKey {
 	prevCredActive := sec.HasCredSecret && isPrevCredSecretActive(sec, nowMs)
 	var prevCred [32]byte
 	if prevCredActive {
 		prevCred = *sec.PrevCredSecret
-		sec.PrevCredSecret = &prevCred
 	}
-	key := bundleCompilerKey{
+	return bundleCompilerKey{
 		state:           st,
 		secretGen:       sec.SecretGen,
 		gRotatedAtUnix:  sec.GRotatedAtUnix,
@@ -650,6 +652,13 @@ func (c *DefaultCompiler) bundleCompiler(st *compile.State, sec SecretsSnapshot,
 		prevCredSecret:  prevCred,
 		hasPseudoSecret: sec.HasPseudoSecret,
 		pseudoSecret:    sec.PseudoSecret,
+	}
+}
+
+func (c *DefaultCompiler) bundleCompiler(st *compile.State, sec SecretsSnapshot, nowMs, nowUnixSec int64) (*cachedBundleCompiler, error) {
+	key := compilerKey(st, sec, nowMs)
+	if key.prevCredActive {
+		sec.PrevCredSecret = &key.prevCredSecret
 	}
 	if entry := c.cachedBC.Load(); entry.matches(key, c.Overlay, c.ProbeSink, nowUnixSec) {
 		return entry, nil

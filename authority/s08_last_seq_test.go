@@ -2,6 +2,14 @@ package authority
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"math"
+	"meshvpn.local/core/crypto"
+	"meshvpn.local/core/oplog"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -119,5 +127,64 @@ func TestLastSeqPersistedAcrossRestartAndReset(t *testing.T) {
 	}
 	if _, err := bundle.Verify(r4.Bundle, recip, local3, hlc.New(clk.Now(), 0).Uint64()); err != nil {
 		t.Fatalf("bundle after config-reset restart failed anti-rollback verify: %v", err)
+	}
+}
+
+func TestSequenceBoundariesAndDurability(t *testing.T) {
+	tn := newTestNet(t)
+	cfg := ServerConfig{NetworkID: tn.netID, AuthorityID: tn.auth1ID, SignKey: tn.auth1Sign, IssuerKey: tn.issuer1, Store: loadStore(t, tn, true), Clock: newFixedClock(time.Now().UnixMilli()), Rand: realRand{}, Secrets: tn.secrets, DataDir: t.TempDir()}
+	s, err := NewServer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	req := &sync.GetBundleRequest{Version: 1, NetworkID: tn.netID[:], Audience: sync.Audience{Kind: sync.AudienceDevice, ID: tn.deviceID}, KnownSeq: math.MaxInt64}
+	if resp, err := s.serveGetBundle(t.Context(), req); resp != nil || err != sync.ErrBadValue {
+		t.Fatalf("overflow: %v %v", resp, err)
+	}
+	req.KnownSeq = 20
+	resp, err := s.serveGetBundle(t.Context(), req)
+	if err != nil || resp.Seq != 21 {
+		t.Fatalf("ordinary request poisoned: %v %v", resp, err)
+	}
+	s.pruneAudienceSeq(&oplog.State{}, crypto.Hash{})
+	if len(s.lastSeq) != 1 {
+		t.Fatal("pruned floor on incomplete snapshot")
+	}
+	if err := s.seqStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := s.serveGetBundle(t.Context(), req); resp != nil || err != sync.ErrUnavailable {
+		t.Fatalf("undurable response: %v %v", resp, err)
+	}
+}
+
+func TestLegacySequenceFloorSurvivesConfigChangeAndStaleJSON(t *testing.T) {
+	tn := newTestNet(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, firstSeqFileName)
+	key := fmt.Sprintf("1:%x", tn.deviceID)
+	raw, _ := json.Marshal(persistedFirstSeq{Version: 1, NetworkID: fmt.Sprintf("%x", tn.netID[:]), ConfigDigest: "old", FirstSeq: map[string]uint64{key: 48}})
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	open := func() (*seqStore, map[string]uint64, map[string]int64, map[string]uint64) {
+		return openSeqStore(dir, tn.netID, "new", "secret", 1000, slog.Default())
+	}
+	store, first, _, last := open()
+	if store == nil || last[key] != 48 || len(first) != 0 {
+		t.Fatal("legacy floor lost or stale cache retained")
+	}
+	if err := store.ApplyBatch(seqBatch{secDigest: "secret", upserts: map[string]seqRowUpdate{key: {hasFirst: true, firstSeq: 50, hasLast: true, lastSeq: 51}}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	store, first, _, last = open()
+	defer func() { _ = store.Close() }()
+	if first[key] != 50 || last[key] != 51 {
+		t.Fatalf("stale JSON replayed: %v %v", first, last)
 	}
 }

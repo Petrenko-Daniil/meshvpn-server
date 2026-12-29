@@ -1591,6 +1591,15 @@ JSON
   assert_contains "$(cat "$cfg")" '"log_level": "debug"' "upgrade updated log_level"
   assert_contains "$(cat "$cfg")" '"cred_secret_hex":' "upgrade preserved legacy inline secrets"
 
+  local bad
+  for bad in '{broken}' '{}' '{"sub_secret_hex":"invalid"}'; do
+    if PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" --secrets-stdin --no-start --firewall none <<<"$bad" >/dev/null 2>&1; then
+      printf 'FAIL: accepted invalid secrets input\n' >&2
+      return 1
+    fi
+  done
+  assert_contains "$(cat "$cfg")" '"cred_secret_hex":' "invalid stdin keeps old secrets"
+
   # 2. Subsequent migration to --secrets-stdin and uninstall both succeed.
   printf '{"cred_secret_hex":"%s","pseudo_secret_hex":"%s","sub_secret_hex":"%s"}\n' \
     "$NET_ID" "$NET_ID" "$NET_ID" | \
@@ -1599,6 +1608,9 @@ JSON
       --secrets-stdin \
       --firewall none \
       --no-start >/dev/null
+  chmod 0644 "${env_dir}/root/etc/meshd/authority-secrets.json"
+  printf '{"cred_secret_hex":"%s","pseudo_secret_hex":"%s","sub_secret_hex":"%s"}\n' "$NET_ID" "$NET_ID" "$NET_ID" |
+    PATH="${env_dir}/bin:$PATH" MESHD_ROOT="${env_dir}/root" "$INSTALL_SH" --secrets-stdin --firewall none --no-start >/dev/null
   assert_eq "600" "$(stat -c '%a' "${env_dir}/root/etc/meshd/authority-secrets.json")" "migrated secrets_file is 0600"
   assert_eq "640" "$(stat -c '%a' "$cfg")" "migrated config.json stays 0640"
   assert_contains "$(cat "$cfg")" '"secrets_file":' "migrated config references secrets_file"

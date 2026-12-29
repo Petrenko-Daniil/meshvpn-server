@@ -351,7 +351,7 @@ func TestVerifyPeerServerPinnedSignKey(t *testing.T) {
 	}
 	state := peerCertState(tls.VersionTLS13, pub)
 
-	ok := &httpPeerTransport{peer: config.AuthorityPeer{SignKey: hex.EncodeToString(pub)}}
+	ok := &httpPeerTransport{server: &Server{cfg: ServerConfig{Store: sync.NewMemStore()}}, peer: config.AuthorityPeer{SignKey: hex.EncodeToString(pub)}}
 	if err := ok.verifyPeerServer(state); err != nil {
 		t.Fatalf("matching pinned sign_key rejected: %v", err)
 	}
@@ -376,7 +376,7 @@ func TestVerifyPeerServerPinnedNodeID(t *testing.T) {
 	}
 	state := peerCertState(tls.VersionTLS13, pub)
 
-	ok := &httpPeerTransport{peer: config.AuthorityPeer{NodeID: hex.EncodeToString(nid)}}
+	ok := &httpPeerTransport{server: &Server{cfg: ServerConfig{Store: sync.NewMemStore()}}, peer: config.AuthorityPeer{NodeID: hex.EncodeToString(nid)}}
 	if err := ok.verifyPeerServer(state); err != nil {
 		t.Fatalf("matching pinned node_id rejected: %v", err)
 	}
@@ -435,10 +435,27 @@ func TestVerifyPeerServerRejectsRevokedStaticPeer(t *testing.T) {
 		t.Fatalf("active static peer (NodeID) rejected: %v", err)
 	}
 
+	trByKey.lastTLS = &state
+	trByKey.ctx = context.Background()
+	trByKey.client = &http.Client{}
+	trByKey.peer.URL = "https://peer.example"
+	srv.cfg.Store = &staleRevokedStore{Store: st}
+	if err := trByKey.verifyPeerServer(state); err == nil {
+		t.Fatal("accepted peer without a readable revocation snapshot")
+	}
+	srv.cfg.Store = st
+	trByKey.peer.NodeID = strings.Repeat("00", 32)
+	if err := trByKey.verifyPeerServer(state); err == nil {
+		t.Fatal("matching sign key shadowed mismatched node ID")
+	}
+	trByKey.peer.NodeID = ""
 	// Revoke peer authority's EntityNode in the oplog.
 	ob := newOpBuilder(tn, uint64(len(tn.initialOps)), lastOpHash(t, tn))
 	ob.ingest(t, st, oplog.EntityNode, tn.auth2ID[:], oplog.ActionRevoke, clk.Now()+1000, nil)
 
+	if _, _, err := trByKey.postCBOR(sync.PathSyncOps, nil, 1, time.Second); err == nil || !strings.Contains(err.Error(), "revoked") {
+		t.Fatalf("pooled connection after revocation: %v", err)
+	}
 	// Static peers MUST now be rejected fail-closed once revoked in oplog.
 	if err := trByKey.verifyPeerServer(state); err == nil {
 		t.Fatal("revoked static peer (SignKey) was accepted")

@@ -66,6 +66,19 @@ type Fetcher struct {
 	st  map[string]*resState
 }
 
+// io.Reader does not promise concurrent access. Jitter and sealing
+// share this source across workers.
+type lockedRand struct {
+	mu sync.Mutex
+	r  io.Reader
+}
+
+func (r *lockedRand) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.r.Read(p)
+}
+
 type resState struct {
 	sourceGen    uint64
 	next         time.Time
@@ -93,6 +106,7 @@ func New(cfg Config) (*Fetcher, error) {
 	if cfg.DegradedHold <= 0 {
 		cfg.DegradedHold = DefaultDegradedHold
 	}
+	cfg.Rand = &lockedRand{r: cfg.Rand}
 	cfg.Overlay = slices.Clone(cfg.Overlay)
 	return &Fetcher{cfg: cfg, st: map[string]*resState{}}, nil
 }
@@ -127,11 +141,24 @@ type Result struct {
 // node_ids. It returns the results of the attempts made.
 func (f *Fetcher) Tick(ctx context.Context, resources []Resource, live [][]byte) []Result {
 	now := f.cfg.Clock.Now()
-	var out []Result
+	type job struct {
+		res  Resource
+		prev *extsub.ExternalSubSnapshot
+	}
+	var jobs []job
+	active := make(map[string]bool, len(resources))
 	for _, res := range resources {
 		if res.Status != 0 && res.Status != StatusActive {
 			continue
 		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		id := string(res.ID)
+		if active[id] {
+			continue
+		}
+		active[id] = true
 		prev, version, have := f.load(res)
 		fresh := have && now.Sub(version) < FailoverAge(f.interval(res, prev))
 		if !Responsible(res, f.cfg.Self, live, fresh) {
@@ -141,10 +168,44 @@ func (f *Fetcher) Tick(ctx context.Context, resources []Resource, live [][]byte)
 		if !f.due(res, prev, version, have, now) {
 			continue
 		}
-		r := f.refresh(ctx, res, prev)
-		out = append(out, r)
+		jobs = append(jobs, job{res, prev})
 	}
-	return out
+	f.mu.Lock()
+	for id := range f.st {
+		if !active[id] {
+			delete(f.st, id)
+		}
+	}
+	f.mu.Unlock()
+	if len(jobs) == 0 {
+		return nil
+	}
+	// Preserve input order and bound both workers and in-flight responses.
+	const maxWorkers = 4
+	out := make([]Result, len(jobs))
+	work := make(chan int)
+	var wg sync.WaitGroup
+	for range min(len(jobs), maxWorkers) {
+		wg.Go(func() {
+			for i := range work {
+				j := jobs[i]
+				out[i] = f.refresh(ctx, j.res, j.prev)
+			}
+		})
+	}
+	n := 0
+dispatch:
+	for i := range jobs {
+		select {
+		case work <- i:
+			n++
+		case <-ctx.Done():
+			break dispatch
+		}
+	}
+	close(work)
+	wg.Wait()
+	return out[:n]
 }
 
 // Refresh refreshes one resource now, regardless of schedule and

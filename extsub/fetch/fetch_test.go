@@ -1123,3 +1123,23 @@ func TestRefresherChangeDetectionConditionalAndBackoff(t *testing.T) {
 		t.Errorf("post-recovery state = %+v, want 0 failures and empty error", st)
 	}
 }
+
+func TestRedirectDropsProfileAcrossOrigins(t *testing.T) {
+	a := httptest.NewRequest("GET", "https://a.example/sub", nil)
+	b := httptest.NewRequest("GET", "https://b.example/sub", nil)
+	extra := map[string]string{"x-hwid": "test", "X-device-os": "test", "X-ver-os": "test", "X-device-model": "test", " X-Custom ": "test"}
+	for i, via := range [][]*http.Request{{a}, {b}, {a, b}} {
+		r := httptest.NewRequest("GET", "https://a.example/next", nil)
+		applyRequestHeaders(r, "test", "test", Options{ExtraHeaders: extra, IfNoneMatch: "tag"})
+		r.Header.Set("Referer", "sensitive")
+		stripRedirectHeaders(r, via, extra)
+		if r.Header.Get("Referer") != "" {
+			t.Fatal("referer preserved")
+		}
+		for _, k := range []string{"X-Hwid", "X-Device-OS", "X-Ver-Os", "X-Device-Model", "X-Custom", "If-None-Match"} {
+			if (r.Header.Get(k) != "") != (i == 0) {
+				t.Fatalf("chain %d: unexpected %s", i, k)
+			}
+		}
+	}
+}

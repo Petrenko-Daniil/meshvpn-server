@@ -43,7 +43,7 @@ const readOrEscalateMask = windows.FILE_READ_DATA |
 // read access (or WRITE_DAC/WRITE_OWNER) to anyone other than the file owner,
 // NT AUTHORITY\SYSTEM, or BUILTIN\Administrators, and returns its contents.
 func Read(path string) ([]byte, error) {
-	f, err := openAndCheck(path)
+	f, err := OpenChecked(path)
 	if err != nil {
 		return nil, err
 	}
@@ -59,14 +59,15 @@ func Read(path string) ([]byte, error) {
 // read access (or WRITE_DAC/WRITE_OWNER) to anyone other than the file owner,
 // NT AUTHORITY\SYSTEM, or BUILTIN\Administrators.
 func Check(path string) error {
-	f, err := openAndCheck(path)
+	f, err := OpenChecked(path)
 	if err != nil {
 		return err
 	}
 	return f.Close()
 }
 
-func openAndCheck(path string) (*os.File, error) {
+// OpenChecked checks access permissions on the returned file handle. The caller closes it.
+func OpenChecked(path string) (*os.File, error) {
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, fmt.Errorf("stat %s: %w", path, err)

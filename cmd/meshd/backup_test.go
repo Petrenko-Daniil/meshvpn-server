@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
@@ -133,3 +134,86 @@ func restoreTarget(t *testing.T, base string) (cfgPath, keyDir, dbPath string) {
 }
 
 const testNetworkID = "0000000000000000000000000000000000000000000000000000000000000000"
+
+func TestBackupSequenceRoundTrip(t *testing.T) {
+	base := t.TempDir()
+	cfg, _, dbPath := backupFixture(t, base)
+	source := filepath.Join(filepath.Dir(dbPath), backupSeqEntry)
+	db, err := sql.Open("sqlite", source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	_, err = db.Exec(`PRAGMA journal_mode=WAL;
+		CREATE TABLE seq_meta(k TEXT, v TEXT);
+		INSERT INTO seq_meta VALUES('network_id','network');
+		CREATE TABLE audience_seq(first_seq INTEGER,first_issued_at INTEGER,last_seq INTEGER);
+		INSERT INTO audience_seq VALUES(4,100,17)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(base, "backup.tar")
+	var out bytes.Buffer
+	if err := cmdBackup([]string{"--config", cfg, archive}, &out, &out); err != nil {
+		t.Fatal(err)
+	}
+	cfg2, _, dst := restoreTarget(t, t.TempDir())
+	if err := cmdRestore([]string{"--config", cfg2, archive}, &out, &out); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := sql.Open("sqlite", filepath.Join(filepath.Dir(dst), backupSeqEntry))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = restored.Close() }()
+	var first, last int
+	if err := restored.QueryRow("SELECT first_seq,last_seq FROM audience_seq").Scan(&first, &last); err != nil || last != 17 || first != 0 {
+		t.Fatalf("restored floors %d %d %v", first, last, err)
+	}
+}
+
+func TestRestoreReplaceableSequenceDB(t *testing.T) {
+	path := filepath.Join(t.TempDir(), backupSeqEntry)
+	if err := checkReplaceableSequenceDB(path); err != nil {
+		t.Fatalf("missing: %v", err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec(`CREATE TABLE audience_seq(last_seq INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkReplaceableSequenceDB(path); err != nil {
+		t.Fatalf("empty: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO audience_seq VALUES(1)`); err != nil {
+		t.Fatal(err)
+	}
+	if checkReplaceableSequenceDB(path) == nil {
+		t.Fatal("overwrote sequence floors")
+	}
+}
+
+func TestBackupLimitsAndSidecars(t *testing.T) {
+	var l archiveLimits
+	if l.add(backupSecretsEntry, maxBackupFileBytes+1) == nil || l.add(backupStateEntry, maxBackupDBBytes+1) == nil {
+		t.Fatal("oversized entry allowed")
+	}
+	l.bytes = maxBackupBytes
+	if l.add("keys/key", 1) == nil {
+		t.Fatal("aggregate overflow")
+	}
+	l = archiveLimits{count: maxBackupEntries}
+	if l.add("keys/key", 0) == nil {
+		t.Fatal("entry overflow")
+	}
+	dst := filepath.Join(t.TempDir(), backupStateEntry)
+	if err := os.WriteFile(dst+"-wal", []byte("pending"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if checkNoSidecars(dst) == nil {
+		t.Fatal("ignored WAL")
+	}
+}

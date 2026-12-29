@@ -424,3 +424,40 @@ func TestKeysClosedDBErrorIsSticky(t *testing.T) {
 		t.Fatal("Sync returned nil after Keys on closed db")
 	}
 }
+
+func TestApplyClosedDatabaseSticky(t *testing.T) {
+	s, _ := openTemp(t)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var b env.Batch
+	b.Put("test", nil)
+	if err := s.Apply(&b); err == nil || s.Sync() != err || s.Err() != err {
+		t.Fatalf("Apply failure not recorded: %v", err)
+	}
+}
+
+func TestSnapshotModeAndAmbiguousPath(t *testing.T) {
+	s, path := openTemp(t)
+	s.Put("test", []byte("ok"))
+	dst := path + ".copy"
+	if err := s.Snapshot(dst); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(dst); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+		t.Fatalf("snapshot: %v %v", info, err)
+	}
+	if err := s.Snapshot(dst); err == nil {
+		t.Fatal("overwrote existing snapshot")
+	}
+	if bad, err := Open(path + "?other"); err == nil {
+		_ = bad.Close()
+		t.Fatal("accepted ambiguous DSN")
+	}
+	if err := SnapshotFile(path+".absent", dst+"2"); err == nil {
+		t.Fatal("missing source created")
+	}
+	if err := SnapshotFile(path, dst+"3"); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -18,7 +18,7 @@ import (
 	"io"
 	"log"
 	"log/slog"
-	"maps"
+	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -92,7 +92,7 @@ type ServerConfig struct {
 	// external subscription fetcher.
 	OnOpAccepted func()
 	// DataDir optionally persists authority-local metadata (per-audience
-	// firstSeq thresholds) in an atomic file so restarts with unchanged
+	// firstSeq thresholds) in SQLite so restarts with unchanged
 	// compile inputs do not force every device to recompile its bundle.
 	// When empty, firstSeq is kept in memory only.
 	DataDir string
@@ -129,6 +129,10 @@ const (
 	defaultMaxCompileQueue        = 256
 	defaultCompileQueueWait       = 2 * time.Second
 	defaultMaxInFlightRequests    = 1024
+	// maxConnections bounds live connections per listener, including TLS
+	// handshakes and idle keep-alive clients. It stays well above the polling
+	// population (1000+ users) and below the unit's LimitNOFILE.
+	maxConnections = 8192
 )
 
 // Server serves the six v1 authority endpoints over HTTPS/TLS 1.3 and runs
@@ -163,6 +167,7 @@ type Server struct {
 	firstSeq          map[string]uint64
 	firstIssuedAt     map[string]int64
 	firstSeqVer       uint64
+	bundleEpoch       uint64
 	pendingClearFirst bool
 	pendingSeqUpserts map[string]seqRowUpdate
 	pendingSeqDeletes map[string]struct{}
@@ -331,6 +336,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	var ss *seqStore
 	if cfg.DataDir != "" {
 		ss, firstSeq, firstIssuedAt, lastSeq = openSeqStore(cfg.DataDir, cfg.NetworkID, cfgDigest, secDigest, cfg.BundleTTL.Milliseconds(), cfg.Logger)
+		if ss == nil {
+			return nil, errors.New("authority: cannot load durable audience sequences")
+		}
 		for k, v := range firstSeq {
 			if lastSeq[k] < v {
 				lastSeq[k] = v
@@ -344,7 +352,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	maxCompiles := cfg.MaxConcurrentCompiles
 	if maxCompiles <= 0 {
-		maxCompiles = max(runtime.GOMAXPROCS(0)*2, 16)
+		maxCompiles = min(max(runtime.GOMAXPROCS(0)*2, 16), 32)
 	}
 	maxCompileQueue := cfg.MaxCompileQueue
 	if maxCompileQueue <= 0 {
@@ -462,6 +470,7 @@ func (s *Server) InvalidateBundles() {
 }
 
 func (s *Server) markClearFirstSeqLocked() {
+	s.bundleEpoch++
 	s.pendingClearFirst = true
 	for k, u := range s.pendingSeqUpserts {
 		if u.hasLast {
@@ -592,7 +601,28 @@ func (s *Server) newHTTPServer(handler http.Handler, tlsCfg *tls.Config) *http.S
 	if it <= 0 {
 		it = defaultIdleTimeout
 	}
+	// Bound live connections including TLS handshakes and idle clients.
+	// Keep the listener's concrete *tls.Conn for net/http HTTP/2 support.
+	var connMu gosync.Mutex
+	connections := make(map[net.Conn]struct{})
 	return &http.Server{
+		ConnState: func(c net.Conn, state http.ConnState) {
+			switch state {
+			case http.StateNew:
+				connMu.Lock()
+				if len(connections) >= maxConnections {
+					connMu.Unlock()
+					_ = c.Close()
+					return
+				}
+				connections[c] = struct{}{}
+				connMu.Unlock()
+			case http.StateClosed, http.StateHijacked:
+				connMu.Lock()
+				delete(connections, c)
+				connMu.Unlock()
+			}
+		},
 		Handler:           handler,
 		ErrorLog:          log.New(io.Discard, "", 0),
 		ReadHeaderTimeout: rht,
@@ -775,26 +805,27 @@ func (s *Server) cachedCredentialKnown(r *http.Request, allowBearer, checkSubTok
 		_, err := fresh.matchNodeSignKey(edPub)
 		return err == nil
 	}
-	if allowBearer {
-		tok := parseBearerToken(r.Header.Get("Authorization"))
-		if len(tok) != bundleTokenEncodedLen {
-			return false
-		}
-		snap := s.cachedSnapshot()
-		if snap == nil {
-			return true
-		}
-		if _, ok := snap.matchBundleToken(tok); ok {
-			return true
-		}
-		fresh := s.snapshotForDepletedAuth(snap)
-		if fresh == snap {
-			return false
-		}
-		_, ok := fresh.matchBundleToken(tok)
-		return ok
+	return allowBearer && s.cachedBearerKnown(r)
+}
+
+func (s *Server) cachedBearerKnown(r *http.Request) bool {
+	tok := parseBearerToken(r.Header.Get("Authorization"))
+	if len(tok) != bundleTokenEncodedLen {
+		return false
 	}
-	return false
+	snap := s.cachedSnapshot()
+	if snap == nil {
+		return true
+	}
+	if _, ok := snap.matchBundleToken(tok); ok {
+		return true
+	}
+	fresh := s.snapshotForDepletedAuth(snap)
+	if fresh == snap {
+		return false
+	}
+	_, ok := fresh.matchBundleToken(tok)
+	return ok
 }
 
 // Start binds the TLS 1.3 HTTPS listener(s) and starts the peer sync loop.
@@ -1084,6 +1115,10 @@ func (s *Server) handleNotFound(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleSubmitOp(w http.ResponseWriter, r *http.Request) {
+	if depleted, retry := s.failedAuthDepleted(sync.EndpointSubmitOp, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); depleted && !s.cachedCredentialKnown(r, false, false, "") {
+		writeRateLimitedCBOR(w, retry)
+		return
+	}
 	caller, authErr := s.authenticateRequest(r, false)
 	if authErr != nil && !errors.Is(authErr, sync.ErrUnauthorized) {
 		if !errors.Is(authErr, sync.ErrUnavailable) {
@@ -1262,6 +1297,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCBORPost(w http.ResponseWriter, r *http.Request, maxBytes int, fn func(sync.Caller, []byte) sync.RawResult) {
+	if depleted, retry := s.failedAuthDepleted(sync.EndpointSubmitOp, "admin-ip", "admin-subnet", remoteHost(r.RemoteAddr)); depleted && !s.cachedCredentialKnown(r, false, false, "") {
+		writeRateLimitedCBOR(w, retry)
+		return
+	}
 	caller, authErr := s.authenticateRequest(r, false)
 	if authErr != nil {
 		if !errors.Is(authErr, sync.ErrUnavailable) {
@@ -1317,7 +1356,7 @@ func (s *Server) handleGetBundleChallenge(w http.ResponseWriter, r *http.Request
 	// devices are not blocked by unrelated strangers exhausting the IP or
 	// subnet failed-auth budget. Only missing or invalid tokens charge them.
 	host := remoteHost(r.RemoteAddr)
-	if depleted, retry := s.failedAuthDepleted(sync.EndpointGetBundleChallengePreAuth, "ip", "subnet", host); depleted && !s.cachedCredentialKnown(r, true, false, "") {
+	if depleted, retry := s.failedAuthDepleted(sync.EndpointGetBundleChallengePreAuth, "ip", "subnet", host); depleted && !s.cachedBearerKnown(r) {
 		writeRateLimitedCBOR(w, retry)
 		return
 	}
@@ -1636,7 +1675,7 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 	notAfterHLC := hlc.New(nowMs+s.cfg.BundleTTL.Milliseconds(), 0).Uint64()
 
 	ost, err := s.cfg.Store.OplogStateSnapshot(hlc.New(nowMs, 0))
-	if err != nil {
+	if err != nil || ost == nil {
 		return nil, sync.ErrUnavailable
 	}
 
@@ -1694,7 +1733,13 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 
 	// §4.4 rule 3: monotonic Seq across authorities and restarts.
 	s.mu.Lock()
-	seq := max(s.lastSeq[audKey], s.firstSeq[audKey], req.KnownSeq) + 1
+	floor := max(s.lastSeq[audKey], s.firstSeq[audKey], req.KnownSeq)
+	if floor >= math.MaxInt64 {
+		s.mu.Unlock()
+		return nil, sync.ErrBadValue
+	}
+	seq := floor + 1
+	epoch := s.bundleEpoch
 	s.lastSeq[audKey] = seq
 	sec := s.secrets
 	secVer := s.secretsVer
@@ -1769,13 +1814,24 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 	if err != nil {
 		return nil, err
 	}
+	// A refresh or rotation during compilation must not repopulate
+	// invalidated freshness metadata or return stale secrets. A concurrent
+	// op is harmless: the response carries the old digest, so the next poll
+	// recompiles.
 	s.mu.Lock()
-	s.queueLastSeqUpsertLocked(audKey, seq)
-	if s.secretsVer == secVer {
-		curIssued, hasCur := s.firstIssuedAt[audKey]
-		if _, ok := s.firstSeq[audKey]; !ok || !hasCur || (curIssued == firstIssuedAt && !bundleFresh(nowMs, curIssued, halfTTLMs)) {
-			s.firstSeq[audKey] = seq
-			s.firstIssuedAt[audKey] = nowMs
+	if s.secretsVer != secVer || s.bundleEpoch != epoch || s.lastSeq[audKey] < seq {
+		s.mu.Unlock()
+		return nil, sync.ErrUnavailable
+	}
+	if s.cfg.DataDir != "" {
+		s.queueLastSeqUpsertLocked(audKey, seq)
+	}
+
+	curIssued, hasCur := s.firstIssuedAt[audKey]
+	if _, ok := s.firstSeq[audKey]; !ok || !hasCur || (curIssued == firstIssuedAt && !bundleFresh(nowMs, curIssued, halfTTLMs)) {
+		s.firstSeq[audKey] = seq
+		s.firstIssuedAt[audKey] = nowMs
+		if s.cfg.DataDir != "" {
 			s.queueFirstSeqUpsertLocked(audKey, seq, nowMs)
 		}
 	}
@@ -1787,6 +1843,12 @@ func (s *Server) serveGetBundle(ctx context.Context, req *sync.GetBundleRequest)
 	s.mu.Unlock()
 	if s.cfg.DataDir != "" {
 		s.persistFirstSeq(ver)
+		s.metaMu.Lock()
+		durable := s.persistedVer >= ver
+		s.metaMu.Unlock()
+		if !durable && s.seqStore.persistFloor(audKey, seq) != nil {
+			return nil, sync.ErrUnavailable
+		}
 	}
 	return &sync.GetBundleResponse{
 		Version:   sync.ProtocolVersion,
@@ -1950,6 +2012,31 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Only the default compiler has a cache identity that includes the
+	// compiled state, credential grace, timers and local compile inputs.
+	// Look up a validator only after authenticating and charging the token.
+	validatorKey := subValidatorKey{string(userID), string(devID), format}
+	currentCompiler := func() *cachedBundleCompiler {
+		dc, ok := s.cfg.Compiler.(*DefaultCompiler)
+		if !ok || compiled == nil {
+			return nil
+		}
+		entry := dc.cachedBC.Load()
+		if entry.matches(compilerKey(compiled, snap.secrets, nowMs), dc.Overlay, dc.ProbeSink, nowMs/1000) {
+			return entry
+		}
+		return nil
+	}
+	if inm := r.Header.Get("If-None-Match"); inm != "" {
+		if entry := currentCompiler(); entry != nil {
+			if tag, ok := entry.validators.Load(validatorKey); ok && ifNoneMatchMatches(inm, tag.(string)) {
+				s.setSubscriptionHeaders(w, tag.(string))
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+		}
+	}
+
 	releaseCompile, ok := s.acquireCompileSlot(r.Context())
 	if !ok {
 		w.Header().Set("Retry-After", "1")
@@ -1986,10 +2073,10 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 	}
 
 	etag := subscriptionETag(body)
-	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", "private, no-store")
-	w.Header().Set("Vary", "Authorization")
-	w.Header().Set("Profile-Update-Interval", strconv.Itoa(s.cfg.SubscriptionUpdateIntervalHours))
+	if entry := currentCompiler(); entry != nil {
+		entry.validators.Store(validatorKey, etag)
+	}
+	s.setSubscriptionHeaders(w, etag)
 	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
@@ -1997,6 +2084,13 @@ func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", ct)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
+}
+
+func (s *Server) setSubscriptionHeaders(w http.ResponseWriter, etag string) {
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("Vary", "Authorization")
+	w.Header().Set("Profile-Update-Interval", strconv.Itoa(s.cfg.SubscriptionUpdateIntervalHours))
 }
 
 func subscriptionETag(body []byte) string {
@@ -2238,7 +2332,10 @@ func (s *Server) seatProjectionCached(head chain.Hash, opsDig crypto.Hash, opCou
 	}
 	s.seatProjMu.Unlock()
 
-	ost, _ := s.cfg.Store.OplogStateSnapshot(now)
+	ost, err := s.cfg.Store.OplogStateSnapshot(now)
+	if err != nil || ost == nil {
+		return nil, sync.ErrUnavailable
+	}
 	validUntilSec := seatNextExpirySec(ost, nowSec)
 
 	ch := chain.New()
@@ -2748,7 +2845,7 @@ func writeCBORError(w http.ResponseWriter, err error) {
 const (
 	firstSeqFileName    = "first_seq.json"
 	firstSeqFileVersion = 1
-	maxFirstSeqFileSize = 16 << 20
+	maxFirstSeqFileSize = 128 << 20 // allow legacy files beyond the old 16 MiB read cap
 )
 
 type persistedFirstSeq struct {
@@ -2819,59 +2916,27 @@ func compileConfigDigest(c Compiler) string {
 	return "default:" + hex.EncodeToString(sum[:])
 }
 
-func loadFirstSeqFile(path string, netID chain.Hash, cfgDigest, secDigest string, bundleTTLMs int64, log *slog.Logger) (map[string]uint64, map[string]int64) {
-	emptySeq := make(map[string]uint64)
-	emptyIssued := make(map[string]int64)
-	f, err := os.Open(path) //nolint:gosec // G304: authority-configured DataDir path
+func loadFirstSeqFile(path string) (*persistedFirstSeq, error) {
+	f, err := os.Open(path) //nolint:gosec // configured authority directory
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			log.Warn("authority: open first_seq file failed", "path", path, "err", err)
-		}
-		return emptySeq, emptyIssued
+		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-
-	data, err := io.ReadAll(io.LimitReader(f, maxFirstSeqFileSize+1))
-	if err != nil {
-		log.Warn("authority: read first_seq file failed", "path", path, "err", err)
-		return emptySeq, emptyIssued
-	}
-	if len(data) > maxFirstSeqFileSize {
-		log.Warn("authority: first_seq file too large, ignoring", "path", path)
-		return emptySeq, emptyIssued
-	}
 	var st persistedFirstSeq
-	if err := json.Unmarshal(data, &st); err != nil {
-		log.Warn("authority: decode first_seq file failed, ignoring", "path", path, "err", err)
-		return emptySeq, emptyIssued
+	dec := json.NewDecoder(io.LimitReader(f, maxFirstSeqFileSize+1))
+	if err := dec.Decode(&st); err != nil {
+		return nil, err
 	}
-	if st.Version != firstSeqFileVersion {
-		log.Warn("authority: unexpected first_seq file version, ignoring", "path", path, "version", st.Version)
-		return emptySeq, emptyIssued
+	if st.Version != firstSeqFileVersion || dec.Decode(new(any)) != io.EOF {
+		return nil, errors.New("authority: invalid legacy sequence file")
 	}
-	if st.NetworkID != hex.EncodeToString(netID[:]) {
-		log.Warn("authority: first_seq network_id mismatch, ignoring", "path", path)
-		return emptySeq, emptyIssued
+	if info, err := f.Stat(); err != nil || info.Size() > maxFirstSeqFileSize {
+		return nil, errors.New("authority: invalid legacy sequence file size")
 	}
-	if st.ConfigDigest != cfgDigest {
-		log.Info("authority: compile config changed, resetting persisted first_seq", "path", path)
-		return emptySeq, emptyIssued
-	}
-	if st.SecretsDigest != secDigest {
-		log.Info("authority: secrets changed, resetting persisted first_seq", "path", path)
-		return emptySeq, emptyIssued
-	}
-	if st.BundleTTLMs != bundleTTLMs {
-		log.Info("authority: bundle_ttl changed, resetting persisted first_seq", "path", path)
-		return emptySeq, emptyIssued
-	}
-	if st.FirstSeq == nil {
-		return emptySeq, emptyIssued
-	}
-	if st.FirstIssuedAt == nil {
-		return maps.Clone(st.FirstSeq), emptyIssued
-	}
-	return maps.Clone(st.FirstSeq), maps.Clone(st.FirstIssuedAt)
+	return &st, nil
 }
 
 // persistFirstSeq ensures the on-disk SQLite seqStore reflects at least ver
@@ -2933,9 +2998,8 @@ func (s *Server) persistFirstSeq(ver uint64) {
 			if err != nil {
 				// Re-queue failed delta under newer changes so a future retry persists it.
 				s.mu.Lock()
-				if batch.clearFirst {
-					s.pendingClearFirst = true
-				}
+				newerClear := s.pendingClearFirst
+				s.pendingClearFirst = newerClear || batch.clearFirst
 				if s.pendingSeqUpserts == nil {
 					s.pendingSeqUpserts = make(map[string]seqRowUpdate)
 				}
@@ -2947,7 +3011,7 @@ func (s *Server) persistFirstSeq(ver uint64) {
 						continue
 					}
 					if cur, exists := s.pendingSeqUpserts[k]; exists {
-						if !cur.hasFirst && u.hasFirst && !s.pendingClearFirst {
+						if !cur.hasFirst && u.hasFirst && !newerClear {
 							cur.hasFirst = true
 							cur.firstSeq = u.firstSeq
 							cur.firstIssuedAt = u.firstIssuedAt
@@ -2958,7 +3022,7 @@ func (s *Server) persistFirstSeq(ver uint64) {
 						}
 						s.pendingSeqUpserts[k] = cur
 					} else {
-						if s.pendingClearFirst {
+						if newerClear {
 							u.hasFirst = false
 							u.firstSeq = 0
 							u.firstIssuedAt = 0

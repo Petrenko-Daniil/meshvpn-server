@@ -800,15 +800,11 @@ func runExtsubFetchLoop(
 		}
 		fetcher.SetOverlay(authfetch.OverlayPrefixesFromState(ost))
 		resources := authfetch.ResourcesFromState(ost)
-		if len(resources) == 0 {
-			if len(lastHealth) > 0 {
-				clear(lastHealth)
-			}
-			return
-		}
 		activeIDs := make(map[string]struct{}, len(resources))
 		for _, res := range resources {
-			activeIDs[string(res.ID)] = struct{}{}
+			if res.Status == 0 || res.Status == authfetch.StatusActive {
+				activeIDs[string(res.ID)] = struct{}{}
+			}
 		}
 		for k := range lastHealth {
 			if _, ok := activeIDs[k]; !ok {

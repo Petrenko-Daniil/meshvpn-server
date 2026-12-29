@@ -4,11 +4,12 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"meshvpn.local/core/cbor"
 	"meshvpn.local/core/chain"
@@ -62,13 +63,19 @@ func openSeqStore(
 		return nil, firstSeq, firstIssuedAt, lastSeq
 	}
 	dbPath := filepath.Join(dataDir, seqDBFileName)
+	if strings.Contains(dbPath, "?") || strings.HasPrefix(dbPath, "file:") {
+		log.Warn("authority: ambiguous sqlite path")
+		return nil, nil, nil, nil
+	}
 	f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600) //nolint:gosec // G304: authority-configured DataDir path
 	if err != nil {
 		log.Warn("authority: open seq db file failed", "path", dbPath, "err", err)
 		return nil, firstSeq, firstIssuedAt, lastSeq
 	}
-	_ = f.Close()
-	_ = os.Chmod(dbPath, 0o600)
+	if err := errors.Join(f.Chmod(0o600), f.Close()); err != nil {
+		log.Warn("authority: securing sequence database failed", "err", err)
+		return nil, nil, nil, nil
+	}
 
 	dsn := dbPath +
 		"?_pragma=journal_mode(WAL)" +
@@ -97,35 +104,47 @@ func openSeqStore(
 		bundleTTLMs: ttlStr,
 	}
 
-	// One-time migration if legacy first_seq.json is present.
-	legacyPath := filepath.Join(dataDir, firstSeqFileName)
-	if _, statErr := os.Stat(legacyPath); statErr == nil {
-		legSeq, legIssued := loadFirstSeqFile(legacyPath, netID, cfgDigest, secDigest, bundleTTLMs, log)
-		batch := seqBatch{
-			clearFirst: true,
-			secDigest:  secDigest,
-			upserts:    make(map[string]seqRowUpdate, len(legSeq)),
+	// A committed metadata row is also the migration marker. A crash
+	// between COMMIT and unlink must never replay old cache thresholds.
+	loaded := false
+	defer func() {
+		if !loaded {
+			_ = db.Close()
 		}
-		for k, v := range legSeq {
-			batch.upserts[k] = seqRowUpdate{
-				firstSeq:      v,
-				firstIssuedAt: legIssued[k],
-				hasFirst:      true,
-				lastSeq:       v,
-				hasLast:       true,
+	}()
+	meta, err := ss.readMeta()
+	if err != nil {
+		log.Warn("authority: read seq store meta failed", "err", err)
+		return nil, nil, nil, nil
+	}
+	if len(meta) == 0 {
+		legacyPath := filepath.Join(dataDir, firstSeqFileName)
+		legacy, err := loadFirstSeqFile(legacyPath)
+		if err != nil {
+			log.Warn("authority: cannot migrate first_seq.json", "err", err)
+			return nil, nil, nil, nil
+		}
+		batch := seqBatch{clearFirst: true, secDigest: secDigest}
+		if legacy != nil && legacy.NetworkID == netIDHex {
+			matches := legacy.ConfigDigest == cfgDigest && legacy.SecretsDigest == secDigest && legacy.BundleTTLMs == bundleTTLMs
+			batch.upserts = make(map[string]seqRowUpdate, len(legacy.FirstSeq))
+			for k, v := range legacy.FirstSeq {
+				batch.upserts[k] = seqRowUpdate{firstSeq: v, firstIssuedAt: legacy.FirstIssuedAt[k], hasFirst: matches, lastSeq: v, hasLast: true}
 			}
 		}
 		if err := ss.ApplyBatch(batch); err != nil {
-			log.Warn("authority: migrate legacy first_seq.json failed", "err", err)
-		} else {
-			_ = os.Remove(legacyPath)
+			log.Warn("authority: migrate first_seq.json failed", "err", err)
+			return nil, nil, nil, nil
 		}
-	}
-
-	meta, err := ss.readMeta()
-	if err != nil {
-		log.Warn("authority: read seq store meta failed", "path", dbPath, "err", err)
-		return ss, firstSeq, firstIssuedAt, lastSeq
+		if legacy != nil && legacy.NetworkID == netIDHex {
+			if err := os.Remove(legacyPath); err != nil {
+				log.Warn("authority: remove migrated legacy metadata failed", "err", err)
+			}
+		}
+		meta, err = ss.readMeta()
+		if err != nil {
+			return nil, nil, nil, nil
+		}
 	}
 
 	resetAll := meta["network_id"] != "" && meta["network_id"] != netIDHex
@@ -138,7 +157,9 @@ func openSeqStore(
 		log.Warn("authority: seq store network_id mismatch, resetting", "path", dbPath)
 		if err := ss.resetAll(secDigest); err != nil {
 			log.Warn("authority: reset seq store failed", "err", err)
+			return nil, nil, nil, nil
 		}
+		loaded = true
 		return ss, firstSeq, firstIssuedAt, lastSeq
 	}
 	if resetFirst {
@@ -147,13 +168,14 @@ func openSeqStore(
 		}
 		if err := ss.ApplyBatch(seqBatch{clearFirst: true, secDigest: secDigest}); err != nil {
 			log.Warn("authority: reset first_seq in seq store failed", "err", err)
+			return nil, nil, nil, nil
 		}
 	}
 
 	rows, err := db.Query(`SELECT aud_key, first_seq, first_issued_at, last_seq FROM audience_seq`)
 	if err != nil {
 		log.Warn("authority: load audience_seq failed", "path", dbPath, "err", err)
-		return ss, firstSeq, firstIssuedAt, lastSeq
+		return nil, nil, nil, nil
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
@@ -165,7 +187,10 @@ func openSeqStore(
 		)
 		if err := rows.Scan(&audKey, &fSeq, &fIssuedAt, &lSeq); err != nil {
 			log.Warn("authority: scan audience_seq row failed", "err", err)
-			continue
+			return nil, nil, nil, nil
+		}
+		if fSeq < 0 || lSeq < 0 {
+			return nil, nil, nil, nil
 		}
 		if !resetFirst && fSeq > 0 {
 			firstSeq[audKey] = uint64(fSeq)
@@ -179,7 +204,9 @@ func openSeqStore(
 	}
 	if err := rows.Err(); err != nil {
 		log.Warn("authority: iterate audience_seq failed", "err", err)
+		return nil, nil, nil, nil
 	}
+	loaded = true
 	return ss, firstSeq, firstIssuedAt, lastSeq
 }
 
@@ -307,6 +334,9 @@ func (s *seqStore) ApplyBatch(batch seqBatch) error {
 			return err
 		}
 		for k, u := range batch.upserts {
+			if u.firstSeq > math.MaxInt64 || u.lastSeq > math.MaxInt64 {
+				return errors.New("authority: invalid persisted sequence")
+			}
 			var execErr error
 			if u.hasFirst {
 				var lSeq int64
@@ -382,23 +412,22 @@ func isAudiencePermanentlyGone(ost *oplog.State, audKey string) bool {
 		return true
 	}
 	fields, exists := ost.Entities[ek]
+	// An older snapshot, a partial sync or clock rollback can hide an
+	// audience temporarily. Only a tombstone proves revocation.
 	if !exists {
-		return true
+		return false
 	}
 	if entType == oplog.EntityDevice {
 		raw, has := fields[oplog.DeviceUser]
 		if !has {
-			return true
+			return false
 		}
 		var uid []byte
 		if err := cbor.Unmarshal(raw, &uid); err != nil {
-			return true
+			return false
 		}
 		uKey := oplog.EntityKey{Type: oplog.EntityUser, ID: string(uid)}
 		if ost.Revoked[uKey] {
-			return true
-		}
-		if _, uExists := ost.Entities[uKey]; !uExists {
 			return true
 		}
 	}
@@ -426,4 +455,13 @@ func (s *seqStore) loadFirstSeqMap() (map[string]uint64, error) {
 	return out, rows.Err()
 }
 
-var _ = fmt.Sprintf
+// persistFloor is a last-resort write when a cache update failed. Do not
+// change any metadata or mark the pending cache batch as committed.
+func (s *seqStore) persistFloor(key string, seq uint64) error {
+	if s == nil || seq > math.MaxInt64 {
+		return errors.New("authority: cannot persist sequence")
+	}
+	_, err := s.db.Exec(`INSERT INTO audience_seq(aud_key, last_seq) VALUES(?, ?)
+		ON CONFLICT(aud_key) DO UPDATE SET last_seq = MAX(audience_seq.last_seq, excluded.last_seq)`, key, seq)
+	return err
+}

@@ -761,6 +761,7 @@ func TestFirstSeqResetsOnSecretsChangeAcrossRestarts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	dir = t.TempDir() // actual legacy installation without SQLite metadata
 	metaPath := filepath.Join(dir, firstSeqFileName)
 	if err := os.WriteFile(metaPath, legacyJSON, 0o600); err != nil {
 		t.Fatal(err)

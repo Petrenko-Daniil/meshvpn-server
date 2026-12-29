@@ -748,16 +748,15 @@ func TestFirstSeqPersistenceAcrossRestarts(t *testing.T) {
 		}
 	}
 
-	// Corrupt file falls back gracefully to empty map.
+	// A corrupt durable sequence floor must never silently reset to zero.
 	removeSeqDB()
 	if err := os.WriteFile(metaPath, []byte("{corrupt"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s6 := newSrv(&DefaultCompiler{Rand: realRand{}, ProbeSink: sinkB, Overlay: ovC})
-	if got := get(s6, b4); got.Status != sync.BundleOK {
-		t.Fatalf("GetBundle after corrupt file = %d, want BundleOK", got.Status)
+	if s6, err := NewServer(s5.cfg); err == nil {
+		_ = s6.Close()
+		t.Fatal("accepted a corrupt sequence database")
 	}
-	_ = s6.Close()
 
 	// Mismatched NetworkID is ignored.
 	removeSeqDB()

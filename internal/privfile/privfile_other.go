@@ -15,7 +15,7 @@ import (
 // Read verifies that path is not accessible to group or other users (mode
 // & 0o077 == 0) on the open file descriptor, then returns its contents.
 func Read(path string) ([]byte, error) {
-	f, err := openAndCheck(path)
+	f, err := OpenChecked(path)
 	if err != nil {
 		return nil, err
 	}
@@ -30,14 +30,15 @@ func Read(path string) ([]byte, error) {
 // Check opens path and verifies on the open file descriptor that it is not
 // accessible to group or other users (mode & 0o077 == 0).
 func Check(path string) error {
-	f, err := openAndCheck(path)
+	f, err := OpenChecked(path)
 	if err != nil {
 		return err
 	}
 	return f.Close()
 }
 
-func openAndCheck(path string) (*os.File, error) {
+// OpenChecked checks access permissions on the returned file handle. The caller closes it.
+func OpenChecked(path string) (*os.File, error) {
 	f, err := os.Open(path) //nolint:gosec // caller-supplied secret file path
 	if err != nil {
 		return nil, fmt.Errorf("stat %s: %w", path, err)
