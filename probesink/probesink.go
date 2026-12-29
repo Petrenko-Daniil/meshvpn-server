@@ -28,21 +28,94 @@ import (
 )
 
 const (
-	// MaxBytesProbe is the maximum size allowed by GET /bytes/<n> (256 MiB).
+	// MaxBytesProbe is the maximum size allowed by GET /bytes/<n> (256 MiB, ADR-0030 §4).
 	MaxBytesProbe = 256 << 20
-	// MaxHoldSeconds caps GET /hold duration.
-	MaxHoldSeconds = 3600.0
-	// MaxHoldRate caps GET /hold rate (100 MiB/s).
-	MaxHoldRate = 100 << 20
+	// MaxHoldSeconds caps GET /hold duration (2 minutes).
+	MaxHoldSeconds = 120.0
+	// MaxHoldRate caps GET /hold rate (10 MiB/s).
+	MaxHoldRate = 10 << 20
 
-	defaultHoldSeconds       = 30.0
-	defaultHoldRate          = 1024
-	holdTickInterval         = 50 * time.Millisecond
-	chunkSize                = 32 * 1024
-	defaultReadHeaderTimeout = 5 * time.Second
-	defaultReadTimeout       = 10 * time.Second
-	defaultIdleTimeout       = 60 * time.Second
+	defaultHoldSeconds        = 30.0
+	defaultHoldRate           = 1024
+	maxHoldInitialBurst       = 64 * 1024
+	holdTickInterval          = 50 * time.Millisecond
+	chunkSize                 = 32 * 1024
+	defaultReadHeaderTimeout  = 5 * time.Second
+	defaultReadTimeout        = 10 * time.Second
+	defaultIdleTimeout        = 60 * time.Second
+	defaultWriteStepTimeout   = 10 * time.Second
+	defaultMaxBytesDuration   = 120 * time.Second
+	defaultMaxHeaderBytes     = 8 << 10
+	defaultMaxConcurrentTotal = 256
+	defaultMaxConcurrentBytes = 32
+	defaultMaxConcurrentHold  = 32
+	defaultMaxBytesPerSec     = 32 << 20
+	defaultMaxBytesBurst      = 1 << 20
 )
+
+// byteLimiter is a simple aggregate token bucket limiting bytes/second across
+// all active probe streams on a Handler without tracking client identities.
+type byteLimiter struct {
+	mu     sync.Mutex
+	rate   float64 // bytes per second
+	burst  float64 // max tokens
+	tokens float64
+	last   time.Time
+}
+
+func newByteLimiter(rateBytesPerSec, burstBytes int64) *byteLimiter {
+	if rateBytesPerSec <= 0 {
+		return nil
+	}
+	if burstBytes < chunkSize {
+		burstBytes = chunkSize
+	}
+	return &byteLimiter{
+		rate:   float64(rateBytesPerSec),
+		burst:  float64(burstBytes),
+		tokens: float64(burstBytes),
+		last:   time.Now(),
+	}
+}
+
+func (l *byteLimiter) wait(ctx context.Context, n int) error {
+	if l == nil || n <= 0 {
+		return nil
+	}
+	need := float64(n)
+	for {
+		l.mu.Lock()
+		now := time.Now()
+		if dt := now.Sub(l.last).Seconds(); dt > 0 {
+			l.tokens = min(l.burst, l.tokens+dt*l.rate)
+			l.last = now
+		}
+		if l.tokens >= need || (need > l.burst && l.tokens >= l.burst) {
+			take := min(need, l.tokens)
+			l.tokens -= take
+			need -= take
+			l.mu.Unlock()
+			if need <= 0 {
+				return nil
+			}
+			continue
+		}
+		deficit := min(need, l.burst) - l.tokens
+		waitDur := time.Duration(deficit / l.rate * float64(time.Second))
+		if waitDur < time.Millisecond {
+			waitDur = time.Millisecond
+		}
+		l.mu.Unlock()
+
+		timer := time.NewTimer(waitDur)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
 
 // StatsSnapshot holds privacy-preserving aggregate counters (no IPs or PII).
 type StatsSnapshot struct {
@@ -58,16 +131,22 @@ type StatsSnapshot struct {
 // Handler serves the ADR-0030 probe-sink endpoints and counts requests without
 // storing any client-identifying information.
 type Handler struct {
-	allowed     map[string]bool
-	chunk       []byte
-	tickEvery   time.Duration
-	requestsTot atomic.Uint64
-	gen204      atomic.Uint64
-	ping        atomic.Uint64
-	bytesCnt    atomic.Uint64
-	holdCnt     atomic.Uint64
-	bytesServed atomic.Uint64
-	errCnt      atomic.Uint64
+	allowed          map[string]bool
+	chunk            []byte
+	tickEvery        time.Duration
+	writeStepTimeout time.Duration
+	maxBytesDuration time.Duration
+	totalSem         chan struct{}
+	bytesSem         chan struct{}
+	holdSem          chan struct{}
+	bwLimiter        *byteLimiter
+	requestsTot      atomic.Uint64
+	gen204           atomic.Uint64
+	ping             atomic.Uint64
+	bytesCnt         atomic.Uint64
+	holdCnt          atomic.Uint64
+	bytesServed      atomic.Uint64
+	errCnt           atomic.Uint64
 }
 
 // NewHandler creates a probe-sink Handler allowing the given path templates
@@ -81,9 +160,15 @@ func NewHandler(paths []string) *Handler {
 		allowed[p] = true
 	}
 	return &Handler{
-		allowed:   allowed,
-		chunk:     bytes.Repeat([]byte("M"), chunkSize),
-		tickEvery: holdTickInterval,
+		allowed:          allowed,
+		chunk:            bytes.Repeat([]byte("M"), chunkSize),
+		tickEvery:        holdTickInterval,
+		writeStepTimeout: defaultWriteStepTimeout,
+		maxBytesDuration: defaultMaxBytesDuration,
+		totalSem:         make(chan struct{}, defaultMaxConcurrentTotal),
+		bytesSem:         make(chan struct{}, defaultMaxConcurrentBytes),
+		holdSem:          make(chan struct{}, defaultMaxConcurrentHold),
+		bwLimiter:        newByteLimiter(defaultMaxBytesPerSec, defaultMaxBytesBurst),
 	}
 }
 
@@ -100,8 +185,57 @@ func (h *Handler) Stats() StatsSnapshot {
 	}
 }
 
+func (h *Handler) tryAcquire(sem chan struct{}) bool {
+	if sem == nil {
+		return true
+	}
+	select {
+	case sem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (h *Handler) release(sem chan struct{}) {
+	if sem == nil {
+		return
+	}
+	<-sem
+}
+
+func (h *Handler) busy(w http.ResponseWriter) {
+	h.errCnt.Add(1)
+	w.Header().Set("Retry-After", "1")
+	http.Error(w, "probe sink busy", http.StatusServiceUnavailable)
+}
+
+func (h *Handler) stepTimeout() time.Duration {
+	if h.writeStepTimeout > 0 {
+		return h.writeStepTimeout
+	}
+	return defaultWriteStepTimeout
+}
+
+func (h *Handler) bytesMaxDuration() time.Duration {
+	if h.maxBytesDuration > 0 {
+		return h.maxBytesDuration
+	}
+	return defaultMaxBytesDuration
+}
+
+func setWriteDeadline(rc *http.ResponseController, d time.Duration) {
+	_ = rc.SetWriteDeadline(time.Now().Add(d))
+}
+
 // ServeHTTP implements http.Handler.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !h.tryAcquire(h.totalSem) {
+		h.busy(w)
+		return
+	}
+	defer h.release(h.totalSem)
+
 	if r.Method != http.MethodGet {
 		h.errCnt.Add(1)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -116,6 +250,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.requestsTot.Add(1)
 		h.gen204.Add(1)
+		setWriteDeadline(http.NewResponseController(w), h.stepTimeout())
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusNoContent)
 
@@ -126,6 +261,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.requestsTot.Add(1)
 		h.ping.Add(1)
+		setWriteDeadline(http.NewResponseController(w), h.stepTimeout())
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
@@ -176,6 +312,18 @@ func (h *Handler) handleBytes(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "byte count out of range", http.StatusBadRequest)
 		return
 	}
+	if !h.tryAcquire(h.bytesSem) {
+		h.busy(w)
+		return
+	}
+	defer h.release(h.bytesSem)
+
+	ctx, cancel := context.WithTimeout(r.Context(), h.bytesMaxDuration())
+	defer cancel()
+
+	rc := http.NewResponseController(w)
+	stepTimeout := h.stepTimeout()
+	setWriteDeadline(rc, stepTimeout)
 
 	h.requestsTot.Add(1)
 	h.bytesCnt.Add(1)
@@ -187,11 +335,15 @@ func (h *Handler) handleBytes(w http.ResponseWriter, r *http.Request) {
 	rem := n
 	for rem > 0 {
 		select {
-		case <-r.Context().Done():
+		case <-ctx.Done():
 			return
 		default:
 		}
 		step := int(min(rem, int64(len(h.chunk))))
+		if err := h.bwLimiter.wait(ctx, step); err != nil {
+			return
+		}
+		setWriteDeadline(rc, stepTimeout)
 		written, wErr := w.Write(h.chunk[:step])
 		if written > 0 {
 			h.bytesServed.Add(uint64(written))
@@ -224,6 +376,18 @@ func (h *Handler) handleHold(w http.ResponseWriter, r *http.Request) {
 		}
 		rate = parsed
 	}
+	if !h.tryAcquire(h.holdSem) {
+		h.busy(w)
+		return
+	}
+	defer h.release(h.holdSem)
+
+	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(seconds*float64(time.Second))+h.stepTimeout())
+	defer cancel()
+
+	rc := http.NewResponseController(w)
+	stepTimeout := h.stepTimeout()
+	setWriteDeadline(rc, stepTimeout)
 
 	h.requestsTot.Add(1)
 	h.holdCnt.Add(1)
@@ -231,7 +395,6 @@ func (h *Handler) handleHold(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 
-	rc := http.NewResponseController(w)
 	if err := rc.Flush(); err != nil {
 		return
 	}
@@ -239,6 +402,10 @@ func (h *Handler) handleHold(w http.ResponseWriter, r *http.Request) {
 	writeChunk := func(size int) bool {
 		for size > 0 {
 			step := min(size, len(h.chunk))
+			if err := h.bwLimiter.wait(ctx, step); err != nil {
+				return false
+			}
+			setWriteDeadline(rc, stepTimeout)
 			written, err := w.Write(h.chunk[:step])
 			if written > 0 {
 				h.bytesServed.Add(uint64(written))
@@ -248,10 +415,11 @@ func (h *Handler) handleHold(w http.ResponseWriter, r *http.Request) {
 			}
 			size -= written
 		}
+		setWriteDeadline(rc, stepTimeout)
 		return rc.Flush() == nil
 	}
 
-	initial := max(rate/20, 1)
+	initial := min(max(rate/20, 1), maxHoldInitialBurst)
 	if !writeChunk(initial) {
 		return
 	}
@@ -264,7 +432,7 @@ func (h *Handler) handleHold(w http.ResponseWriter, r *http.Request) {
 	var budget float64
 	for {
 		select {
-		case <-r.Context().Done():
+		case <-ctx.Done():
 			return
 		case <-deadline.C:
 			return
@@ -352,7 +520,9 @@ func (s *Server) Start(listenAddr string, allowedOverlay *netip.Addr) error {
 		ReadHeaderTimeout: rht,
 		ReadTimeout:       rt,
 		IdleTimeout:       it,
-		// WriteTimeout is intentionally unset because GET /hold streams for up to MaxHoldSeconds.
+		MaxHeaderBytes:    defaultMaxHeaderBytes,
+		// WriteTimeout is intentionally unset because GET /hold streams up to MaxHoldSeconds;
+		// per-write deadlines are enforced via http.ResponseController.SetWriteDeadline.
 	}
 	s.mu.Lock()
 	if s.srv != nil {
